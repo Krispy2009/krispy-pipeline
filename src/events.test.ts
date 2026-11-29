@@ -128,12 +128,31 @@ describe("event IDs", () => {
   });
 });
 
+/** Every module specifier a file pulls in: `import ... from`, `import "x"`, `export ... from` and `import("x")`. */
+function moduleSpecifiers(source: string): string[] {
+  const pattern =
+    /(?:^|[\s;])(?:import|export)\b[^"';]*?\bfrom\s*["']([^"']+)["']|(?:^|[\s;])import\s*["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/g;
+  return [...source.matchAll(pattern)].map((m) => m[1] ?? m[2] ?? m[3]).filter((s): s is string => s !== undefined);
+}
+
 describe("src/events.ts", () => {
   it("imports nothing but zod and Node built-ins", async () => {
     const source = await readFile(fileURLToPath(new URL("./events.ts", import.meta.url)), "utf8");
-    const imports = [...source.matchAll(/^import[^"']*["']([^"']+)["']/gm)].map((m) => m[1]);
+    const imports = moduleSpecifiers(source);
     expect(imports.length).toBeGreaterThan(0);
-    for (const specifier of imports) expect(specifier === "zod" || specifier?.startsWith("node:")).toBe(true);
+    for (const specifier of imports) expect(specifier === "zod" || specifier.startsWith("node:")).toBe(true);
+  });
+
+  it("finds static imports, re-exports and dynamic imports", () => {
+    const source = [
+      'import { z } from "zod";',
+      'import type { A } from "./a.js";',
+      'export * from "./b.js";',
+      'export { c } from "./c.js";',
+      'const d = await import("./d.js");',
+      'import "./e.js";',
+    ].join("\n");
+    expect(moduleSpecifiers(source)).toEqual(["zod", "./a.js", "./b.js", "./c.js", "./d.js", "./e.js"]);
   });
 });
 

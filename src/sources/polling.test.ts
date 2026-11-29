@@ -495,6 +495,19 @@ describe("PollingSource", () => {
     expect(delivered).toEqual([`comment:901:${at(11)}`]);
   });
 
+  it("drops an observed event that doesn't parse, reports it, and still delivers the ones behind it", async () => {
+    const { events, errors, tick } = await run();
+    const w = github.repo(WIDGETS);
+    // Issue number 0 passes GitHub's response shape but isn't a valid event.
+    w.comments.push(ghComment(900, WIDGETS, 0, 101, "bad", at(10)), ghComment(901, WIDGETS, 7, 101, "/stop", at(11)));
+    await tick();
+    expect(ids(events)).toEqual([`comment:901:${at(11)}`]);
+    expect(errors).toHaveLength(1);
+    await tick();
+    expect(ids(events)).toEqual([`comment:901:${at(11)}`]);
+    expect(errors).toHaveLength(1);
+  });
+
   it("lowercases repo names in events and the cursor", async () => {
     const { events, tick } = await run({ repos: ["Acme/Widgets"] });
     github.repo(WIDGETS).comments.push(ghComment(900, WIDGETS, 7, 101, "hi", at(10)));

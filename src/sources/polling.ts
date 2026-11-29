@@ -214,7 +214,13 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
       failures.set(repo, rejected);
       for (const event of events) {
         if (stopped) return;
-        const valid = LauncherEvent.parse(event);
+        // One malformed object must not stall the repo: report it and move on, as for an abandoned delivery.
+        const checked = LauncherEvent.safeParse(event);
+        if (!checked.success) {
+          onError(repo, new Error(`dropped an observed event that is not a valid LauncherEvent: ${checked.error.message}`));
+          continue;
+        }
+        const valid = checked.data;
         const attempts = rejected.get(valid.id) ?? 0;
         if (attempts >= parsed.maxDeliveryAttempts) continue;
         try {
