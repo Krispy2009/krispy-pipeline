@@ -41,14 +41,14 @@ describe("projectSchema", () => {
       setup: [],
       checks: [],
       planApproval: "human",
-      limits: { maxPlanRounds: 3, maxPrRounds: 10, runMinutes: 60 },
+      limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
   });
 
   it("fills in missing limits individually", () => {
     expect(projectSchema.parse({ ...base, limits: { runMinutes: 5 } }).limits).toEqual({
       maxPlanRounds: 3,
-      maxPrRounds: 10,
+      maxPrRounds: 3,
       runMinutes: 5,
     });
   });
@@ -108,7 +108,7 @@ describe("projectSchema", () => {
       decisions: "docs/decisions/",
       planApproval: "human",
       checks: ["pnpm typecheck", "pnpm lint", "pnpm test"],
-      limits: { maxPlanRounds: 3, maxPrRounds: 10, runMinutes: 60 },
+      limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
     expect(project?.setup).toHaveLength(3);
   });
