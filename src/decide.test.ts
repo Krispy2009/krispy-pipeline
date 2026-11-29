@@ -1,0 +1,807 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it } from "vitest";
+import { decide, type Decision, type DecideConfig, type DecideEvent, type RunFinished } from "./decide.js";
+import {
+  checksCompletedEventId,
+  commentEventId,
+  headEventId,
+  issueEditedEventId,
+  labelledEventId,
+  type LauncherEvent,
+} from "./events.js";
+import type { CommentState, History, PrState, ReviewState, RunRecord, TicketState } from "./state.js";
+
+const REPO = "acme/widgets";
+const ISSUE = 12;
+const PR = 40;
+const HUMAN = 1001;
+const STRANGER = 999;
+const REVIEWER_APP = 2002;
+const SHA_A = "a".repeat(40);
+const SHA_B = "b".repeat(40);
+const SHA_C = "c".repeat(40);
+const T1 = "2026-11-29T06:00:00Z";
+const T2 = "2026-11-29T07:00:00Z";
+const PLAN1 = "p12-202611290648";
+const PLAN2 = "p12-202611290900";
+
+const config: DecideConfig = {
+  auth: "app",
+  commandUserIds: [HUMAN],
+  reviewerAppId: REVIEWER_APP,
+  triggerLabel: "agent:build",
+  limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
+};
+const byoToken: DecideConfig = { ...config, auth: "byo-token" };
+const appWithoutId: DecideConfig = { ...config, reviewerAppId: undefined };
+
+// ---- Builders ----
+
+const labelled = (over: Partial<Extract<LauncherEvent, { type: "labelled" }>> = {}): DecideEvent => ({
+  type: "labelled",
+  repo: REPO,
+  id: labelledEventId(ISSUE, "agent:build", T1),
+  issue: ISSUE,
+  label: "agent:build",
+  actorId: HUMAN,
+  labelledAt: T1,
+  ...over,
+});
+
+const commentEvent = (commentId: number, over: Partial<Extract<LauncherEvent, { type: "comment" }>> = {}): DecideEvent => ({
+  type: "comment",
+  repo: REPO,
+  id: commentEventId(commentId, T2),
+  issue: ISSUE,
+  commentId,
+  authorId: HUMAN,
+  body: "/approve",
+  updatedAt: T2,
+  ...over,
+});
+
+const headEvent = (sha: string, pr = PR): DecideEvent => ({
+  type: "pr-head-changed",
+  repo: REPO,
+  id: headEventId(pr, sha),
+  pr,
+  sha,
+  authorId: HUMAN,
+});
+
+const checksEvent = (sha: string): DecideEvent => ({
+  type: "checks-completed",
+  repo: REPO,
+  id: checksCompletedEventId(sha, 31, T2),
+  sha,
+  checkSuiteId: 31,
+  appId: 15368,
+  conclusion: "success",
+  updatedAt: T2,
+});
+
+const finished = (over: Partial<RunFinished> = {}): DecideEvent => ({
+  type: "run-finished",
+  repo: REPO,
+  id: "run:1",
+  issue: ISSUE,
+  command: "review",
+  outcome: "done",
+  ...over,
+});
+
+const comment = (id: number, body: string, authorId = HUMAN): CommentState => ({ id, authorId, body });
+const planComment = (id: number, plan: string): CommentState =>
+  comment(id, `## Plan ${plan}\n\n<!-- krispy:plan id=${plan} -->`);
+
+const review = (id: number, value: "approve" | "changes", sha: string, over: Partial<ReviewState> = {}): ReviewState => ({
+  id,
+  authorId: REVIEWER_APP,
+  commitId: sha,
+  body: `Review.\n\n<!-- krispy:verdict=${value} sha=${sha} -->`,
+  ...over,
+});
+
+const pr = (over: Partial<PrState> = {}): PrState => ({
+  number: PR,
+  open: true,
+  headSha: SHA_A,
+  checks: "green",
+  reviews: [],
+  ...over,
+});
+
+const ticket = (over: Partial<TicketState> = {}): TicketState => ({
+  issue: ISSUE,
+  open: true,
+  labels: ["agent:build"],
+  comments: [],
+  ...over,
+});
+
+const run = (command: RunRecord["command"], over: Partial<RunRecord> = {}): RunRecord => ({
+  repo: REPO,
+  issue: ISSUE,
+  command,
+  outcome: "done",
+  commentIds: [],
+  ...over,
+});
+
+const planRun = (commentId: number, planId: string): RunRecord => run("pickup", { commentIds: [commentId], planId });
+const reviewRun = (ids: number[], sha = SHA_A, over: Partial<RunRecord> = {}): RunRecord =>
+  run("review", { commentIds: ids, headSha: sha, ...over });
+
+/** A ticket with plan 1 posted by a launcher run (comment 500) and nothing else. */
+const planned = (extra: CommentState[] = [], over: Partial<TicketState> = {}): TicketState =>
+  ticket({ comments: [planComment(500, PLAN1), ...extra], ...over });
+const planLedger: History = [planRun(500, PLAN1)];
+
+/** A ticket with an open PR whose reviews are in the ledger as written by launcher review runs. */
+const withPr = (reviews: ReviewState[], over: Partial<PrState> = {}): TicketState =>
+  planned([], { pr: pr({ reviews, ...over }) });
+const reviewed = (...ids: number[]): History => [...planLedger, reviewRun(ids)];
+
+interface Row {
+  name: string;
+  event: DecideEvent;
+  state: TicketState;
+  history?: History;
+  config?: DecideConfig;
+  expected: Partial<Decision> & { action: Decision["action"] };
+}
+
+const pickup: Row["expected"] = { action: "pickup" };
+const ignore: Row["expected"] = { action: "ignore" };
+
+// ---- The table ----
+
+const labelRows: Row[] = [
+  { name: "label → pickup", event: labelled(), state: ticket(), expected: { ...pickup, issue: ISSUE } },
+  { name: "label match is case-insensitive", event: labelled({ label: "Agent:Build" }), state: ticket({ labels: ["AGENT:build"] }), expected: pickup },
+  { name: "label from an ID that isn't allowlisted → ignore", event: labelled({ actorId: STRANGER }), state: ticket(), expected: ignore },
+  { name: "label that isn't the trigger label → ignore", event: labelled({ label: "bug" }), state: ticket({ labels: ["bug"] }), expected: ignore },
+  { name: "label already removed in state → ignore", event: labelled(), state: ticket({ labels: [] }), expected: ignore },
+  { name: "closed issue → ignore", event: labelled(), state: ticket({ open: false }), expected: ignore },
+  { name: "event for another ticket → ignore", event: labelled({ issue: 99 }), state: ticket(), expected: ignore },
+  { name: "PR already open → ignore", event: labelled(), state: ticket({ pr: pr() }), expected: ignore },
+  {
+    name: "plan rounds below the cap → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002")],
+    expected: pickup,
+  },
+  {
+    name: "plan rounds at the cap → handback",
+    event: labelled(),
+    state: ticket(),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), planRun(3, PLAN1)],
+    expected: { action: "handback", issue: ISSUE },
+  },
+  {
+    name: "failed pickups don't use up plan rounds → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [1, 2, 3].map((n) => run("pickup", { outcome: "failed", commentIds: [n] })),
+    expected: pickup,
+  },
+  {
+    name: "another ticket's rounds don't count → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [1, 2, 3].map((n) => run("pickup", { issue: 77, commentIds: [n] })),
+    expected: pickup,
+  },
+  {
+    name: "another repo's rounds don't count → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [1, 2, 3].map((n) => run("pickup", { repo: "acme/gadgets", commentIds: [n] })),
+    expected: pickup,
+  },
+];
+
+const approveRows: Row[] = [
+  {
+    name: "/approve from an allowlisted ID → build",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 600, issue: ISSUE },
+  },
+  {
+    name: "/approve naming the latest plan → build",
+    event: commentEvent(600),
+    state: planned([comment(600, `/approve ${PLAN1}`)]),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1 },
+  },
+  {
+    name: "/approve from any other ID → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve", STRANGER)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a payload claiming an allowlisted author doesn't beat state → ignore",
+    event: commentEvent(600, { authorId: HUMAN }),
+    state: planned([comment(600, "/approve", STRANGER)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a stranger quoting the approve marker → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, `/approve ${PLAN1}\n<!-- krispy:approve plan=${PLAN1} -->`, STRANGER)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/approve for a plan that isn't the latest → ignore",
+    event: commentEvent(600),
+    state: ticket({ comments: [planComment(500, PLAN1), planComment(550, PLAN2), comment(600, `/approve ${PLAN1}`)] }),
+    history: [planRun(500, PLAN1), planRun(550, PLAN2)],
+    expected: ignore,
+  },
+  {
+    name: "/approve for the new latest plan → build",
+    event: commentEvent(600),
+    state: ticket({ comments: [planComment(500, PLAN1), planComment(550, PLAN2), comment(600, `/approve ${PLAN2}`)] }),
+    history: [planRun(500, PLAN1), planRun(550, PLAN2)],
+    expected: { action: "build", planId: PLAN2 },
+  },
+  {
+    name: "a bare /approve posted before the latest plan → ignore",
+    event: commentEvent(450),
+    state: ticket({ comments: [comment(450, "/approve"), planComment(500, PLAN1)] }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/approve with no launcher plan → ignore",
+    event: commentEvent(600),
+    state: ticket({ comments: [comment(600, "/approve")] }),
+    expected: ignore,
+  },
+  {
+    name: "a plan marker pasted by a person isn't a plan → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [],
+    expected: ignore,
+  },
+  {
+    name: "a deleted comment → ignore",
+    event: commentEvent(600),
+    state: planned(),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "an edit that removed the /approve → ignore, whatever the payload says",
+    event: commentEvent(600, { body: "/approve" }),
+    state: planned([comment(600, "never mind")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a comment already acted on → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [...planLedger, run("build", { triggerCommentId: 600, planId: PLAN1, outcome: "question" })],
+    expected: ignore,
+  },
+  {
+    name: "the same comment edited, so a new event ID → ignore",
+    event: commentEvent(600, { updatedAt: "2026-11-29T08:30:00Z", id: commentEventId(600, "2026-11-29T08:30:00Z") }),
+    state: planned([comment(600, "/approve (edited)")]),
+    history: [...planLedger, run("build", { triggerCommentId: 600, planId: PLAN1 })],
+    expected: ignore,
+  },
+  {
+    name: "an edited /approve that stays an /approve and was acted on → ignore",
+    event: commentEvent(600, { id: commentEventId(600, "2026-11-29T08:30:00Z"), updatedAt: "2026-11-29T08:30:00Z" }),
+    state: planned([comment(600, `/approve ${PLAN1}`)]),
+    history: [...planLedger, run("build", { triggerCommentId: 600, planId: PLAN1 })],
+    expected: ignore,
+  },
+  {
+    name: "/changes after the plan blocks a later /approve → ignore",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes split step 3"), comment(700, "/approve")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a stranger's /changes doesn't block /approve → build",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes", STRANGER), comment(700, "/approve")]),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1 },
+  },
+  {
+    name: "PR already open → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")], { pr: pr() }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "plan already built → ignore",
+    event: commentEvent(600),
+    state: planned([comment(500 + 100, "/approve")]),
+    history: [...planLedger, run("build", { planId: PLAN1, triggerCommentId: 590 })],
+    expected: ignore,
+  },
+  {
+    name: "a failed build can be approved again → build",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [...planLedger, run("build", { planId: PLAN1, triggerCommentId: 590, outcome: "failed" })],
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 600 },
+  },
+  {
+    name: "closed issue → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")], { open: false }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/approve with words after it isn't an approval → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve once CI is green")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a comment on another ticket → ignore",
+    event: commentEvent(600, { issue: 99 }),
+    state: planned([comment(600, "/approve")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a comment with no command → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "looks good to me")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a command that is only quoted → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "```\n/approve\n```")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/stop isn't handled yet → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/stop")]),
+    history: planLedger,
+    expected: ignore,
+  },
+];
+
+const changesRows: Row[] = [
+  {
+    name: "/changes after the plan → pickup",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes drop step 4")]),
+    history: planLedger,
+    expected: { action: "pickup", triggerCommentId: 600, issue: ISSUE },
+  },
+  {
+    name: "/changes from any other ID → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes", STRANGER)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/changes posted before the latest plan → ignore",
+    event: commentEvent(450),
+    state: ticket({ comments: [comment(450, "/changes"), planComment(500, PLAN1)] }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "/changes with no plan to change → ignore",
+    event: commentEvent(600),
+    state: ticket({ comments: [comment(600, "/changes")] }),
+    expected: ignore,
+  },
+  {
+    name: "/changes already acted on, then edited → ignore",
+    event: commentEvent(600, { id: commentEventId(600, "2026-11-29T08:30:00Z"), updatedAt: "2026-11-29T08:30:00Z" }),
+    state: planned([comment(600, "/changes drop step 4 and 5")]),
+    history: [...planLedger, run("pickup", { triggerCommentId: 600, commentIds: [650] })],
+    expected: ignore,
+  },
+  {
+    name: "/changes with the plan rounds used up → handback",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes")]),
+    history: [planRun(500, PLAN1), planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002")],
+    expected: { action: "handback", issue: ISSUE },
+  },
+  {
+    name: "/changes with a PR open → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes")], { pr: pr() }),
+    history: planLedger,
+    expected: ignore,
+  },
+];
+
+const headRows: Row[] = [
+  {
+    name: "PR head changed → review",
+    event: headEvent(SHA_A),
+    state: withPr([]),
+    history: planLedger,
+    expected: { action: "review", pr: PR, sha: SHA_A },
+  },
+  {
+    name: "an event for a head that's no longer current is decided from state → review the current head",
+    event: headEvent(SHA_A),
+    state: withPr([], { headSha: SHA_B }),
+    history: planLedger,
+    expected: { action: "review", pr: PR, sha: SHA_B },
+  },
+  {
+    name: "the current head was already reviewed → ignore",
+    event: headEvent(SHA_A),
+    state: withPr([]),
+    history: [...planLedger, reviewRun([], SHA_A)],
+    expected: ignore,
+  },
+  {
+    name: "a review of an older head doesn't cover the new one → review",
+    event: headEvent(SHA_B),
+    state: withPr([], { headSha: SHA_B }),
+    history: [...planLedger, reviewRun([], SHA_A)],
+    expected: { action: "review", sha: SHA_B },
+  },
+  {
+    name: "a failed review of this head can be retried → review",
+    event: headEvent(SHA_A),
+    state: withPr([]),
+    history: [...planLedger, reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: { action: "review", sha: SHA_A },
+  },
+  {
+    name: "two agent reviews used → review",
+    event: headEvent(SHA_C),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B)], { headSha: SHA_C }),
+    history: reviewed(1, 2),
+    expected: { action: "review", sha: SHA_C },
+  },
+  {
+    name: "three agent reviews used → handback (ADR 0009)",
+    event: headEvent(SHA_C),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_B)], { headSha: SHA_C }),
+    history: reviewed(1, 2, 3),
+    expected: { action: "handback", pr: PR, sha: SHA_C },
+  },
+  {
+    name: "reviews the ledger doesn't list don't use up the budget → review",
+    event: headEvent(SHA_C),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_B)], { headSha: SHA_C }),
+    history: planLedger,
+    expected: { action: "review", sha: SHA_C },
+  },
+  {
+    name: "the maxPrRounds from config is used",
+    event: headEvent(SHA_B),
+    state: withPr([review(1, "changes", SHA_A)], { headSha: SHA_B }),
+    history: reviewed(1),
+    config: { ...config, limits: { ...config.limits, maxPrRounds: 1 } },
+    expected: { action: "handback" },
+  },
+  { name: "closed PR → ignore", event: headEvent(SHA_A), state: withPr([], { open: false }), history: planLedger, expected: ignore },
+  { name: "no PR in state → ignore", event: headEvent(SHA_A), state: planned(), history: planLedger, expected: ignore },
+  { name: "a different PR number → ignore", event: headEvent(SHA_A, 41), state: withPr([]), history: planLedger, expected: ignore },
+];
+
+const verdictRows: Row[] = [
+  {
+    name: "changes verdict → fix",
+    event: finished(),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: { action: "fix", pr: PR, sha: SHA_A, issue: ISSUE },
+  },
+  {
+    name: "approve verdict with green checks → ready",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: reviewed(1),
+    expected: { action: "ready", pr: PR, sha: SHA_A },
+  },
+  ...(["pending", "failing", "unknown"] as const).map(
+    (checks): Row => ({
+      name: `approve verdict with ${checks} checks → ignore`,
+      event: finished(),
+      state: withPr([review(1, "approve", SHA_A)], { checks }),
+      history: reviewed(1),
+      expected: ignore,
+    }),
+  ),
+  {
+    name: "the human's review was already requested for this head → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...reviewed(1), run("ready", { headSha: SHA_A })],
+    expected: ignore,
+  },
+  {
+    name: "this head was already fixed → ignore",
+    event: finished(),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: [...reviewed(1), run("fix", { headSha: SHA_A })],
+    expected: ignore,
+  },
+  {
+    name: "a changes verdict on the last agent review still → fix (ADR 0009)",
+    event: finished(),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: SHA_C }),
+    history: [...planLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C)],
+    expected: { action: "fix", sha: SHA_C },
+  },
+  {
+    name: "a verdict whose comment ID isn't in the ledger → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a verdict listed under a run that isn't a review → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...planLedger, run("fix", { commentIds: [1], headSha: SHA_A })],
+    expected: ignore,
+  },
+  {
+    name: "a verdict for a head that's no longer current → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)], { headSha: SHA_B }),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "a review left on a different commit than its marker says → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { commitId: SHA_B })]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "app mode: a verdict from someone other than the reviewer App → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { authorId: HUMAN })]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "app mode with no reviewer App ID configured → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: reviewed(1),
+    config: appWithoutId,
+    expected: ignore,
+  },
+  {
+    name: "BYO-token mode: the ledger is the proof, so a verdict posted as the human counts",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { authorId: HUMAN })]),
+    history: reviewed(1),
+    config: byoToken,
+    expected: { action: "ready" },
+  },
+  {
+    name: "BYO-token mode: a verdict the ledger doesn't list still doesn't count → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { authorId: HUMAN })]),
+    history: planLedger,
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "a review with two verdict markers is ambiguous → ignore",
+    event: finished(),
+    state: withPr([
+      review(1, "approve", SHA_A, {
+        body: `<!-- krispy:verdict=approve sha=${SHA_A} -->\n<!-- krispy:verdict=changes sha=${SHA_A} -->`,
+      }),
+    ]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "a verdict marker only inside a code fence → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { body: `\`\`\`\n<!-- krispy:verdict=approve sha=${SHA_A} -->\n\`\`\`` })]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "the latest verdict for the head wins: approve, then changes → fix",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A), review(2, "changes", SHA_A)]),
+    history: reviewed(1, 2),
+    expected: { action: "fix" },
+  },
+  {
+    name: "the latest verdict for the head wins: changes, then approve → ready",
+    event: finished(),
+    state: withPr([review(1, "changes", SHA_A), review(2, "approve", SHA_A)]),
+    history: reviewed(1, 2),
+    expected: { action: "ready" },
+  },
+  {
+    name: "a review with no verdict marker → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { body: "Looks fine." })]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  { name: "no PR in state → ignore", event: finished(), state: planned(), history: planLedger, expected: ignore },
+  { name: "closed PR → ignore", event: finished(), state: withPr([review(1, "approve", SHA_A)], { open: false }), history: reviewed(1), expected: ignore },
+  {
+    name: "a finished review that failed → ignore",
+    event: finished({ outcome: "failed" }),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "a finished run that isn't a review → ignore",
+    event: finished({ command: "build" }),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "a finished run for another ticket → ignore",
+    event: finished({ issue: 99 }),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+];
+
+const checksRows: Row[] = [
+  {
+    name: "checks completed with an approve verdict and green checks → ready",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: reviewed(1),
+    expected: { action: "ready", pr: PR, sha: SHA_A },
+  },
+  {
+    name: "an event for an older head is decided from state → ready for the current head",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_B)], { headSha: SHA_B }),
+    history: [...planLedger, reviewRun([1], SHA_B)],
+    expected: { action: "ready", sha: SHA_B },
+  },
+  {
+    name: "the event says success but state says the checks are failing → ignore",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_A)], { checks: "failing" }),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "checks completed on a head with only a changes verdict → ignore, not fix",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "checks completed before any verdict → ignore",
+    event: checksEvent(SHA_A),
+    state: withPr([]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "the human's review was already requested → ignore",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...reviewed(1), run("ready", { headSha: SHA_A })],
+    expected: ignore,
+  },
+  { name: "no PR in state → ignore", event: checksEvent(SHA_A), state: planned(), history: planLedger, expected: ignore },
+];
+
+const otherRows: Row[] = [
+  {
+    name: "an issue edit doesn't start work → ignore",
+    event: {
+      type: "issue-edited",
+      repo: REPO,
+      id: issueEditedEventId(ISSUE, "0123456789ab"),
+      issue: ISSUE,
+      authorId: HUMAN,
+      bodyHash: "0123456789ab",
+    },
+    state: ticket(),
+    expected: ignore,
+  },
+];
+
+describe("decide", () => {
+  const groups: [string, Row[]][] = [
+    ["label", labelRows],
+    ["/approve", approveRows],
+    ["/changes", changesRows],
+    ["PR head changed", headRows],
+    ["verdicts", verdictRows],
+    ["checks completed", checksRows],
+    ["other events", otherRows],
+  ];
+  for (const [title, rows] of groups) {
+    describe(title, () => {
+      it.each(rows.map((row) => [row.name, row] as const))("%s", (_name, row) => {
+        const decision = decide(row.event, row.state, row.history ?? [], row.config ?? config);
+        expect(decision).toMatchObject(row.expected);
+        expect(decision.reason).not.toBe("");
+      });
+    });
+  }
+
+  it("every action is exercised by the table", () => {
+    const seen = new Set(
+      groups.flatMap(([, rows]) => rows).map((row) => decide(row.event, row.state, row.history ?? [], row.config ?? config).action),
+    );
+    expect([...seen].sort()).toEqual(["build", "fix", "handback", "ignore", "pickup", "ready", "review"]);
+  });
+
+  it("doesn't modify the state or the ledger it is given", () => {
+    const state = withPr([review(1, "approve", SHA_A)]);
+    const history = reviewed(1);
+    const before = JSON.stringify([state, history]);
+    decide(finished(), state, history, config);
+    expect(JSON.stringify([state, history])).toBe(before);
+  });
+
+  it("gives the same answer for the same inputs", () => {
+    const state = planned([comment(600, "/approve")]);
+    expect(decide(commentEvent(600), state, planLedger, config)).toEqual(decide(commentEvent(600), state, planLedger, config));
+  });
+});
+
+describe("the decision core", () => {
+  const files = ["decide", "markers", "commands", "state", "dedupe"].map((name) => ({
+    name,
+    source: readFileSync(new URL(`./${name}.ts`, import.meta.url), "utf8"),
+  }));
+  const specifiers = (source: string): { typeOnly: boolean; from: string }[] =>
+    [...source.matchAll(/^(import|export)\s+(type\s+)?[^;]*?from\s+"([^"]+)"/gms)].map((m) => ({
+      typeOnly: m[2] !== undefined,
+      from: m[3] ?? "",
+    }));
+
+  it.each(files.map((file) => [file.name, file.source] as const))("%s imports no I/O", (_name, source) => {
+    for (const { from, typeOnly } of specifiers(source)) {
+      expect(from).not.toMatch(/^node:|^(fs|path|os|child_process|crypto|http|https|net)(\/|$)/);
+      expect(from).not.toMatch(/github|sources|tracker|testing/);
+      if (/config|events/.test(from)) expect(typeOnly, `${from} must be a type-only import`).toBe(true);
+    }
+  });
+
+  it("never marks a PR ready or merges: it only decides", () => {
+    for (const { source } of files) {
+      expect(source).not.toMatch(/\bgh\s+pr\b|markReady|mergePull|\bfetch\s*\(|\bexec(File)?Sync\s*\(|\bspawn\s*\(/);
+    }
+    const actions = new Set(["pickup", "build", "review", "fix", "ready", "handback", "ignore"]);
+    expect(actions.has("merge")).toBe(false);
+  });
+});
