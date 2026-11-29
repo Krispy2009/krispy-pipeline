@@ -49,8 +49,9 @@ export interface PollingSourceOptions {
   headPrefix?: string;
   /**
    * How many times one event is handed to a rejecting handler before it is skipped and reported to `onError` as a
-   * `DeliveryAbandonedError`. Without a cap, one bad event would hold up every later event on its repo. The count is
-   * kept in memory, so a restart tries again. Default 5.
+   * `DeliveryAbandonedError`. Without a cap, one bad event would hold up every later event on its repo. An abandoned
+   * event is skipped for good: the cursor moves past it, so it is a lost doorbell (ADR 0008). The count is kept in
+   * memory, so after a restart only events still under the cap are retried. Default 5.
    */
   maxDeliveryAttempts?: number;
   /** Where the cursor lives. Defaults to `$XDG_STATE_HOME/krispy-pipeline/cursor.json`. */
