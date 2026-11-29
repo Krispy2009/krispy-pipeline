@@ -1,0 +1,102 @@
+import { describe, expect, it } from "vitest";
+import { lastMarker, parseMarkers } from "./markers.js";
+
+const SHA = "a".repeat(40);
+const PLAN = "p12-202611290648";
+
+describe("parseMarkers", () => {
+  it.each([
+    [`<!-- krispy:plan id=${PLAN} -->`, { kind: "plan", id: PLAN }],
+    [`<!-- krispy:approve plan=${PLAN} -->`, { kind: "approve", plan: PLAN }],
+    ["<!-- krispy:result=blocked -->", { kind: "result", value: "blocked" }],
+    ["<!-- krispy:result=question -->", { kind: "result", value: "question" }],
+    ["<!-- krispy:result=pr pr=31 -->", { kind: "result", value: "pr", pr: 31 }],
+    [`<!-- krispy:verdict=approve sha=${SHA} -->`, { kind: "verdict", value: "approve", sha: SHA }],
+    [`<!-- krispy:verdict=changes sha=${SHA} -->`, { kind: "verdict", value: "changes", sha: SHA }],
+  ])("parses %s", (line, expected) => {
+    expect(parseMarkers(line)).toEqual([expected]);
+  });
+
+  it("accepts a 64-character SHA", () => {
+    const sha = "b".repeat(64);
+    expect(parseMarkers(`<!-- krispy:verdict=approve sha=${sha} -->`)).toEqual([
+      { kind: "verdict", value: "approve", sha },
+    ]);
+  });
+
+  it("finds markers among other text, in order, with CRLF line endings", () => {
+    const body = `Plan text\r\n\r\n<!-- krispy:plan id=${PLAN} -->\r\nmore\r\n<!-- krispy:result=question -->\r\n`;
+    expect(parseMarkers(body).map((m) => m.kind)).toEqual(["plan", "result"]);
+  });
+
+  it("tolerates whitespace around the line but not inside the marker", () => {
+    expect(parseMarkers(`   <!-- krispy:plan id=${PLAN} -->  `)).toHaveLength(1);
+    expect(parseMarkers(`<!--  krispy:plan id=${PLAN} -->`)).toEqual([]);
+    expect(parseMarkers(`<!-- krispy:plan  id=${PLAN} -->`)).toEqual([]);
+  });
+
+  it("ignores a marker that isn't the whole line", () => {
+    expect(parseMarkers(`see <!-- krispy:plan id=${PLAN} --> here`)).toEqual([]);
+    expect(parseMarkers(`> <!-- krispy:plan id=${PLAN} -->`)).toEqual([]);
+  });
+
+  it.each([
+    ["backtick fence", "```\n<!-- krispy:result=question -->\n```"],
+    ["tilde fence", "~~~\n<!-- krispy:result=question -->\n~~~"],
+    ["fence with a language", "```md\n<!-- krispy:result=question -->\n```"],
+    ["longer fence holding a shorter one", "````\n```\n<!-- krispy:result=question -->\n```\n````"],
+    ["unclosed fence", "```\n<!-- krispy:result=question -->"],
+    ["indented fence", "  ```\n<!-- krispy:result=question -->\n  ```"],
+  ])("ignores a marker inside a %s", (_name, body) => {
+    expect(parseMarkers(body)).toEqual([]);
+  });
+
+  it("counts a marker again once the fence has closed", () => {
+    const body = "```\n<!-- krispy:result=blocked -->\n```\n<!-- krispy:result=question -->";
+    expect(parseMarkers(body)).toEqual([{ kind: "result", value: "question" }]);
+  });
+
+  it("does not let a different fence character close a fence", () => {
+    expect(parseMarkers("```\n~~~\n<!-- krispy:result=question -->\n~~~")).toEqual([]);
+  });
+
+  it.each([
+    ["unknown kind", "<!-- krispy:merge now -->"],
+    ["unknown result", "<!-- krispy:result=done -->"],
+    ["result=pr without a number", "<!-- krispy:result=pr -->"],
+    ["result=pr with a bad number", "<!-- krispy:result=pr pr=abc -->"],
+    ["result=pr with zero", "<!-- krispy:result=pr pr=0 -->"],
+    ["blocked with a stray pair", "<!-- krispy:result=blocked pr=3 -->"],
+    ["plan without an id", "<!-- krispy:plan -->"],
+    ["plan with a bad id", "<!-- krispy:plan id=latest -->"],
+    ["plan with an extra pair", `<!-- krispy:plan id=${PLAN} extra=1 -->`],
+    ["plan with a repeated key", `<!-- krispy:plan id=${PLAN} id=${PLAN} -->`],
+    ["plan with a value on the head", `<!-- krispy:plan=x id=${PLAN} -->`],
+    ["approve with a bad plan", "<!-- krispy:approve plan=nope -->"],
+    ["verdict with a short SHA", "<!-- krispy:verdict=approve sha=abc1234 -->"],
+    ["verdict with an uppercase SHA", `<!-- krispy:verdict=approve sha=${"A".repeat(40)} -->`],
+    ["verdict with an unknown value", `<!-- krispy:verdict=merge sha=${SHA} -->`],
+    ["verdict with no SHA", "<!-- krispy:verdict=approve -->"],
+    ["a pair that tries to set the value", `<!-- krispy:verdict=changes value=approve sha=${SHA} -->`],
+    ["a pair that tries to set the kind", `<!-- krispy:plan kind=result id=${PLAN} -->`],
+    ["an empty marker", "<!-- krispy: -->"],
+  ])("drops a malformed marker: %s", (_name, line) => {
+    expect(parseMarkers(line)).toEqual([]);
+  });
+
+  it("keeps the good markers when a bad one sits between them", () => {
+    const body = `<!-- krispy:result=blocked -->\n<!-- krispy:bogus -->\n<!-- krispy:result=question -->`;
+    expect(parseMarkers(body)).toEqual([
+      { kind: "result", value: "blocked" },
+      { kind: "result", value: "question" },
+    ]);
+  });
+});
+
+describe("lastMarker", () => {
+  it("returns the last marker of the kind", () => {
+    const body = `<!-- krispy:plan id=p1-202611290001 -->\n<!-- krispy:plan id=${PLAN} -->\n<!-- krispy:result=question -->`;
+    expect(lastMarker(body, "plan")).toEqual({ kind: "plan", id: PLAN });
+    expect(lastMarker(body, "verdict")).toBeUndefined();
+  });
+});
