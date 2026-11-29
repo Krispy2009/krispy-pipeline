@@ -40,7 +40,11 @@ export interface TicketState {
   pr?: PrState;
 }
 
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "ready";
+/**
+ * `handback` isn't a run of Claude: it is the launcher returning the ticket to the human, recorded so the same handback
+ * isn't posted twice. A plan-round handback has no `headSha`; a PR-round handback has one.
+ */
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "ready" | "handback";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /** One entry of the run ledger (`runs.json`, #14). */
@@ -56,7 +60,7 @@ export interface RunRecord {
   commentIds: number[];
   /** The plan a `pickup` produced or a `build` was approved for. */
   planId?: string;
-  /** The PR head a `review`, `fix` or `ready` run worked on. */
+  /** The PR head a `review`, `fix`, `ready` or PR-round `handback` was for. */
   headSha?: string;
 }
 

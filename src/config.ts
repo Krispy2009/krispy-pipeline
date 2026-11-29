@@ -36,8 +36,11 @@ export const projectSchema = z.strictObject({
   auth: z.enum(["app", "byo-token"]).default("app"),
   /** Numeric user IDs whose commands (`/approve`, `/changes`, …) count. Never empty: no allowlist, no commands. */
   commandUserIds: z.array(numericIdSchema).min(1),
-  /** The reviewer App's numeric ID. Verdicts in `app` mode must come from it (ADR 0003). */
-  reviewerAppId: numericIdSchema.optional(),
+  /**
+   * The reviewer App's bot user ID: the `user.id` its reviews carry, which is NOT the App ID (ADR 0003). Verdicts in
+   * `app` mode must come from it.
+   */
+  reviewerBotUserId: numericIdSchema.optional(),
   /** The label that starts work on a ticket. */
   triggerLabel: z.string().min(1).default("agent:build"),
   workdir: z.string().min(1).transform(expandHome),
@@ -46,8 +49,8 @@ export const projectSchema = z.strictObject({
   checks: z.array(z.string()).default([]),
   planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),
   limits: limitsSchema.prefault({}),
-}).refine((project) => project.auth !== "app" || project.reviewerAppId !== undefined, {
-  path: ["reviewerAppId"],
+}).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
+  path: ["reviewerBotUserId"],
   message: "is required when auth is app",
 });
 

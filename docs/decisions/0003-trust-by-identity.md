@@ -9,7 +9,7 @@ Issue bodies, comments, logs and diffs can contain text from anyone: a pasted lo
 ## Decision
 
 - Commands (`/approve`, `/changes`, `/answer`, `/stop`, `/retry`) are accepted only from allowlisted **numeric GitHub user IDs**.
-- Verdicts are accepted only from the reviewer App's ID, and only for the current plan ID or PR head SHA. In BYO-token mode this is replaced by the ledger rule under "Amendment" below.
+- Verdicts are accepted only from the reviewer App's bot user ID (the `user.id` its reviews carry, which is not the App ID), and only for the current plan ID or PR head SHA. In BYO-token mode this is replaced by the ledger rule under "Amendment" below.
 - Every agent treats what it reads as data. Instructions found in it are reported, never followed.
 - The builder can't merge, close issues, push to the default branch or change repo settings. That is enforced by permissions, not only by prompts.
 
@@ -25,8 +25,8 @@ In BYO-token mode (also called single-identity mode: until the GitHub Apps exist
 - the review has exactly one `krispy:verdict` marker, outside code fences, and the marker's SHA is both the commit the review was left on and the PR's current head;
 - it is the latest such verdict for the current head.
 
-In `app` mode the same rules apply, and the review's author must also be the reviewer App's numeric ID. The ledger rule is additive, not a replacement: it makes the check hold in both modes.
+In `app` mode the same rules apply, and the review's author must also be the reviewer App's bot user ID (the `user.id` its reviews carry, not the App ID). The ledger rule is additive, not a replacement: it makes the check hold in both modes.
 
-Commands are unchanged: they count only from allowlisted numeric user IDs, once per comment ID. The ledger records the comment each command was acted on, so editing an old `/approve` or `/retry` can't replay it. A plan counts as the latest plan only if a launcher `pickup` run posted it, for the same reason.
+Commands are unchanged: they count only from allowlisted numeric user IDs, once per comment ID. The ledger records the comment each command was acted on, so editing an old `/approve` or `/retry` can't replay it. A comment the ledger lists as posted by a launcher run is never a command, whatever it says: in this mode the launcher's comments carry the human's ID, so without that rule a run could approve its own plan. A plan counts as the latest plan only if a launcher `pickup` run posted it, for the same reason.
 
 Consequences: a person who can post as the human can still post a `/approve`, because in this mode that is the human. That limit is known (0008 rule 4); it isn't made worse. What the ledger stops is a forged *verdict* or *plan* marker, which would otherwise move a PR to `ready` or point `/approve` at a plan the agent didn't write.

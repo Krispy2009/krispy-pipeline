@@ -44,7 +44,7 @@ export interface RunFinished {
 
 export type DecideEvent = LauncherEvent | RunFinished;
 
-export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerAppId" | "limits" | "triggerLabel">;
+export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel">;
 
 type Comment = TicketState["comments"][number];
 
@@ -87,7 +87,7 @@ interface Verdict {
 
 /**
  * Verdicts that count (ADR 0003): the review was posted by a launcher `review` run listed in the ledger, carries exactly
- * one verdict marker whose SHA is the commit the review was left on, and, in `app` mode, comes from the reviewer App.
+ * one verdict marker whose SHA is the commit the review was left on, and, in `app` mode, comes from the reviewer App's bot user ID.
  * In BYO-token mode every bot posts as the human, so the ledger is the only proof of who posted it.
  */
 function trustedVerdicts(pr: PrState, runs: readonly RunRecord[], config: DecideConfig): Verdict[] {
@@ -95,7 +95,7 @@ function trustedVerdicts(pr: PrState, runs: readonly RunRecord[], config: Decide
   const verdicts: Verdict[] = [];
   for (const review of pr.reviews) {
     if (!posted.has(review.id)) continue;
-    if (config.auth === "app" && (config.reviewerAppId === undefined || review.authorId !== config.reviewerAppId)) continue;
+    if (config.auth === "app" && (config.reviewerBotUserId === undefined || review.authorId !== config.reviewerBotUserId)) continue;
     const found = parseMarkers(review.body).filter((marker) => marker.kind === "verdict");
     const only = found.length === 1 ? found[0] : undefined;
     if (only?.kind !== "verdict" || only.sha !== review.commitId) continue;
@@ -118,6 +118,16 @@ function latestPlan(state: TicketState, runs: readonly RunRecord[]): { id: strin
 
 function isAllowlisted(config: DecideConfig, userId: number): boolean {
   return config.commandUserIds.includes(userId);
+}
+
+/** Every comment or review ID a launcher run created. In BYO-token mode these carry the human's ID, so ID alone can't tell them apart. */
+function postedByLauncher(runs: readonly RunRecord[]): ReadonlySet<number> {
+  return new Set(runs.flatMap((run) => run.commentIds));
+}
+
+/** A comment a person wrote: from an allowlisted ID and not one a launcher run posted. Only these can hold a command. */
+function isHumanCommand(comment: Comment, launcher: ReadonlySet<number>, config: DecideConfig): boolean {
+  return isAllowlisted(config, comment.authorId) && !launcher.has(comment.id);
 }
 
 // ---- Events ----
@@ -147,7 +157,16 @@ function pickupOrHandback(
   const rounds = planRounds(runs);
   const max = config.limits.maxPlanRounds;
   if (rounds >= max) {
-    return { action: "handback", reason: `${rounds} plan rounds are used (limit ${max}); the ticket goes back to the human`, issue: state.issue };
+    // Once per ticket: a relabel or a new `/changes` comment shouldn't post the same handback again.
+    if (runs.some((run) => run.command === "handback" && run.headSha === undefined)) {
+      return ignore("the ticket was already handed back after the plan rounds ran out");
+    }
+    return {
+      action: "handback",
+      reason: `${rounds} plan rounds are used (limit ${max}); the ticket goes back to the human`,
+      issue: state.issue,
+      ...(triggerCommentId === undefined ? {} : { triggerCommentId }),
+    };
   }
   return {
     action: "pickup",
@@ -167,6 +186,7 @@ function onComment(
   const index = state.comments.findIndex((comment) => comment.id === event.commentId);
   const comment = state.comments[index];
   if (comment === undefined) return ignore("the comment no longer exists");
+  if (postedByLauncher(runs).has(comment.id)) return ignore("the comment was posted by a launcher run, so it isn't a human command");
   if (runs.some((run) => run.triggerCommentId === comment.id)) return ignore("the command in this comment was already acted on");
   if (!isAllowlisted(config, comment.authorId)) return ignore("the comment's author isn't allowlisted");
   if (!state.open) return ignore("the issue is closed");
@@ -189,9 +209,10 @@ function onApprove(
   if (plan === undefined) return ignore("there's no plan from a launcher run to approve");
   if (index < plan.index) return ignore("the approval was posted before the latest plan");
   if (planId !== undefined && planId !== plan.id) return ignore(`the approval names plan ${planId}, but the latest is ${plan.id}`);
+  const launcher = postedByLauncher(runs);
   const revising = state.comments
     .slice(plan.index + 1)
-    .some((later) => isAllowlisted(config, later.authorId) && parseCommand(later.body)?.name === "changes");
+    .some((later) => isHumanCommand(later, launcher, config) && parseCommand(later.body)?.name === "changes");
   if (revising) return ignore("changes were requested on the latest plan, so it needs revising first");
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
   if (runs.some((run) => run.command === "build" && run.planId === plan.id && run.outcome === "done")) {
@@ -230,6 +251,10 @@ function onHeadChanged(
   const rounds = trustedVerdicts(pr, runs, config).length;
   const max = config.limits.maxPrRounds;
   if (rounds >= max) {
+    // Once per ticket: a push after the hand-over shouldn't post the same handback again.
+    if (runs.some((run) => run.command === "handback" && run.headSha !== undefined)) {
+      return ignore("the PR was already handed back after the agent reviews ran out");
+    }
     return {
       action: "handback",
       reason: `${rounds} agent reviews are used (limit ${max}); the PR goes to the human (ADR 0009)`,

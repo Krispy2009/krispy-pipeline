@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configDir, loadProjects, projectSchema } from "./config.js";
 
-const ids = "commandUserIds: [1001]\nreviewerAppId: 2002\n";
+const ids = "commandUserIds: [1001]\nreviewerBotUserId: 2002\n";
 const widgets = `id: widgets\nrepo: acme/widgets\nworkdir: /srv/widgets\n${ids}`;
 const gadgets = `id: gadgets\nrepo: acme/gadgets\nworkdir: /srv/gadgets\n${ids}`;
 
@@ -35,7 +35,7 @@ const base = {
   repo: "acme/widgets",
   workdir: "/srv/widgets",
   commandUserIds: [1001],
-  reviewerAppId: 2002,
+  reviewerBotUserId: 2002,
 };
 
 describe("projectSchema", () => {
@@ -76,17 +76,17 @@ describe("projectSchema", () => {
     expect(projectSchema.safeParse({ ...base, commandUserIds: [id] }).success).toBe(false);
   });
 
-  it("requires the reviewer App ID in app mode, and only there", () => {
+  it("requires the reviewer bot user ID in app mode, and only there", () => {
     const without: Record<string, unknown> = { ...base };
-    delete without.reviewerAppId;
+    delete without.reviewerBotUserId;
     const result = projectSchema.safeParse(without);
     expect(result.success).toBe(false);
-    expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain("reviewerAppId");
+    expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain("reviewerBotUserId");
     expect(projectSchema.safeParse({ ...without, auth: "byo-token" }).success).toBe(true);
   });
 
-  it("rejects a reviewer App ID that is a login", () => {
-    expect(projectSchema.safeParse({ ...base, reviewerAppId: "reviewer-bot" }).success).toBe(false);
+  it("rejects a reviewer bot user ID that is a login", () => {
+    expect(projectSchema.safeParse({ ...base, reviewerBotUserId: "reviewer-bot" }).success).toBe(false);
   });
 
   it("rejects an unknown key in limits", () => {
@@ -137,7 +137,7 @@ describe("projectSchema", () => {
       tracker: "github",
       auth: "app",
       commandUserIds: [1001],
-      reviewerAppId: 2002,
+      reviewerBotUserId: 2002,
       triggerLabel: "agent:build",
       workdir: join(homedir(), "krispy/widgets"),
       decisions: "docs/decisions/",

@@ -16,7 +16,9 @@ const ISSUE = 12;
 const PR = 40;
 const HUMAN = 1001;
 const STRANGER = 999;
-const REVIEWER_APP = 2002;
+/** The `user.id` the reviewer App's reviews carry. Not the App ID, which is a different number (ADR 0003). */
+const REVIEWER_BOT = 2002;
+const REVIEWER_APP_ID = 3003;
 const SHA_A = "a".repeat(40);
 const SHA_B = "b".repeat(40);
 const SHA_C = "c".repeat(40);
@@ -28,12 +30,12 @@ const PLAN2 = "p12-202611290900";
 const config: DecideConfig = {
   auth: "app",
   commandUserIds: [HUMAN],
-  reviewerAppId: REVIEWER_APP,
+  reviewerBotUserId: REVIEWER_BOT,
   triggerLabel: "agent:build",
   limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
 };
 const byoToken: DecideConfig = { ...config, auth: "byo-token" };
-const appWithoutId: DecideConfig = { ...config, reviewerAppId: undefined };
+const appWithoutId: DecideConfig = { ...config, reviewerBotUserId: undefined };
 
 // ---- Builders ----
 
@@ -96,7 +98,7 @@ const planComment = (id: number, plan: string): CommentState =>
 
 const review = (id: number, value: "approve" | "changes", sha: string, over: Partial<ReviewState> = {}): ReviewState => ({
   id,
-  authorId: REVIEWER_APP,
+  authorId: REVIEWER_BOT,
   commitId: sha,
   body: `Review.\n\n<!-- krispy:verdict=${value} sha=${sha} -->`,
   ...over,
@@ -581,14 +583,21 @@ const verdictRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "app mode: a verdict from someone other than the reviewer App → ignore",
+    name: "app mode: a verdict whose author is the App ID rather than the bot user ID → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A, { authorId: REVIEWER_APP_ID })]),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "app mode: a verdict from someone other than the reviewer bot → ignore",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { authorId: HUMAN })]),
     history: reviewed(1),
     expected: ignore,
   },
   {
-    name: "app mode with no reviewer App ID configured → ignore",
+    name: "app mode with no reviewer bot user ID configured → ignore",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A)]),
     history: reviewed(1),
@@ -721,6 +730,119 @@ const checksRows: Row[] = [
   { name: "no PR in state → ignore", event: checksEvent(SHA_A), state: planned(), history: planLedger, expected: ignore },
 ];
 
+const launcherRows: Row[] = [
+  {
+    name: "BYO-token: a /approve posted by a launcher run counts as no command → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [...planLedger, run("build", { commentIds: [600], outcome: "failed" })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "BYO-token: a /approve with a plan ID posted by a pickup run → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, `/approve ${PLAN1}`)]),
+    history: [run("pickup", { commentIds: [500, 600], planId: PLAN1 })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "BYO-token: a /changes posted by a launcher run → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes")]),
+    history: [...planLedger, run("build", { commentIds: [600] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "app mode: a launcher comment is ignored too → ignore",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [...planLedger, run("build", { commentIds: [600] })],
+    expected: ignore,
+  },
+  {
+    name: "a /changes the launcher posted doesn't block a person's /approve → build",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes"), comment(700, "/approve")]),
+    history: [...planLedger, run("build", { commentIds: [600], outcome: "failed" })],
+    config: byoToken,
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 700 },
+  },
+  {
+    name: "a ledger entry for another ticket doesn't hide a person's comment → build",
+    event: commentEvent(600),
+    state: planned([comment(600, "/approve")]),
+    history: [...planLedger, run("build", { issue: 77, commentIds: [600] })],
+    config: byoToken,
+    expected: { action: "build", triggerCommentId: 600 },
+  },
+];
+
+const threeRounds: History = [planRun(500, PLAN1), planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002")];
+const handedBackPlan = run("handback");
+const handedBackPr = run("handback", { headSha: SHA_B });
+
+const handbackRows: Row[] = [
+  {
+    name: "a /changes handback carries the command comment, so the ledger can record it",
+    event: commentEvent(600),
+    state: planned([comment(600, "/changes")]),
+    history: threeRounds,
+    expected: { action: "handback", triggerCommentId: 600 },
+  },
+  {
+    name: "a /changes already handed back, then edited (a new event ID) → ignore",
+    event: commentEvent(600, { id: commentEventId(600, "2026-11-29T08:30:00Z"), updatedAt: "2026-11-29T08:30:00Z" }),
+    state: planned([comment(600, "/changes now with more detail")]),
+    history: [...threeRounds, run("handback", { triggerCommentId: 600 })],
+    expected: ignore,
+  },
+  {
+    name: "a relabel after the plan rounds ran out was already handed back → ignore",
+    event: labelled({ id: labelledEventId(ISSUE, "agent:build", T2), labelledAt: T2 }),
+    state: ticket(),
+    history: [...threeRounds, handedBackPlan],
+    expected: ignore,
+  },
+  {
+    name: "a new /changes after that handback → ignore",
+    event: commentEvent(800),
+    state: planned([comment(800, "/changes again")]),
+    history: [...threeRounds, run("handback", { triggerCommentId: 600 })],
+    expected: ignore,
+  },
+  {
+    name: "a plan handback leaves the PR rounds alone → handback for the PR",
+    event: headEvent(SHA_C),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_B)], { headSha: SHA_C }),
+    history: [...reviewed(1, 2, 3), handedBackPlan],
+    expected: { action: "handback", pr: PR, sha: SHA_C },
+  },
+  {
+    name: "a new head after the PR was handed back → ignore",
+    event: headEvent(SHA_C),
+    state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_B)], { headSha: SHA_C }),
+    history: [...reviewed(1, 2, 3), handedBackPr],
+    expected: ignore,
+  },
+  {
+    name: "a PR handback leaves the plan rounds alone → handback for the plan",
+    event: labelled(),
+    state: ticket(),
+    history: [...threeRounds, handedBackPr],
+    expected: { action: "handback", issue: ISSUE },
+  },
+  {
+    name: "another ticket's handback doesn't count → handback",
+    event: labelled(),
+    state: ticket(),
+    history: [...threeRounds, run("handback", { issue: 77 })],
+    expected: { action: "handback" },
+  },
+];
+
 const otherRows: Row[] = [
   {
     name: "an issue edit doesn't start work → ignore",
@@ -745,6 +867,8 @@ describe("decide", () => {
     ["PR head changed", headRows],
     ["verdicts", verdictRows],
     ["checks completed", checksRows],
+    ["comments posted by the launcher", launcherRows],
+    ["handbacks", handbackRows],
     ["other events", otherRows],
   ];
   for (const [title, rows] of groups) {
