@@ -24,6 +24,8 @@ export class FakeGitHub implements GitHubClient {
   /** When set, the next request for this repo fails with a rate limit until `resetAt`. */
   rateLimit: { repo: string; resetAt: Date } | undefined;
   readonly calls: string[] = [];
+  /** The `unchanged` flag each successful request returned, in the same order as `calls` (failed requests have none). */
+  readonly unchangedLog: { path: string; unchanged: boolean }[] = [];
   private readonly last = new Map<string, string>();
 
   repo(name: string): FakeRepo {
@@ -51,6 +53,7 @@ export class FakeGitHub implements GitHubClient {
     const json = JSON.stringify(body);
     const unchanged = this.last.get(path) === json;
     this.last.set(path, json);
+    this.unchangedLog.push({ path, unchanged });
     return { data: schema.parse(body), unchanged };
   }
 

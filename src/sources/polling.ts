@@ -17,6 +17,8 @@ export const DEFAULT_INTERVAL_MS = 45_000;
 /** ADR 0008 keeps 0001's 30–60 s polling interval. */
 export const MIN_INTERVAL_MS = 30_000;
 export const MAX_INTERVAL_MS = 60_000;
+/** How far back the first comment poll of a repo looks, to absorb clock skew against GitHub. */
+const BASELINE_MARGIN_MS = 5 * 60_000;
 const PER_PAGE = 100;
 
 const repoName = z
@@ -133,7 +135,16 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
   const { client } = options;
   const file = options.cursorFile ?? cursorPath();
   const now = options.now ?? Date.now;
-  const onError = options.onError ?? defaultOnError;
+  const reportError = options.onError ?? defaultOnError;
+  // A faulty caller callback must not stop polling: an `onError` throw would skip the remaining repos, and a throw
+  // out of `pollAll()` would be an unhandled rejection.
+  const onError = (repo: string, err: unknown): void => {
+    try {
+      reportError(repo, err);
+    } catch {
+      // Ignored on purpose.
+    }
+  };
 
   let cursor: Cursor | undefined;
   let onEvent: ((event: LauncherEvent) => void | Promise<void>) | undefined;
@@ -147,7 +158,11 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
     try {
       await pollRepos();
     } finally {
-      options.onPollEnd?.();
+      try {
+        options.onPollEnd?.();
+      } catch (err) {
+        onError("", err);
+      }
     }
   }
 
@@ -232,7 +247,9 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
 
     // 3. Comments on issues and PRs, created or edited since the last poll. Ascending by update time, so a full page
     // is picked up where it left off on the next poll.
-    const since = previous?.commentsSince ?? new Date(now()).toISOString();
+    // The first-poll baseline starts a few minutes back, in case this machine's clock runs ahead of GitHub's. The
+    // baseline emits nothing, and `commentsSince` then moves on to GitHub's own timestamps.
+    const since = previous?.commentsSince ?? new Date(now() - BASELINE_MARGIN_MS).toISOString();
     const seenAtSince = new Set(previous?.commentsAtSince ?? []);
     const commentsPath =
       `${base}/issues/comments?sort=updated&direction=asc&per_page=${PER_PAGE}&since=${encodeURIComponent(since)}`;

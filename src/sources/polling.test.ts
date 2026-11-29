@@ -232,10 +232,12 @@ describe("PollingSource", () => {
     w.pulls.push(ghPull(12, WIDGETS, "krispy/12-x", SHA_A));
     w.checkSuites[SHA_A] = [ghSuite(55, 15368, "completed", "success", at(-5))];
     const { events, tick } = await run();
-    const before = github.calls.length;
+    const before = github.unchangedLog.length;
     await tick();
     await tick();
-    expect(github.calls.length).toBeGreaterThan(before);
+    const quiet = github.unchangedLog.slice(before);
+    expect(quiet.length).toBeGreaterThan(0);
+    expect(quiet.every((r) => r.unchanged)).toBe(true);
     expect(events).toEqual([]);
   });
 
@@ -315,6 +317,54 @@ describe("PollingSource", () => {
     fail = false;
     await tick();
     expect(delivered).toEqual([`comment:900:${at(10)}`]);
+  });
+
+  it("catches a comment posted just after the baseline even if the local clock runs ahead of GitHub's", async () => {
+    const { events, tick } = await run();
+    // GitHub stamps this 2 minutes earlier than the local clock says "now".
+    github.repo(WIDGETS).comments.push(ghComment(900, WIDGETS, 7, 101, "/approve", at(-120)));
+    await tick();
+    expect(ids(events)).toEqual([`comment:900:${at(-120)}`]);
+  });
+
+  it("keeps polling every repo when the caller's onError and onPollEnd throw", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown): void => {
+      unhandled.push(err);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      let ended: () => void = () => undefined;
+      const events: LauncherEvent[] = [];
+      const source = createPollingSource({
+        client: github,
+        repos: [WIDGETS, GADGETS],
+        cursorFile: join(dir, "cursor.json"),
+        onError: () => {
+          throw new Error("bad onError");
+        },
+        onPollEnd: () => {
+          ended();
+          throw new Error("bad onPollEnd");
+        },
+      });
+      sources.push(source);
+      await source.start((event) => {
+        events.push(event);
+      });
+      github.failing.add(WIDGETS);
+      github.repo(GADGETS).comments.push(ghComment(901, GADGETS, 3, 101, "g", at(10)));
+      const done = new Promise<void>((resolve) => {
+        ended = resolve;
+      });
+      await vi.advanceTimersByTimeAsync(DEFAULT_INTERVAL_MS);
+      await done;
+      expect(ids(events)).toEqual([`comment:901:${at(10)}`]);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 
   it("pauses every repo until a rate limit resets", async () => {
