@@ -5,8 +5,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { configDir, loadProjects, projectSchema } from "./config.js";
 
-const widgets = "id: widgets\nrepo: acme/widgets\nworkdir: /srv/widgets\n";
-const gadgets = "id: gadgets\nrepo: acme/gadgets\nworkdir: /srv/gadgets\n";
+const ids = "commandUserIds: [1001]\nreviewerAppId: 2002\n";
+const widgets = `id: widgets\nrepo: acme/widgets\nworkdir: /srv/widgets\n${ids}`;
+const gadgets = `id: gadgets\nrepo: acme/gadgets\nworkdir: /srv/gadgets\n${ids}`;
 
 let dir: string;
 beforeEach(() => {
@@ -29,7 +30,13 @@ function thrown(fn: () => unknown): string {
   throw new Error("expected to throw");
 }
 
-const base = { id: "widgets", repo: "acme/widgets", workdir: "/srv/widgets" };
+const base = {
+  id: "widgets",
+  repo: "acme/widgets",
+  workdir: "/srv/widgets",
+  commandUserIds: [1001],
+  reviewerAppId: 2002,
+};
 
 describe("projectSchema", () => {
   it("applies defaults for optional fields", () => {
@@ -41,6 +48,7 @@ describe("projectSchema", () => {
       setup: [],
       checks: [],
       planApproval: "human",
+      triggerLabel: "agent:build",
       limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
   });
@@ -55,6 +63,30 @@ describe("projectSchema", () => {
 
   it("rejects an unknown top-level key", () => {
     expect(projectSchema.safeParse({ ...base, extra: 1 }).success).toBe(false);
+  });
+
+  it("requires a non-empty allowlist of numeric command user IDs", () => {
+    const without: Record<string, unknown> = { ...base };
+    delete without.commandUserIds;
+    expect(projectSchema.safeParse(without).success).toBe(false);
+    expect(projectSchema.safeParse({ ...base, commandUserIds: [] }).success).toBe(false);
+  });
+
+  it.each([["octocat"], [0], [-1], [1.5], ["1001"]])("rejects the command user ID %j", (id) => {
+    expect(projectSchema.safeParse({ ...base, commandUserIds: [id] }).success).toBe(false);
+  });
+
+  it("requires the reviewer App ID in app mode, and only there", () => {
+    const without: Record<string, unknown> = { ...base };
+    delete without.reviewerAppId;
+    const result = projectSchema.safeParse(without);
+    expect(result.success).toBe(false);
+    expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain("reviewerAppId");
+    expect(projectSchema.safeParse({ ...without, auth: "byo-token" }).success).toBe(true);
+  });
+
+  it("rejects a reviewer App ID that is a login", () => {
+    expect(projectSchema.safeParse({ ...base, reviewerAppId: "reviewer-bot" }).success).toBe(false);
   });
 
   it("rejects an unknown key in limits", () => {
@@ -104,6 +136,9 @@ describe("projectSchema", () => {
       repo: "acme/widgets",
       tracker: "github",
       auth: "app",
+      commandUserIds: [1001],
+      reviewerAppId: 2002,
+      triggerLabel: "agent:build",
       workdir: join(homedir(), "krispy/widgets"),
       decisions: "docs/decisions/",
       planApproval: "human",

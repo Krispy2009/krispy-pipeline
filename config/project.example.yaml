@@ -3,6 +3,9 @@ id: widgets
 repo: acme/widgets
 tracker: github            # github | linear (later)
 auth: app                  # app | byo-token
+commandUserIds: [1001]     # numeric GitHub user IDs whose /approve and /changes count (never logins)
+reviewerAppId: 2002        # numeric ID of the reviewer App; required when auth: app
+triggerLabel: agent:build  # label that starts work on a ticket
 workdir: ~/krispy/widgets
 decisions: docs/decisions/
 setup:
