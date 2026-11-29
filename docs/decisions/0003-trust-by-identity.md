@@ -19,7 +19,7 @@ Login renames and display names can't spoof anything. In BYO-token mode the bots
 
 ## Amendment, 2026-11-29: verdicts are trusted by the run ledger when everything posts as one identity
 
-In BYO-token mode (also called single-identity mode: until the GitHub Apps exist, the launcher's runs post with the human's own token) a verdict's author is the human, so the reviewer App's ID can't tell a launcher review from a comment the human or anyone with their token typed. Author ID therefore proves nothing about a verdict there. A verdict counts only if all of these hold:
+In BYO-token mode (also called single-identity mode: until the GitHub Apps exist, the launcher's runs post with the human's own token) a verdict's author is the human and there is no reviewer bot user ID to check, so the author ID can't tell a launcher review from a comment the human, or anyone with their token, typed. A verdict counts only if all of these hold:
 
 - the run ledger shows a launcher `review` run posted that review's ID. The launcher records every review ID a run creates, so a review typed by hand, or pasted from a log, isn't in the ledger and doesn't count;
 - the review has exactly one `krispy:verdict` marker, outside code fences, and the marker's SHA is both the commit the review was left on and the PR's current head;
