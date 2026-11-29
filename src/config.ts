@@ -45,6 +45,11 @@ export const projectSchema = z.strictObject({
   triggerLabel: z.string().min(1).default("agent:build"),
   workdir: z.string().min(1).transform(expandHome),
   decisions: z.string().default("docs/decisions/"),
+  /**
+   * Tools a headless run may use, as Claude Code `--allowedTools` rules. Must not be empty and must not hold a wildcard
+   * Bash rule: the runner checks both before it starts anything (`LocalRunner`).
+   */
+  allowedTools: z.array(z.string()).default([]),
   setup: z.array(z.string()).default([]),
   checks: z.array(z.string()).default([]),
   planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),

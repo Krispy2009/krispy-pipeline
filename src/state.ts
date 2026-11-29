@@ -58,6 +58,8 @@ export interface RunRecord {
   triggerCommentId?: number;
   /** Comments and reviews the run created. A verdict is trusted only if its ID is listed here (ADR 0003). */
   commentIds: number[];
+  /** The Claude session the run used, so a later run can resume it (see `sessionToResume`). */
+  sessionId?: string;
   /** The plan a `pickup` produced or a `build` was approved for. */
   planId?: string;
   /** The PR head a `review`, `fix`, `ready` or PR-round `handback` was for. */

@@ -45,6 +45,7 @@ describe("projectSchema", () => {
       tracker: "github",
       auth: "app",
       decisions: "docs/decisions/",
+      allowedTools: [],
       setup: [],
       checks: [],
       planApproval: "human",
@@ -87,6 +88,12 @@ describe("projectSchema", () => {
 
   it("rejects a reviewer bot user ID that is a login", () => {
     expect(projectSchema.safeParse({ ...base, reviewerBotUserId: "reviewer-bot" }).success).toBe(false);
+  });
+
+  it("reads allowedTools from the example, and defaults it to empty so a runner can refuse it", () => {
+    expect(projectSchema.parse(base).allowedTools).toEqual([]);
+    expect(projectSchema.parse({ ...base, allowedTools: ["Read", "Bash(git:*)"] }).allowedTools).toEqual(["Read", "Bash(git:*)"]);
+    expect(projectSchema.safeParse({ ...base, allowedTools: "Read" }).success).toBe(false);
   });
 
   it("rejects an unknown key in limits", () => {

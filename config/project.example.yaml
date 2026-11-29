@@ -8,6 +8,24 @@ reviewerBotUserId: 2002    # the reviewer App's bot user ID (the user.id on its 
 triggerLabel: agent:build  # label that starts work on a ticket
 workdir: ~/krispy/widgets
 decisions: docs/decisions/
+allowedTools:              # what a headless run may use; never a bare Bash or Bash(*)
+  - Read
+  - Grep
+  - Glob
+  - Write
+  - Edit
+  - Agent
+  - Bash(gh issue view:*)
+  - Bash(gh issue comment:*)
+  - Bash(gh pr view:*)
+  - Bash(gh pr create:*)
+  - Bash(gh pr comment:*)
+  - Bash(gh pr checkout:*)
+  - Bash(gh pr diff:*)
+  - Bash(gh api:*)
+  - Bash(gh repo view:*)
+  - Bash(git:*)
+  - Bash(pnpm:*)
 setup:
   - docker compose -p widgets-slot${SLOT} up -d db
   - pnpm install --frozen-lockfile

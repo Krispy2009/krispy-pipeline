@@ -10,7 +10,7 @@ import { z } from "zod";
 
 const planId = z.string().regex(/^p\d+-\d{12}$/, "must look like p<issue>-<YYYYMMDDHHmm>");
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/, "must be a full lowercase commit SHA");
-const prNumber = z.string().regex(/^[1-9]\d{0,9}$/).transform(Number);
+const prNumber = z.number().int().positive();
 
 const planMarker = z.strictObject({ kind: z.literal("plan"), id: planId });
 const approveMarker = z.strictObject({ kind: z.literal("approve"), plan: planId });
@@ -24,7 +24,8 @@ const verdictMarker = z.strictObject({
   sha,
 });
 
-const markerSchema = z.union([planMarker, approveMarker, resultMarker, verdictMarker]);
+/** Parses a marker and its own output alike: `pr` is a number once parsed. */
+export const markerSchema = z.union([planMarker, approveMarker, resultMarker, verdictMarker]);
 
 export type Marker = z.output<typeof markerSchema>;
 export type MarkerKind = Marker["kind"];
@@ -32,16 +33,19 @@ export type MarkerKind = Marker["kind"];
 const LINE = /^<!-- krispy:(\S.*?) -->$/;
 const FENCE_OPEN = /^\s*(`{3,}|~{3,})/;
 const RESERVED = new Set(["kind", "value"]);
+const PR_NUMBER = /^[1-9]\d{0,9}$/;
 
 /** `key=value` tokens after the head token. Undefined when one is malformed, repeated or reserved. */
-function pairs(tokens: string[]): Record<string, string> | undefined {
-  const result: Record<string, string> = {};
+function pairs(tokens: string[]): Record<string, string | number> | undefined {
+  const result: Record<string, string | number> = {};
   for (const token of tokens) {
     const eq = token.indexOf("=");
     if (eq <= 0) return undefined;
     const key = token.slice(0, eq);
     if (RESERVED.has(key) || Object.hasOwn(result, key)) return undefined;
-    result[key] = token.slice(eq + 1);
+    const value = token.slice(eq + 1);
+    // `pr` is the only numeric attribute; anything that isn't a plain number stays a string and fails validation.
+    result[key] = key === "pr" && PR_NUMBER.test(value) ? Number(value) : value;
   }
   return result;
 }
