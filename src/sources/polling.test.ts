@@ -15,7 +15,13 @@ import {
   SHA_B,
 } from "../testing/fake-github.js";
 import { CursorError } from "./cursor.js";
-import { createPollingSource, DEFAULT_INTERVAL_MS, type PollingSourceOptions } from "./polling.js";
+import {
+  createPollingSource,
+  DEFAULT_INTERVAL_MS,
+  DEFAULT_MAX_DELIVERY_ATTEMPTS,
+  DeliveryAbandonedError,
+  type PollingSourceOptions,
+} from "./polling.js";
 
 const WIDGETS = "acme/widgets";
 const GADGETS = "acme/gadgets";
@@ -420,6 +426,73 @@ describe("PollingSource", () => {
     await writeFile(join(dir, "cursor.json"), "{not json");
     const source = createPollingSource({ client: github, repos: [WIDGETS], cursorFile: join(dir, "cursor.json") });
     await expect(source.start(() => undefined)).rejects.toBeInstanceOf(CursorError);
+    // Once the file is fixed, the same instance starts.
+    await rm(join(dir, "cursor.json"));
+    sources.push(source);
+    await expect(source.start(() => undefined)).resolves.toBeUndefined();
+  });
+
+  it("emits a labelled event when the label's case differs from the configured one, named as GitHub reports it", async () => {
+    const w = github.repo(WIDGETS);
+    const { events, tick } = await run({ triggerLabel: "agent:build" });
+    w.issueEvents.push(labeledEvent(12, 7, "Agent:Build", 101, at(7)));
+    await tick();
+    expect(events).toEqual([
+      {
+        type: "labelled",
+        repo: WIDGETS,
+        id: `labelled:7:Agent:Build:${at(7)}`,
+        issue: 7,
+        label: "Agent:Build",
+        actorId: 101,
+        labelledAt: at(7),
+      },
+    ]);
+  });
+
+  it("skips an event the handler keeps rejecting, reports it, and delivers the events behind it", async () => {
+    const delivered: string[] = [];
+    const errors: unknown[] = [];
+    let ended: () => void = () => undefined;
+    const source = createPollingSource({
+      client: github,
+      repos: [WIDGETS],
+      cursorFile: join(dir, "cursor.json"),
+      onError: (_repo, error) => errors.push(error),
+      onPollEnd: () => ended(),
+    });
+    sources.push(source);
+    let attempts = 0;
+    await source.start((event) => {
+      if (event.id === `comment:900:${at(10)}`) {
+        attempts += 1;
+        throw new Error("bad payload");
+      }
+      delivered.push(event.id);
+    });
+    const w = github.repo(WIDGETS);
+    w.comments.push(ghComment(900, WIDGETS, 7, 101, "bad", at(10)), ghComment(901, WIDGETS, 7, 101, "/stop", at(11)));
+    const tick = async (): Promise<void> => {
+      const done = new Promise<void>((resolve) => {
+        ended = resolve;
+      });
+      await vi.advanceTimersByTimeAsync(DEFAULT_INTERVAL_MS);
+      await done;
+    };
+    for (let i = 1; i < DEFAULT_MAX_DELIVERY_ATTEMPTS; i++) {
+      await tick();
+      expect(delivered).toEqual([]);
+    }
+    await tick();
+    expect(attempts).toBe(DEFAULT_MAX_DELIVERY_ATTEMPTS);
+    expect(delivered).toEqual([`comment:901:${at(11)}`]);
+    const last = errors.at(-1);
+    expect(last).toBeInstanceOf(DeliveryAbandonedError);
+    expect((last as DeliveryAbandonedError).eventId).toBe(`comment:900:${at(10)}`);
+    // The cursor moved on: neither comment comes back.
+    await tick();
+    expect(attempts).toBe(DEFAULT_MAX_DELIVERY_ATTEMPTS);
+    expect(delivered).toEqual([`comment:901:${at(11)}`]);
   });
 
   it("lowercases repo names in events and the cursor", async () => {

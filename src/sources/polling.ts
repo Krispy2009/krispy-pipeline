@@ -17,6 +17,8 @@ export const DEFAULT_INTERVAL_MS = 45_000;
 /** ADR 0008 keeps 0001's 30–60 s polling interval. */
 export const MIN_INTERVAL_MS = 30_000;
 export const MAX_INTERVAL_MS = 60_000;
+/** How many times one event is delivered to a rejecting handler before the source gives up on it. */
+export const DEFAULT_MAX_DELIVERY_ATTEMPTS = 5;
 /** How far back the first comment poll of a repo looks, to absorb clock skew against GitHub. */
 const BASELINE_MARGIN_MS = 5 * 60_000;
 const PER_PAGE = 100;
@@ -32,6 +34,7 @@ const optionsSchema = z.object({
   intervalMs: z.number().int().min(MIN_INTERVAL_MS).max(MAX_INTERVAL_MS).default(DEFAULT_INTERVAL_MS),
   triggerLabel: z.string().min(1).default("agent:build"),
   headPrefix: z.string().min(1).default("krispy/"),
+  maxDeliveryAttempts: z.number().int().min(1).default(DEFAULT_MAX_DELIVERY_ATTEMPTS),
 });
 
 export interface PollingSourceOptions {
@@ -44,6 +47,12 @@ export interface PollingSourceOptions {
   triggerLabel?: string;
   /** Branch prefix of the pipeline's PRs. */
   headPrefix?: string;
+  /**
+   * How many times one event is handed to a rejecting handler before it is skipped and reported to `onError` as a
+   * `DeliveryAbandonedError`. Without a cap, one bad event would hold up every later event on its repo. The count is
+   * kept in memory, so a restart tries again. Default 5.
+   */
+  maxDeliveryAttempts?: number;
   /** Where the cursor lives. Defaults to `$XDG_STATE_HOME/krispy-pipeline/cursor.json`. */
   cursorFile?: string;
   /** Called when one repo's poll fails; the other repos carry on. Defaults to a line on stderr. */
@@ -52,6 +61,18 @@ export interface PollingSourceOptions {
   onPollEnd?: () => void;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
+}
+
+/** Reported to `onError` when the handler rejected one event `maxDeliveryAttempts` times and the source skipped it. */
+export class DeliveryAbandonedError extends Error {
+  constructor(
+    readonly eventId: string,
+    readonly attempts: number,
+    options: { cause: unknown },
+  ) {
+    super(`gave up delivering ${eventId} after ${attempts} attempts`, options);
+    this.name = "DeliveryAbandonedError";
+  }
 }
 
 // ---- GitHub response shapes: only the fields used. Everything else is ignored. ----
@@ -130,6 +151,7 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
     intervalMs: options.intervalMs,
     triggerLabel: options.triggerLabel,
     headPrefix: options.headPrefix,
+    maxDeliveryAttempts: options.maxDeliveryAttempts,
   });
   const repos = [...new Set(parsed.repos)];
   const { client } = options;
@@ -153,6 +175,8 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
   let started = false;
   let stopped = false;
   let pausedUntil = 0;
+  /** Per repo: how many times each event ID has been rejected by the handler since the repo's cursor last moved. */
+  const failures = new Map<string, Map<string, number>>();
 
   async function pollAll(): Promise<void> {
     try {
@@ -186,13 +210,25 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
     const { next, events } = await observe(repo, previous);
     // A repo seen for the first time is a silent baseline: nothing in its history is replayed.
     if (previous !== undefined) {
+      const rejected = failures.get(repo) ?? new Map<string, number>();
+      failures.set(repo, rejected);
       for (const event of events) {
         if (stopped) return;
-        await onEvent(LauncherEvent.parse(event));
+        const valid = LauncherEvent.parse(event);
+        const attempts = rejected.get(valid.id) ?? 0;
+        if (attempts >= parsed.maxDeliveryAttempts) continue;
+        try {
+          await onEvent(valid);
+        } catch (err) {
+          rejected.set(valid.id, attempts + 1);
+          if (attempts + 1 < parsed.maxDeliveryAttempts) throw err;
+          onError(repo, new DeliveryAbandonedError(valid.id, attempts + 1, { cause: err }));
+        }
       }
     }
     cursor.repos[repo] = next;
     await saveCursor(file, cursor);
+    failures.delete(repo);
   }
 
   /** Reads every endpoint for `repo` and works out the events since `previous`, without emitting anything. */
@@ -210,14 +246,17 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
     let lastIssueEventId = lastSeen;
     for (const e of [...issueEvents].sort((a, b) => a.id - b.id)) {
       lastIssueEventId = Math.max(lastIssueEventId, e.id);
-      if (e.id <= lastSeen || e.event !== "labeled" || e.label?.name !== label) continue;
-      if (e.actor == null || e.issue == null || e.issue.pull_request !== undefined) continue;
+      // GitHub matches label names case-insensitively (the `labels=` filter below does too). The event carries the
+      // name as GitHub reports it, so its ID names the GitHub object.
+      const name = e.label?.name;
+      if (e.id <= lastSeen || e.event !== "labeled" || name?.toLowerCase() !== label.toLowerCase()) continue;
+      if (name === undefined || e.actor == null || e.issue == null || e.issue.pull_request !== undefined) continue;
       events.push({
         type: "labelled",
         repo,
-        id: labelledEventId(e.issue.number, label, e.created_at),
+        id: labelledEventId(e.issue.number, name, e.created_at),
         issue: e.issue.number,
-        label,
+        label: name,
         actorId: e.actor.id,
         labelledAt: e.created_at,
       });
@@ -346,7 +385,13 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
     async start(handler) {
       if (started) throw new Error("PollingSource already started");
       started = true;
-      cursor = await loadCursor(file);
+      try {
+        cursor = await loadCursor(file);
+      } catch (err) {
+        // Let the caller fix the file and start this instance again.
+        started = false;
+        throw err;
+      }
       onEvent = handler;
       inFlight = pollAll().finally(() => {
         inFlight = undefined;

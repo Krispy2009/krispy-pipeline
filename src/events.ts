@@ -10,7 +10,9 @@ import { z } from "zod";
 export interface EventSource {
   /**
    * Begins delivering events. Resolves once the source is running. `onEvent` is awaited, so a source delivers one
-   * event at a time; if it rejects, the source delivers that event again later (at-least-once).
+   * event at a time; if it rejects, the source delivers that event again later (at-least-once). A source may give up
+   * on an event after a bounded number of rejections and report it, so one bad event can't hold up the rest: a
+   * handler should catch errors that retrying won't fix.
    */
   start(onEvent: (event: LauncherEvent) => void | Promise<void>): Promise<void>;
   /** Stops delivering events. Resolves once any delivery in progress has finished. */
