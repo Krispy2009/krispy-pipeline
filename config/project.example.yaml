@@ -13,5 +13,5 @@ checks: [pnpm typecheck, pnpm lint, pnpm test]
 planApproval: human        # human | reviewer-then-human
 limits:
   maxPlanRounds: 3
-  maxPrRounds: 10
+  maxPrRounds: 3
   runMinutes: 60

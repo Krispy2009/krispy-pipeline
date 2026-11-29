@@ -12,5 +12,6 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 | [0004](0004-ticket-is-the-contract.md) | The issue body is the contract | Accepted |
 | [0005](0005-human-merges.md) | A human merges, always | Superseded by 0007 |
 | [0006](0006-ci-without-secrets.md) | CI on GitHub Actions, without secrets | Accepted |
-| [0007](0007-supervised-merge.md) | A human merges, or explicitly asks for the merge | Accepted, amended by 0008 |
+| [0007](0007-supervised-merge.md) | A human merges, or explicitly asks for the merge | Accepted, amended by 0008 and 0009 |
 | [0008](0008-pluggable-sources-and-runners.md) | Pluggable event sources and runners | Accepted, amended 2026-11-29 |
+| [0009](0009-review-budget.md) | Three agent reviews per PR, follow-ups review only the new diff | Accepted |

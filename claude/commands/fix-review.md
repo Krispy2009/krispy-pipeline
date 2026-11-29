@@ -75,4 +75,4 @@ Leave threads unresolved. The next review pass decides whether they're done.
 
 ## 6. Report
 
-Count the verdict reviews on this PR from a trusted ID. Tell me that count, what you fixed, what you pushed back on, what I agreed to defer, which findings came only from the review body, and any threads or reviews you didn't work because their author isn't trusted or their verdict was stale. If the count is 10 or more, say the loop isn't converging and that I should look at it myself. Otherwise suggest `/review-pr $ARGUMENTS`.
+Count the verdict reviews on this PR from a trusted ID. Tell me that count, what you fixed, what you pushed back on, what I agreed to defer, which findings came only from the review body, and any threads or reviews you didn't work because their author isn't trusted or their verdict was stale. If the count is 3 or more, the agent review budget is spent: don't suggest `/review-pr`, say the PR is ready for my review. Otherwise suggest `/review-pr $ARGUMENTS`.
