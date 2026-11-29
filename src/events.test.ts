@@ -128,6 +128,60 @@ describe("event IDs", () => {
   });
 });
 
+describe("event IDs across sources (ADR 0008)", () => {
+  // Invented payloads, trimmed to the fields a source reads. Each pair is the same change seen by the REST API (what
+  // PollingSource reads) and by a webhook (what a push source reads).
+  const rest = {
+    comment: { id: 900, user: { id: 101 }, body: "/approve", updated_at: T1 },
+    pull: { number: 12, head: { sha: SHA_A }, user: { id: 101 } },
+    issue: { number: 7, body: "the body", user: { id: 101 } },
+    labelEvent: { id: 501, event: "labeled", created_at: T1, label: { name: "agent:build" } },
+    suite: { id: 55, head_sha: SHA_A, updated_at: T1 },
+  };
+  const webhook = {
+    issueComment: { action: "edited", comment: { id: 900, updated_at: T1 }, issue: { number: 7 } },
+    pullRequest: { action: "synchronize", pull_request: { number: 12, head: { sha: SHA_A } } },
+    issues: { action: "edited", issue: { number: 7, body: "the body" } },
+    labeled: { action: "labeled", issue: { number: 7 }, label: { name: "agent:build" }, sender: { id: 101 } },
+    checkSuite: { action: "completed", check_suite: { id: 55, head_sha: SHA_A, updated_at: T1 } },
+  };
+
+  it("agree for a comment, a head, a body edit and a check suite", () => {
+    expect(commentEventId(webhook.issueComment.comment.id, webhook.issueComment.comment.updated_at)).toBe(
+      commentEventId(rest.comment.id, rest.comment.updated_at),
+    );
+    expect(headEventId(webhook.pullRequest.pull_request.number, webhook.pullRequest.pull_request.head.sha)).toBe(
+      headEventId(rest.pull.number, rest.pull.head.sha),
+    );
+    expect(issueEditedEventId(7, bodyHash(webhook.issues.issue.body))).toBe(issueEditedEventId(7, bodyHash(rest.issue.body)));
+    expect(
+      checksCompletedEventId(webhook.checkSuite.check_suite.head_sha, webhook.checkSuite.check_suite.id, webhook.checkSuite.check_suite.updated_at),
+    ).toBe(checksCompletedEventId(rest.suite.head_sha, rest.suite.id, rest.suite.updated_at));
+  });
+
+  it("can't be derived for a label from a webhook alone: it has no labelled-at time", () => {
+    expect(Object.keys(webhook.labeled)).not.toContain("labelled_at");
+    expect(JSON.stringify(webhook.labeled)).not.toMatch(/\d{4}-\d{2}-\d{2}T/);
+    // A push source reads the matching `labeled` entry from the issue events API, which polling already uses, and so
+    // derives the same ID from the same `created_at`.
+    expect(labelledEventId(webhook.labeled.issue.number, webhook.labeled.label.name, rest.labelEvent.created_at)).toBe(
+      labelledEventId(7, rest.labelEvent.label.name, rest.labelEvent.created_at),
+    );
+  });
+
+  it("repeat when an object returns to an earlier value, so no ID alone tells A, B, A apart from A, A", () => {
+    // That's why dedupe (`src/dedupe.ts`) compares with the last ID seen for the object, not with every ID seen.
+    expect(issueEditedEventId(7, bodyHash("one"))).toBe(issueEditedEventId(7, bodyHash("one")));
+    expect(issueEditedEventId(7, bodyHash("two"))).not.toBe(issueEditedEventId(7, bodyHash("one")));
+    expect(headEventId(12, SHA_A)).toBe(headEventId(12, SHA_A));
+    expect(headEventId(12, SHA_B)).not.toBe(headEventId(12, SHA_A));
+  });
+
+  it("a label removed and added again gets a new ID, because its labelled-at time differs", () => {
+    expect(labelledEventId(7, "agent:build", "2026-11-22T06:00:00Z")).not.toBe(labelledEventId(7, "agent:build", T1));
+  });
+});
+
 /** Every module specifier a file pulls in: `import ... from`, `import "x"`, `export ... from` and `import("x")`. */
 function moduleSpecifiers(source: string): string[] {
   const pattern =

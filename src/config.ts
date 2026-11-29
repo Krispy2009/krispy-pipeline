@@ -26,17 +26,32 @@ const limitsSchema = z.strictObject({
 const idSchema = z.string().min(1);
 const repoSchema = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "must look like owner/name");
 
+/** A numeric GitHub user or App ID. Logins are never accepted (ADR 0003). */
+const numericIdSchema = z.number().int().positive();
+
 export const projectSchema = z.strictObject({
   id: idSchema,
   repo: repoSchema,
   tracker: z.enum(["github", "linear"]).default("github"),
   auth: z.enum(["app", "byo-token"]).default("app"),
+  /** Numeric user IDs whose commands (`/approve`, `/changes`, …) count. Never empty: no allowlist, no commands. */
+  commandUserIds: z.array(numericIdSchema).min(1),
+  /**
+   * The reviewer App's bot user ID: the `user.id` its reviews carry, which is NOT the App ID (ADR 0003). Verdicts in
+   * `app` mode must come from it.
+   */
+  reviewerBotUserId: numericIdSchema.optional(),
+  /** The label that starts work on a ticket. */
+  triggerLabel: z.string().min(1).default("agent:build"),
   workdir: z.string().min(1).transform(expandHome),
   decisions: z.string().default("docs/decisions/"),
   setup: z.array(z.string()).default([]),
   checks: z.array(z.string()).default([]),
   planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),
   limits: limitsSchema.prefault({}),
+}).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
+  path: ["reviewerBotUserId"],
+  message: "is required when auth is app",
 });
 
 export type Project = z.output<typeof projectSchema>;
