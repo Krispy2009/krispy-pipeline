@@ -1,0 +1,335 @@
+import { spawn } from "node:child_process";
+import { redact, stripControl } from "../github/errors.js";
+import { scrubbedEnv, type TokenProvider } from "../github/token.js";
+import { parseMarkers, type Marker } from "../markers.js";
+import { promptFor, RunResult, type RunRequest, type Runner } from "../runner.js";
+import { StreamReader, type StreamSummary } from "./stream.js";
+import { createWorktree, originMatches, originUrl, removeWorktree, WorktreeError } from "./worktree.js";
+
+/**
+ * `LocalRunner` (ADR 0008): runs Claude Code headless on this machine, in a git worktree under the project's workdir.
+ *
+ * Secrets and identity (rule 3): the token comes from the `TokenProvider`, which reads the `gh` keyring entry, and goes
+ * only into the child's environment. It is never put in argv, written to a file or logged. The run posts as the
+ * token's owner (BYO-token mode, ADR 0003).
+ *
+ * Limits (rule 4): the run may use only the tools in the project's `allowedTools`, never a skip-permissions mode, and a
+ * fixed deny list rules out the steps no run may take. Until a scoped token exists (#28) the token still carries the
+ * human's rights, so these limits rest on the tool list, not on the token.
+ */
+
+export class RunnerConfigError extends Error {
+  override name = "RunnerConfigError";
+}
+
+/** Steps no run may take, whatever the project allows. A deny rule beats an allow rule in Claude Code. */
+export const DENIED_TOOLS: readonly string[] = [
+  "Bash(gh pr merge:*)",
+  "Bash(gh pr ready:*)",
+  "Bash(gh pr close:*)",
+  "Bash(gh pr review:*)",
+  "Bash(gh issue close:*)",
+  "Bash(gh issue delete:*)",
+  "Bash(gh repo edit:*)",
+  "Bash(gh repo delete:*)",
+  "Bash(gh auth:*)",
+  "Bash(gh secret:*)",
+  "Bash(gh workflow:*)",
+  "Bash(gh api *merge*)",
+  "Bash(gh api *--method DELETE*)",
+  "Bash(gh api *-X DELETE*)",
+  "Bash(git push --force:*)",
+  "Bash(git push -f:*)",
+  "Bash(git push --force-with-lease:*)",
+  "Bash(git push --delete:*)",
+  "Bash(env:*)",
+  "Bash(printenv:*)",
+];
+
+/** Commands that run another command, so allowing one allows everything. */
+const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env", "sudo", "xargs", "eval", "exec", "nohup", "su", "doas"]);
+const TOOL_RULE = /^([A-Za-z_][\w.:-]*)(?:\(([\s\S]*)\))?$/;
+
+/**
+ * Throws `RunnerConfigError` unless `tools` is a usable allowlist: not empty, every rule well formed and not starting
+ * with `-` (it would be read as a flag), no bare `Bash`, no wildcard `Bash` rule, no shell, and nothing the deny list
+ * rules out.
+ */
+export function validateAllowedTools(tools: readonly string[]): void {
+  if (tools.length === 0) throw new RunnerConfigError("allowedTools is empty: a run needs an explicit tool list");
+  for (const raw of tools) {
+    const rule = raw.trim();
+    const match = TOOL_RULE.exec(rule);
+    if (match?.[1] === undefined) throw new RunnerConfigError(`allowedTools has a malformed rule: ${JSON.stringify(rule)}`);
+    if (DENIED_TOOLS.includes(rule)) throw new RunnerConfigError(`allowedTools allows a step that is always denied: ${rule}`);
+    if (match[1].toLowerCase() !== "bash") continue;
+    const specifier = match[2]?.trim();
+    if (specifier === undefined || specifier === "") throw new RunnerConfigError(`allowedTools has a wildcard Bash rule: ${rule}`);
+    const command = specifier.replace(/:\*$/, "").trim();
+    const first = command.split(/\s+/)[0] ?? "";
+    if (first === "" || /^[*?:[]/.test(first)) throw new RunnerConfigError(`allowedTools has a wildcard Bash rule: ${rule}`);
+    if (SHELLS.has(first.toLowerCase())) throw new RunnerConfigError(`allowedTools has a Bash rule that runs any command: ${rule}`);
+  }
+}
+
+export interface LocalRunnerOptions {
+  tokens: TokenProvider;
+  /** The `claude` executable. Default `claude`. */
+  claudeBin?: string;
+  /** The environment the child starts from, before the token is added and token-bearing variables are removed. */
+  env?: NodeJS.ProcessEnv;
+  /** Overrides the project's `runMinutes`, in milliseconds. For tests. */
+  timeoutMs?: number;
+  /** How long a stopped run gets to exit after SIGTERM before the whole group is killed. Default 5000. */
+  killGraceMs?: number;
+  /** Whether `origin` of the workdir is the project's repo. Defaults to a GitHub URL check. */
+  checkOrigin?: (url: string, repo: string) => boolean;
+  /** Receives a line about why a run failed, with the token removed. Defaults to nothing. */
+  log?: (message: string) => void;
+  /** Milliseconds since the epoch; injectable for tests. */
+  now?: () => number;
+}
+
+const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
+const STDERR_TAIL = 4096;
+
+export class LocalRunner implements Runner {
+  readonly #options: LocalRunnerOptions;
+
+  constructor(options: LocalRunnerOptions) {
+    this.#options = options;
+  }
+
+  async run(request: RunRequest, signal: AbortSignal): Promise<RunResult> {
+    const { project } = request;
+    this.#checkRequest(request);
+    validateAllowedTools(project.allowedTools);
+    const now = this.#options.now ?? Date.now;
+    const started = now();
+    const baseEnv = this.#options.env ?? process.env;
+    const finish = (outcome: RunResult["outcome"], summary?: StreamSummary, marker: Marker | null = null): RunResult =>
+      RunResult.parse({
+        outcome,
+        marker,
+        sessionId: summary?.sessionId ?? null,
+        commentIds: summary?.commentIds ?? [],
+        durationMs: Math.max(0, Math.round(now() - started)),
+      });
+
+    if (signal.aborted) return finish("cancelled");
+
+    let url: string;
+    try {
+      url = await originUrl(project.workdir, baseEnv);
+    } catch {
+      throw new RunnerConfigError("the project's workdir isn't a git clone with an origin remote");
+    }
+    if (!(this.#options.checkOrigin ?? originMatches)(url, project.repo)) {
+      throw new RunnerConfigError("the workdir's origin isn't the project's repo");
+    }
+
+    const token = await this.#options.tokens.getToken();
+    const log = (message: string): void => {
+      try {
+        this.#options.log?.(stripControl(redact(message, [token])));
+      } catch {
+        // A faulty logger must not change how a run ends.
+      }
+    };
+
+    let worktree;
+    try {
+      worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv);
+    } catch (err) {
+      log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : "unexpected error"}`);
+      await removeWorktree(project.workdir, request.ticket, baseEnv).catch(() => undefined);
+      return finish("failed");
+    }
+
+    const args = [
+      "-p",
+      promptFor(request),
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      ...(request.resumeSessionId === undefined ? [] : ["--resume", request.resumeSessionId]),
+      "--disallowedTools",
+      ...DENIED_TOOLS,
+      "--allowedTools",
+      ...project.allowedTools.map((rule) => rule.trim()),
+    ];
+    const env = { ...scrubbedEnv(baseEnv), GH_TOKEN: token };
+    const timeoutMs = this.#options.timeoutMs ?? project.limits.runMinutes * 60_000;
+
+    const exit = await execute({
+      bin: this.#options.claudeBin ?? "claude",
+      args,
+      cwd: worktree.path,
+      env,
+      repo: project.repo,
+      timeoutMs,
+      graceMs: this.#options.killGraceMs ?? 5000,
+      signal,
+      redactText: (text) => stripControl(redact(text, [token])),
+    });
+
+    let outcome: RunResult["outcome"];
+    let marker: Marker | null = null;
+    if (exit.stopped !== undefined) {
+      outcome = exit.stopped;
+    } else {
+      ({ outcome, marker } = classify(request.command, exit));
+    }
+    if (outcome === "failed") {
+      const detail = exit.spawnError ?? (exit.stderrTail.trim() === "" ? undefined : exit.stderrTail.trim());
+      log(`${request.command} #${request.ticket} failed${exit.code === null ? "" : ` (exit ${exit.code})`}${detail === undefined ? "" : `: ${detail}`}`);
+    }
+
+    // A run that asked a question or failed keeps its worktree so a person can look at it. The next run of the same
+    // ticket replaces it.
+    if (outcome !== "question" && outcome !== "failed") {
+      await removeWorktree(project.workdir, request.ticket, baseEnv).catch((err: unknown) => {
+        log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
+      });
+    }
+    return finish(outcome, exit.summary, marker);
+  }
+
+  #checkRequest(request: RunRequest): void {
+    if (process.platform === "win32") throw new RunnerConfigError("LocalRunner needs process groups, which Windows doesn't have");
+    if (!Number.isSafeInteger(request.ticket) || request.ticket <= 0) throw new RunnerConfigError("ticket must be a positive integer");
+    const needsPr = request.command === "review" || request.command === "fix";
+    if (needsPr && (request.pr === undefined || !Number.isSafeInteger(request.pr) || request.pr <= 0)) {
+      throw new RunnerConfigError(`${request.command} needs a PR number`);
+    }
+    if (request.command === "fix" ? request.branch.kind !== "existing" : request.branch.kind !== "new") {
+      throw new RunnerConfigError(request.command === "fix" ? "fix works on the PR's existing head branch" : `${request.command} starts on a new branch`);
+    }
+    if (request.resumeSessionId !== undefined && !SESSION_ID.test(request.resumeSessionId)) {
+      throw new RunnerConfigError("resumeSessionId isn't a session ID");
+    }
+  }
+}
+
+interface Execution {
+  /** Why the run was stopped, if it was. */
+  stopped?: "timeout" | "cancelled";
+  code: number | null;
+  spawnError?: string;
+  stderrTail: string;
+  summary: StreamSummary;
+}
+
+interface ExecuteOptions {
+  bin: string;
+  args: string[];
+  cwd: string;
+  env: NodeJS.ProcessEnv;
+  repo: string;
+  timeoutMs: number;
+  graceMs: number;
+  signal: AbortSignal;
+  redactText: (text: string) => string;
+}
+
+function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+  if (pid === undefined) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // The group is already gone.
+  }
+}
+
+/** Starts the child as its own process group leader and waits for it. Stops the whole group on timeout or abort. */
+function execute(options: ExecuteOptions): Promise<Execution> {
+  return new Promise((resolve) => {
+    const reader = new StreamReader(options.repo);
+    let stderrTail = "";
+    let spawnError: string | undefined;
+    let stopped: Execution["stopped"];
+    let code: number | null = null;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | undefined;
+
+    const child = spawn(options.bin, options.args, {
+      cwd: options.cwd,
+      env: options.env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const pid = child.pid;
+
+    const stop = (reason: "timeout" | "cancelled"): void => {
+      if (stopped !== undefined || settled) return;
+      stopped = reason;
+      killGroup(pid, "SIGTERM");
+      killTimer = setTimeout(() => killGroup(pid, "SIGKILL"), options.graceMs);
+    };
+    const timer = setTimeout(() => stop("timeout"), options.timeoutMs);
+    const onAbort = (): void => stop("cancelled");
+    options.signal.addEventListener("abort", onAbort, { once: true });
+    if (options.signal.aborted) onAbort();
+
+    const settle = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(killTimer);
+      options.signal.removeEventListener("abort", onAbort);
+      // Anything the run left behind in its group is stopped with it.
+      killGroup(pid, "SIGKILL");
+      resolve({
+        ...(stopped === undefined ? {} : { stopped }),
+        code,
+        ...(spawnError === undefined ? {} : { spawnError }),
+        stderrTail: options.redactText(stderrTail),
+        summary: reader.end(),
+      });
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => reader.write(chunk));
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL);
+    });
+    child.once("error", (err) => {
+      spawnError = options.redactText(err.message);
+      if (pid === undefined) settle();
+    });
+    child.once("exit", (exitCode) => {
+      code = exitCode;
+      // The leader is gone, so whatever is left in its group is stray. Without this, a stray holding the output pipe
+      // open would keep `close` from firing.
+      killGroup(pid, "SIGKILL");
+    });
+    child.once("close", settle);
+  });
+}
+
+/** Decides how a run that wasn't stopped ended, from its exit and what it printed. */
+function classify(
+  command: RunRequest["command"],
+  exit: Execution,
+): { outcome: RunResult["outcome"]; marker: Marker | null } {
+  const marker = parseMarkers(exit.summary.resultText).at(-1) ?? null;
+  const clean = exit.code === 0 && exit.spawnError === undefined && exit.summary.finished && !exit.summary.isError;
+  if (!clean) return { outcome: "failed", marker };
+  if (marker?.kind === "result" && (marker.value === "question" || marker.value === "blocked")) {
+    return { outcome: "question", marker };
+  }
+  switch (command) {
+    case "pickup":
+      return { outcome: marker?.kind === "plan" ? "done" : "failed", marker };
+    case "build":
+      return { outcome: marker?.kind === "result" && marker.value === "pr" ? "done" : "failed", marker };
+    case "review":
+    case "fix":
+      return { outcome: "done", marker };
+  }
+}
