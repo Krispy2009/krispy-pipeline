@@ -92,7 +92,7 @@ describe("projectSchema", () => {
 
   it("reads allowedTools from the example, and defaults it to empty so a runner can refuse it", () => {
     expect(projectSchema.parse(base).allowedTools).toEqual([]);
-    expect(projectSchema.parse({ ...base, allowedTools: ["Read", "Bash(git:*)"] }).allowedTools).toEqual(["Read", "Bash(git:*)"]);
+    expect(projectSchema.parse({ ...base, allowedTools: ["Read", "Bash(git status:*)"] }).allowedTools).toEqual(["Read", "Bash(git status:*)"]);
     expect(projectSchema.safeParse({ ...base, allowedTools: "Read" }).success).toBe(false);
   });
 

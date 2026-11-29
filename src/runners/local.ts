@@ -22,7 +22,24 @@ export class RunnerConfigError extends Error {
   override name = "RunnerConfigError";
 }
 
-/** Steps no run may take, whatever the project allows. A deny rule beats an allow rule in Claude Code. */
+/**
+ * `gh api` writes other than a POST (a PUT can merge, a PATCH can close, a DELETE can delete), in every spelling `gh`
+ * takes. The posts a run needs (`reviews`, `comments`, `replies`) are all POSTs.
+ */
+const API_WRITES = ["PUT", "PATCH", "DELETE"]
+  .flatMap((method) => [method, method.toLowerCase()])
+  .flatMap((method) => [`--method ${method}`, `--method=${method}`, `-X ${method}`, `-X${method}`])
+  .map((flag) => `Bash(gh api *${flag}*)`);
+
+/**
+ * Steps no run may take, whatever the project allows. A deny rule beats an allow rule in Claude Code.
+ *
+ * This is best effort, not a wall: a rule matches the text of a command, and the same step can be spelled many ways
+ * (a different argument order, the API instead of `gh pr`, a push to the default branch by name, a delete by `:ref`:
+ * a rule ending in `:*` means "prefix" in Claude Code, so that one can't be written). The real limit is the
+ * project's `allowedTools`, which `validateAllowedTools` keeps narrow. Until a token without merge rights exists (#28),
+ * ADR 0008 rule 4 rests on that list and on these rules together.
+ */
 export const DENIED_TOOLS: readonly string[] = [
   "Bash(gh pr merge:*)",
   "Bash(gh pr ready:*)",
@@ -36,24 +53,38 @@ export const DENIED_TOOLS: readonly string[] = [
   "Bash(gh secret:*)",
   "Bash(gh workflow:*)",
   "Bash(gh api *merge*)",
-  "Bash(gh api *--method DELETE*)",
-  "Bash(gh api *-X DELETE*)",
+  "Bash(gh api *markPullRequestReadyForReview*)",
+  "Bash(gh api *state=closed*)",
+  ...API_WRITES,
   "Bash(git push --force:*)",
   "Bash(git push -f:*)",
   "Bash(git push --force-with-lease:*)",
   "Bash(git push --delete:*)",
+  "Bash(git push *--force*)",
+  "Bash(git push * -f*)",
+  "Bash(git push *+*)",
+  "Bash(git push *--delete*)",
+  "Bash(git push * -d*)",
   "Bash(env:*)",
   "Bash(printenv:*)",
 ];
 
-/** Commands that run another command, so allowing one allows everything. */
-const SHELLS = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env", "sudo", "xargs", "eval", "exec", "nohup", "su", "doas"]);
+/** Commands that run another command or any code, or send data anywhere, so allowing one allows everything. */
+const RUNS_ANYTHING = new Set([
+  "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env", "sudo", "su", "doas", "xargs", "eval", "exec", "nohup",
+  "node", "nodejs", "npx", "bun", "bunx", "deno", "python", "python2", "python3", "perl", "ruby", "php", "lua", "make",
+  "docker", "podman", "curl", "wget", "nc", "ncat", "ssh", "scp",
+]);
+/** Tools whose rule must name a subcommand: bare, they run anything (`pnpm exec …`, `git -c alias.x='!…' x`). */
+const NEEDS_SUBCOMMAND = new Set(["git", "pnpm", "npm", "yarn"]);
+/** Package manager subcommands that fetch and run any program. */
+const RUNS_CODE = new Set(["exec", "dlx", "x", "create", "init"]);
 const TOOL_RULE = /^([A-Za-z_][\w.:-]*)(?:\(([\s\S]*)\))?$/;
 
 /**
  * Throws `RunnerConfigError` unless `tools` is a usable allowlist: not empty, every rule well formed and not starting
- * with `-` (it would be read as a flag), no bare `Bash`, no wildcard `Bash` rule, no shell, and nothing the deny list
- * rules out.
+ * with `-` (it would be read as a flag), no bare `Bash`, no wildcard `Bash` rule, no command that runs any code or
+ * sends data anywhere, no bare `git` or package manager, and nothing the deny list rules out.
  */
 export function validateAllowedTools(tools: readonly string[]): void {
   if (tools.length === 0) throw new RunnerConfigError("allowedTools is empty: a run needs an explicit tool list");
@@ -65,10 +96,19 @@ export function validateAllowedTools(tools: readonly string[]): void {
     if (match[1].toLowerCase() !== "bash") continue;
     const specifier = match[2]?.trim();
     if (specifier === undefined || specifier === "") throw new RunnerConfigError(`allowedTools has a wildcard Bash rule: ${rule}`);
-    const command = specifier.replace(/:\*$/, "").trim();
-    const first = command.split(/\s+/)[0] ?? "";
+    const words = specifier.replace(/:\*$/, "").trim().split(/\s+/);
+    const first = (words[0] ?? "").toLowerCase();
+    const second = words[1]?.toLowerCase();
     if (first === "" || /^[*?:[]/.test(first)) throw new RunnerConfigError(`allowedTools has a wildcard Bash rule: ${rule}`);
-    if (SHELLS.has(first.toLowerCase())) throw new RunnerConfigError(`allowedTools has a Bash rule that runs any command: ${rule}`);
+    if (RUNS_ANYTHING.has(first)) throw new RunnerConfigError(`allowedTools has a Bash rule that runs any command: ${rule}`);
+    if (NEEDS_SUBCOMMAND.has(first)) {
+      if (second === undefined || second.startsWith("-") || /^[*?:[]/.test(second)) {
+        throw new RunnerConfigError(`allowedTools has a Bash rule that names no subcommand of ${first}: ${rule}`);
+      }
+      if (first !== "git" && RUNS_CODE.has(second)) {
+        throw new RunnerConfigError(`allowedTools has a Bash rule that runs any program: ${rule}`);
+      }
+    }
   }
 }
 

@@ -11,9 +11,10 @@ import { DENIED_TOOLS, LocalRunner, RunnerConfigError, validateAllowedTools, typ
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
-const TOKEN = "ghp_FAKE0123456789abcdefghijklmnopqrstuv";
+// Built at run time: a token-shaped literal in the source is what gitleaks looks for (the CI self-test does the same).
+const TOKEN = ["ghp", "FAKE" + "0".repeat(32)].join("_");
 const PLAN = "p12-202611290648";
-const ALLOWED = ["Read", "Grep", "Bash(gh issue view:*)", "Bash(gh issue comment:*)", "Bash(git:*)"];
+const ALLOWED = ["Read", "Grep", "Bash(gh issue view:*)", "Bash(gh issue comment:*)", "Bash(git status:*)"];
 const SHA = "a".repeat(40);
 
 interface Scenario {
@@ -27,6 +28,7 @@ interface Scenario {
 }
 interface Record {
   argv: string[];
+  upstream: string | null;
   cwd: string;
   branch: string | null;
   head: string | null;
@@ -172,12 +174,43 @@ describe("LocalRunner", () => {
     expect(seen().argv[1]).toBe(prompt);
   });
 
-  it("works a fix on the PR's head branch, not the default branch", async () => {
+  it("works a fix on the PR's head branch itself, tracking it on origin", async () => {
     scenario({ events: [init, result("Fixed.")] });
     await runner().run(fix(), never);
     const ran = seen();
+    expect(ran.branch).toBe("krispy/12-widgets");
+    expect(ran.upstream).toBe("origin/krispy/12-widgets");
     expect(ran.head).toBe(repo.prSha);
     expect(ran.head).not.toBe(repo.trunkSha);
+  });
+
+  it("removes the PR branch it made once the fix run is done, and keeps it while the worktree is kept", async () => {
+    scenario({ events: [init, result("Fixed.")] });
+    await runner().run(fix(), never);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+    scenario({ events: [init], exitCode: 1 });
+    await runner().run(fix(), never);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toContain("krispy/12-widgets");
+    scenario({ events: [init, result("Fixed.")] });
+    expect((await runner().run(fix(), never)).outcome).toBe("done");
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+  });
+
+  it("won't take over a PR branch that already exists in the clone, whether or not it is checked out", async () => {
+    scenario({ events: [init, result("Fixed.")] });
+    git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
+    try {
+      const outcome = await runner().run(fix(), never);
+      expect(outcome.outcome).toBe("failed");
+      expect(existsSync(recordPath)).toBe(false);
+      expect(logs.join("\n")).toMatch(/already has a local branch krispy\/12-widgets/);
+      git(repo.workdir, "switch", "krispy/12-widgets");
+      expect((await runner().run(fix(), never)).outcome).toBe("failed");
+      expect(git(repo.workdir, "branch", "--show-current")).toBe("krispy/12-widgets");
+    } finally {
+      git(repo.workdir, "switch", "trunk");
+      git(repo.workdir, "branch", "-D", "krispy/12-widgets");
+    }
   });
 
   describe("the worktree", () => {
@@ -427,6 +460,17 @@ describe("LocalRunner", () => {
       ["an empty Bash()", ["Bash()"]],
       ["a rule starting with a wildcard", ["Bash(* foo)"]],
       ["a shell", ["Bash(bash:*)"]],
+      ["node", ["Bash(node:*)"]],
+      ["npx", ["Bash(npx:*)"]],
+      ["python", ["Bash(python3:*)"]],
+      ["curl", ["Bash(curl:*)"]],
+      ["a bare git", ["Bash(git:*)"]],
+      ["git -c", ["Bash(git -c:*)"]],
+      ["a bare pnpm", ["Bash(pnpm:*)"]],
+      ["pnpm exec", ["Bash(pnpm exec:*)"]],
+      ["pnpm dlx", ["Bash(pnpm dlx:*)"]],
+      ["npm exec", ["Bash(npm exec:*)"]],
+      ["yarn dlx", ["Bash(yarn dlx:*)"]],
       ["a flag", ["--dangerously-skip-permissions"]],
       ["a denied step", ["Bash(gh pr merge:*)"]],
       ["a blank rule", ["Read", "  "]],
@@ -439,6 +483,91 @@ describe("LocalRunner", () => {
     it("refuses an empty list from a project that never set one", async () => {
       const bare = projectSchema.parse({ id: "widgets", repo: "acme/widgets", workdir: repo.workdir, commandUserIds: [1001], reviewerBotUserId: 2002 });
       await expect(runner().run(pickup({ project: bare }), never)).rejects.toThrow(/empty/);
+    });
+  });
+
+  describe("the command line", () => {
+    // The flags `claude --help` lists for Claude Code 2.1.332. The fake accepts any argv, so this pins what the runner
+    // sends to the documented set: a flag the real CLI doesn't know would make every run fail.
+    const DOCUMENTED = new Set([
+      "-p",
+      "--output-format",
+      "--verbose",
+      "--permission-mode",
+      "--permission-prompts",
+      "--resume",
+      "--disallowedTools",
+      "--allowedTools",
+    ]);
+
+    it("uses only documented flags, with documented values", async () => {
+      scenario({ events: [init, result("PR.\n<!-- krispy:result=pr pr=32 -->")] });
+      await runner().run(build({ resumeSessionId: "11111111-2222-3333-4444-555555555555" }), never);
+      const { argv } = seen();
+      // No value the runner sends starts with a dash, so every dashed argument is a flag.
+      for (const flag of argv.filter((arg) => arg.startsWith("-"))) expect(DOCUMENTED.has(flag), flag).toBe(true);
+      expect(argv[argv.indexOf("--output-format") + 1]).toBe("stream-json");
+      expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(argv[argv.indexOf("--permission-prompts") + 1]).toBe("none");
+    });
+
+    it("puts the prompt right after -p, before any list that takes many values", async () => {
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup(), never);
+      const { argv } = seen();
+      expect(argv.slice(0, 2)).toEqual(["-p", "/pickup 12"]);
+      expect(argv.indexOf("--allowedTools")).toBeGreaterThan(argv.indexOf("--disallowedTools"));
+    });
+  });
+
+  describe("the deny list", () => {
+    /** A minimal reading of Claude Code's `Bash(prefix:*)` and `Bash(a *b* c)` rules: enough to pin what we mean. */
+    const denies = (command: string): boolean =>
+      DENIED_TOOLS.some((rule) => {
+        const inner = /^Bash\((.*)\)$/.exec(rule)?.[1];
+        if (inner === undefined) return false;
+        if (inner.endsWith(":*")) return command === inner.slice(0, -2) || command.startsWith(`${inner.slice(0, -2)} `);
+        const pattern = inner.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+        return new RegExp(`^${pattern}$`).test(command);
+      });
+
+    it.each([
+      "gh pr merge 32 --squash",
+      "gh pr ready 32",
+      "gh pr close 32",
+      "gh pr review 32 --approve",
+      "gh issue close 12",
+      "gh api -X PUT repos/acme/widgets/pulls/32/merge",
+      "gh api repos/acme/widgets/pulls/32/merge -X PUT",
+      "gh api --method=DELETE repos/acme/widgets/git/refs/heads/x",
+      "gh api --method DELETE repos/acme/widgets/git/refs/heads/x",
+      "gh api -XPATCH repos/acme/widgets/pulls/32 -f state=closed",
+      "gh api -X patch repos/acme/widgets/pulls/32 -f state=open",
+      "gh api repos/acme/widgets/pulls/32 -f state=closed",
+      "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {}) { clientMutationId } }'",
+      "git push --force origin x",
+      "git push origin x --force-with-lease",
+      "git push -f origin x",
+      "git push origin +HEAD:x",
+      "git push -u origin +x",
+      "git push origin --delete x",
+      "git push origin -d x",
+      "env",
+      "printenv GH_TOKEN",
+    ])("denies %s", (command) => {
+      expect(denies(command), command).toBe(true);
+    });
+
+    it.each([
+      "gh api repos/acme/widgets/pulls/32/reviews --input review.json",
+      "gh api repos/acme/widgets/pulls/32/comments/9/replies -f body=Fixed",
+      "gh api graphql -f query='query { viewer { login } }'",
+      "gh pr create --draft --title x --body-file b.md",
+      "gh pr comment 32 --body-file c.md",
+      "git push -u origin HEAD",
+      "git push origin krispy/13-local-runner",
+    ])("lets the commands' own steps through: %s", (command) => {
+      expect(denies(command), command).toBe(false);
     });
   });
 
@@ -481,9 +610,12 @@ describe("LocalRunner", () => {
 describe("validateAllowedTools", () => {
   it.each([
     ["Read"],
-    ["Bash(git:*)"],
+    ["Bash(git status:*)"],
+    ["Bash(git push origin:*)"],
     ["Bash(gh issue view:*)"],
     ["Bash(pnpm test)"],
+    ["Bash(pnpm install --frozen-lockfile)"],
+    ["Bash(pnpm run build:*)"],
     ["mcp__docs__search"],
     ["Edit"],
   ])("accepts %s", (rule) => {
@@ -497,6 +629,13 @@ describe("validateAllowedTools", () => {
   it("rejects a Bash rule whatever its case", () => {
     expect(() => validateAllowedTools(["bash"])).toThrow(RunnerConfigError);
   });
+
+  it.each(["node:*", "npx:*", "python:*", "perl:*", "ruby:*", "bun:*", "docker:*", "curl:*", "wget:*", "ssh:*", "make:*"])(
+    "rejects Bash(%s), which runs any code or sends data anywhere",
+    (spec) => {
+      expect(() => validateAllowedTools([`Bash(${spec})`])).toThrow(RunnerConfigError);
+    },
+  );
 
   it("allows the example config's list", () => {
     const text = readFileSync(new URL("../../config/project.example.yaml", import.meta.url), "utf8");

@@ -31,6 +31,7 @@ const record = {
   cwd: process.cwd(),
   branch: git("rev-parse", "--abbrev-ref", "HEAD"),
   head: git("rev-parse", "HEAD"),
+  upstream: git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"),
   hasToken: token !== undefined,
   tokenSha256: token === undefined ? null : createHash("sha256").update(token).digest("hex"),
   tokenVars: Object.keys(process.env).filter((name) => /^(GH|GITHUB)_/.test(name)).sort(),

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { scrubbedEnv } from "../github/token.js";
@@ -17,7 +17,7 @@ export class WorktreeError extends Error {
 export interface Worktree {
   /** Absolute path of the checkout. */
   path: string;
-  /** The runner's own local branch in it. */
+  /** The local branch checked out in it: the runner's own for a new branch, the PR's head branch for an existing one. */
   branch: string;
 }
 
@@ -79,9 +79,23 @@ export async function originUrl(workdir: string, env: NodeJS.ProcessEnv): Promis
   return git(workdir, ["remote", "get-url", "origin"], env);
 }
 
+async function localBranchExists(workdir: string, name: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  try {
+    await git(workdir, ["show-ref", "--verify", "--quiet", `refs/heads/${name}`], env);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Makes a fresh worktree for `ticket`, on the runner's own branch: from the default branch for `new`, from the named
- * branch's tip for `existing`. A worktree left by an earlier run of the same ticket is replaced.
+ * Makes a fresh worktree for `ticket`. For `new` it is on the runner's own branch `krispy-run/<ticket>`, started from
+ * the default branch. For `existing` it is on the branch itself (a PR's head), started at its tip on origin, with that
+ * origin branch as its upstream, so `git push` from the run updates the PR.
+ *
+ * An existing branch is never taken over: if the clone already has a local branch of that name (a person may be working
+ * on it, checked out or not) this throws instead of resetting it. A worktree left by an earlier run of the same ticket
+ * is replaced, and so is the local branch that run created.
  */
 export async function createWorktree(
   workdir: string,
@@ -97,19 +111,47 @@ export async function createWorktree(
   await excludeWorktreeDir(workdir, env);
   await git(workdir, ["fetch", "--quiet", "origin"], env);
   const base = branch.kind === "new" ? await defaultBranch(workdir, env) : branch.name;
-  const own = runBranch(ticket);
   await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
+  if (branch.kind === "existing") {
+    if (await localBranchExists(workdir, branch.name, env)) {
+      throw new WorktreeError(`the clone already has a local branch ${branch.name}; move it away so the run can use its own copy`);
+    }
+    await git(workdir, ["worktree", "add", "--quiet", "--track", "-b", branch.name, path, `refs/remotes/origin/${base}`], env);
+    return { path, branch: branch.name };
+  }
+  const own = runBranch(ticket);
   await git(workdir, ["worktree", "add", "--quiet", "-B", own, path, `refs/remotes/origin/${base}`], env);
   return { path, branch: own };
 }
 
-/** Removes a ticket's worktree and the runner's branch for it. Quiet when there is nothing to remove. */
+/**
+ * The branch checked out in the worktree at `path`, or undefined when there is no worktree there. A directory that is
+ * only a folder inside the clone would answer with the clone's own branch, so the path must be its own top level.
+ */
+async function branchOfWorktree(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  try {
+    const top = await git(path, ["rev-parse", "--show-toplevel"], env);
+    if ((await realpath(top)) !== (await realpath(path))) return undefined;
+    return (await git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"], env)) || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Removes a ticket's worktree and the local branch it was on, which only a run of the runner can have created: the
+ * runner's own branch, or a PR's head branch that `createWorktree` refused to take over from the clone. Quiet when
+ * there is nothing to remove.
+ */
 export async function removeWorktree(workdir: string, ticket: number, env: NodeJS.ProcessEnv): Promise<void> {
   const path = worktreePath(workdir, ticket);
   const root = join(resolve(workdir), WORKTREE_DIR) + sep;
   if (!path.startsWith(root)) throw new WorktreeError("worktree path escapes the workdir");
+  const onBranch = await branchOfWorktree(path, env);
   await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
   await rm(path, { recursive: true, force: true });
   await git(workdir, ["worktree", "prune"], env).catch(() => undefined);
-  await git(workdir, ["branch", "-D", runBranch(ticket)], env).catch(() => undefined);
+  for (const name of new Set([runBranch(ticket), onBranch])) {
+    if (name !== undefined && name !== "") await git(workdir, ["branch", "-D", name], env).catch(() => undefined);
+  }
 }

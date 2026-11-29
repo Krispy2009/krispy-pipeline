@@ -56,10 +56,37 @@ describe("createWorktree", () => {
     expect(git(tree.path, "rev-parse", "HEAD")).toBe(git(other, "rev-parse", "HEAD"));
   });
 
-  it("starts at the tip of an existing branch", async () => {
+  it("starts on an existing branch itself, at its tip, tracking it on origin", async () => {
     const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    expect(tree.branch).toBe("krispy/12-widgets");
+    expect(git(tree.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("krispy/12-widgets");
+    expect(git(tree.path, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/krispy/12-widgets");
     expect(git(tree.path, "rev-parse", "HEAD")).toBe(repo.prSha);
     expect(existsSync(join(tree.path, "feature.txt"))).toBe(true);
+  });
+
+  it("pushes from an existing-branch worktree to that branch on origin", async () => {
+    const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    git(tree.path, "commit", "--allow-empty", "-m", "fix");
+    git(tree.path, "push");
+    expect(git(repo.origin, "rev-parse", "krispy/12-widgets")).toBe(git(tree.path, "rev-parse", "HEAD"));
+  });
+
+  it.each([
+    ["not checked out", (): void => undefined],
+    [
+      "checked out in the clone",
+      (): void => {
+        git(repo.workdir, "switch", "krispy/12-widgets");
+      },
+    ],
+  ])("refuses to take over a local branch of that name that is %s", async (_name, arrange) => {
+    git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
+    arrange();
+    await expect(createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env)).rejects.toThrow(
+      /already has a local branch krispy\/12-widgets/,
+    );
+    expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
   });
 
   it.each(["-x", "--upload-pack=x", "a b", "a;b", "$(id)", ""])("refuses the branch name %j", async (name) => {
@@ -95,6 +122,22 @@ describe("createWorktree", () => {
 });
 
 describe("removeWorktree", () => {
+  it("removes the PR branch it made, but not a branch that was already there", async () => {
+    await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+    expect(git(repo.workdir, "branch", "--list", "trunk")).toContain("trunk");
+  });
+
+  it("leaves the clone's own branch alone when the worktree path is only a folder", async () => {
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(worktreePath(repo.workdir, 12), { recursive: true });
+    git(repo.workdir, "branch", "keep-me");
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "keep-me")).toContain("keep-me");
+    expect(git(repo.workdir, "branch", "--show-current")).toBe("trunk");
+  });
+
   it("removes the directory and the runner's branch, and is quiet when there is nothing", async () => {
     const tree = await createWorktree(repo.workdir, 12, { kind: "new" }, env);
     await removeWorktree(repo.workdir, 12, env);
