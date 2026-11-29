@@ -186,7 +186,9 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
       try {
         options.onPollEnd?.();
       } catch (err) {
-        onError("", err);
+        // Not a repo failure, so it doesn't go through `onError`, which is keyed by repo.
+        const message = err instanceof Error ? err.message : "unknown error";
+        process.stderr.write(`krispy-pipeline: onPollEnd threw: ${message}\n`);
       }
     }
   }
