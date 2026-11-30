@@ -1,0 +1,657 @@
+import { createHash } from "node:crypto";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { projectSchema, type Project } from "../config.js";
+import type { TokenProvider } from "../github/token.js";
+import type { RunRequest } from "../runner.js";
+import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
+import { DENIED_TOOLS, LocalRunner, RunnerConfigError, validateAllowedTools, type LocalRunnerOptions } from "./local.js";
+import { removeWorktree, worktreePath } from "./worktree.js";
+
+const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
+// Built at run time: a token-shaped literal in the source is what gitleaks looks for (the CI self-test does the same).
+const TOKEN = ["ghp", "FAKE" + "0".repeat(32)].join("_");
+const PLAN = "p12-202611290648";
+const ALLOWED = ["Read", "Grep", "Bash(gh issue view:*)", "Bash(gh issue comment:*)", "Bash(git status:*)"];
+const SHA = "a".repeat(40);
+
+interface Scenario {
+  events?: readonly unknown[];
+  exitCode?: number;
+  hang?: boolean;
+  spawnChild?: boolean;
+  ignoreSigterm?: boolean;
+  stderr?: string;
+  printToken?: boolean;
+}
+interface Record {
+  argv: string[];
+  upstream: string | null;
+  cwd: string;
+  branch: string | null;
+  head: string | null;
+  hasToken: boolean;
+  tokenSha256: string | null;
+  tokenVars: string[];
+  pid: number;
+  childPid: number | null;
+}
+
+const init = { type: "system", subtype: "init", session_id: "11111111-2222-3333-4444-555555555555" };
+const result = (text: string, extra: object = {}): unknown => ({ type: "result", is_error: false, result: text, session_id: "11111111-2222-3333-4444-555555555555", ...extra });
+const planText = `Plan posted.\n<!-- krispy:plan id=${PLAN} -->`;
+const posted = (id: number, command = "gh issue comment 12 --body-file plan.md", out = `https://github.com/acme/widgets/issues/12#issuecomment-${id}`): unknown[] => [
+  { type: "assistant", message: { content: [{ type: "tool_use", id: `t${id}`, name: "Bash", input: { command } }] } },
+  { type: "user", message: { content: [{ type: "tool_result", tool_use_id: `t${id}`, content: out }] } },
+];
+
+const tokens: TokenProvider = { getToken: async () => TOKEN };
+
+// One repository for the whole file: making one costs about a second. Each test starts from the same state because
+// afterEach removes the worktrees and branches a run leaves, and the scenario and record files are deleted.
+let repo: RepoFixture;
+let scenarioPath: string;
+let recordPath: string;
+let logs: string[];
+
+beforeAll(() => {
+  repo = makeRepoFixture();
+  scenarioPath = join(repo.root, "scenario.json");
+  recordPath = join(repo.root, "record.json");
+});
+afterAll(() => repo.cleanup());
+beforeEach(() => {
+  logs = [];
+  rmSync(recordPath, { force: true });
+});
+afterEach(async () => {
+  for (const ticket of [12, 13]) await removeWorktree(repo.workdir, ticket, { PATH: process.env.PATH ?? "" });
+});
+
+function scenario(value: Scenario): void {
+  writeFileSync(scenarioPath, JSON.stringify(value));
+}
+const seen = (): Record => JSON.parse(readFileSync(recordPath, "utf8")) as Record;
+
+function project(over: object = {}): Project {
+  return projectSchema.parse({
+    id: "widgets",
+    repo: "acme/widgets",
+    workdir: repo.workdir,
+    commandUserIds: [1001],
+    reviewerBotUserId: 2002,
+    allowedTools: ALLOWED,
+    ...over,
+  });
+}
+
+function runner(over: Partial<LocalRunnerOptions> = {}): LocalRunner {
+  return new LocalRunner({
+    tokens,
+    claudeBin: FAKE_CLAUDE,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: repo.root,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      FAKE_CLAUDE_SCENARIO: scenarioPath,
+      FAKE_CLAUDE_RECORD: recordPath,
+      // Variables a run must never inherit.
+      GITHUB_TOKEN: "inherited-secret",
+      GH_HOST: "evil.example",
+      GH_ENTERPRISE_TOKEN: "inherited-enterprise-secret",
+    },
+    checkOrigin: () => true,
+    timeoutMs: 20_000,
+    killGraceMs: 300,
+    log: (message) => logs.push(message),
+    ...over,
+  });
+}
+
+const pickup = (over: Partial<RunRequest> = {}): RunRequest => ({ project: project(), ticket: 12, command: "pickup", branch: { kind: "new" }, ...over });
+const build = (over: Partial<RunRequest> = {}): RunRequest => pickup({ command: "build", ...over });
+const review = (over: Partial<RunRequest> = {}): RunRequest => pickup({ command: "review", pr: 32, ...over });
+const fix = (over: Partial<RunRequest> = {}): RunRequest => pickup({ command: "fix", pr: 32, branch: { kind: "existing", name: "krispy/12-widgets" }, ...over });
+const live = (pid: number | null): boolean => {
+  if (pid === null) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const never = new AbortController().signal;
+async function until(check: () => boolean, ms = 5000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+describe("LocalRunner", () => {
+  it("runs /pickup and reports the plan, the session and the comment it posted", async () => {
+    scenario({ events: [init, ...posted(555), result(planText)] });
+    const outcome = await runner().run(pickup(), never);
+    expect(outcome).toMatchObject({
+      outcome: "done",
+      marker: { kind: "plan", id: PLAN },
+      sessionId: "11111111-2222-3333-4444-555555555555",
+      commentIds: [555],
+    });
+    expect(outcome.durationMs).toBeGreaterThanOrEqual(0);
+    const ran = seen();
+    expect(ran.argv.slice(0, 2)).toEqual(["-p", "/pickup 12"]);
+    expect(ran.argv).toEqual(expect.arrayContaining(["--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk"]));
+  });
+
+  it("starts a pickup on a fresh branch from the default branch", async () => {
+    scenario({ events: [init, result(planText)] });
+    await runner().run(pickup(), never);
+    const ran = seen();
+    expect(realpathSync(join(ran.cwd, "..", "..", ".."))).toBe(realpathSync(repo.workdir));
+    expect(ran.cwd.endsWith(".krispy/worktrees/issue-12")).toBe(true);
+    expect(ran.branch).toBe("krispy-run/12");
+    expect(ran.head).toBe(repo.trunkSha);
+  });
+
+  it.each([
+    ["build", build, "/build 12", `PR opened.\n<!-- krispy:result=pr pr=32 -->`],
+    ["review", review, "/review-pr 32", `Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`],
+    ["fix", fix, "/fix-review 32", "Fixed everything."],
+  ])("runs /%s with the right prompt and finishes", async (_name, make, prompt, text) => {
+    scenario({ events: [init, result(text)] });
+    const outcome = await runner().run(make(), never);
+    expect(outcome.outcome).toBe("done");
+    expect(seen().argv[1]).toBe(prompt);
+  });
+
+  it("works a fix on the PR's head branch itself, tracking it on origin", async () => {
+    scenario({ events: [init, result("Fixed.")] });
+    await runner().run(fix(), never);
+    const ran = seen();
+    expect(ran.branch).toBe("krispy/12-widgets");
+    expect(ran.upstream).toBe("origin/krispy/12-widgets");
+    expect(ran.head).toBe(repo.prSha);
+    expect(ran.head).not.toBe(repo.trunkSha);
+  });
+
+  it("removes the PR branch it made once the fix run is done, and keeps it while the worktree is kept", async () => {
+    scenario({ events: [init, result("Fixed.")] });
+    await runner().run(fix(), never);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+    scenario({ events: [init], exitCode: 1 });
+    await runner().run(fix(), never);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toContain("krispy/12-widgets");
+    scenario({ events: [init, result("Fixed.")] });
+    expect((await runner().run(fix(), never)).outcome).toBe("done");
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+  });
+
+  it("won't take over a PR branch that already exists in the clone, whether or not it is checked out", async () => {
+    scenario({ events: [init, result("Fixed.")] });
+    git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
+    try {
+      const outcome = await runner().run(fix(), never);
+      expect(outcome.outcome).toBe("failed");
+      expect(existsSync(recordPath)).toBe(false);
+      expect(logs.join("\n")).toMatch(/already has a local branch krispy\/12-widgets/);
+      git(repo.workdir, "switch", "krispy/12-widgets");
+      expect((await runner().run(fix(), never)).outcome).toBe("failed");
+      expect(git(repo.workdir, "branch", "--show-current")).toBe("krispy/12-widgets");
+    } finally {
+      git(repo.workdir, "switch", "trunk");
+      git(repo.workdir, "branch", "-D", "krispy/12-widgets");
+    }
+  });
+
+  describe("the worktree", () => {
+    it.each([
+      ["done", { events: [init, result(planText)] }],
+      ["timeout", { events: [init], hang: true }],
+    ] as const)("is removed after a run that ends %s", async (name, shape) => {
+      scenario(shape);
+      const outcome = await runner({ timeoutMs: name === "timeout" ? 400 : 20_000 }).run(pickup(), never);
+      expect(outcome.outcome).toBe(name);
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+      expect(git(repo.workdir, "branch", "--list", "krispy-run/12")).toBe("");
+    });
+
+    it("is removed after a cancelled run", async () => {
+      scenario({ events: [init], hang: true });
+      const controller = new AbortController();
+      const running = runner().run(pickup(), controller.signal);
+      await until(() => existsSync(recordPath));
+      controller.abort();
+      expect((await running).outcome).toBe("cancelled");
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+    });
+
+    it("is kept after a question", async () => {
+      scenario({ events: [init, result("Which one?\n<!-- krispy:result=question -->")] });
+      const outcome = await runner().run(pickup(), never);
+      expect(outcome).toMatchObject({ outcome: "question", marker: { kind: "result", value: "question" } });
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(true);
+    });
+
+    it("is kept after a failure", async () => {
+      scenario({ events: [init], exitCode: 1, stderr: "something broke\n" });
+      expect((await runner().run(pickup(), never)).outcome).toBe("failed");
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(true);
+      expect(logs.join("\n")).toContain("something broke");
+    });
+
+    it("is replaced by the next run of the same ticket", async () => {
+      scenario({ events: [init], exitCode: 1 });
+      await runner().run(pickup(), never);
+      writeFileSync(join(worktreePath(repo.workdir, 12), "leftover.txt"), "x");
+      scenario({ events: [init, result(planText)] });
+      expect((await runner().run(pickup(), never)).outcome).toBe("done");
+    });
+  });
+
+  describe("outcomes", () => {
+    it.each([
+      ["blocked", "Not ready.\n<!-- krispy:result=blocked -->"],
+      ["question", "Which one?\n<!-- krispy:result=question -->"],
+    ])("a run that ends with result=%s is a question, for any command", async (_name, text) => {
+      for (const request of [pickup(), build(), review(), fix()]) {
+        scenario({ events: [init, result(text)] });
+        expect((await runner().run(request, never)).outcome).toBe("question");
+      }
+    });
+
+    it.each([
+      ["a pickup with no plan marker", pickup, { events: [init, result("I did stuff.")] }],
+      ["a build with no PR marker", build, { events: [init, result(planText)] }],
+      ["a nonzero exit", pickup, { events: [init, result(planText)], exitCode: 2 }],
+      ["an error result", pickup, { events: [init, result(planText, { is_error: true })] }],
+      ["no result event", pickup, { events: [init] }],
+      ["a crash before any output", review, { exitCode: 1 }],
+    ] as const)("%s is failed", async (_name, make, shape) => {
+      scenario(shape);
+      expect((await runner().run(make(), never)).outcome).toBe("failed");
+    });
+
+    it("a review that posts no verdict (capped, unchanged) is done, with no marker", async () => {
+      scenario({ events: [init, result("capped: 3 of 3 used")] });
+      expect(await runner().run(review(), never)).toMatchObject({ outcome: "done", marker: null });
+    });
+
+    it("takes the last marker in the final message", async () => {
+      scenario({ events: [init, result(`<!-- krispy:result=blocked -->\n${planText}`)] });
+      expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "done", marker: { kind: "plan" } });
+    });
+
+    it("ignores a marker inside a code fence in the final message", async () => {
+      scenario({ events: [init, result("```\n" + planText + "\n```")] });
+      expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "failed", marker: null });
+    });
+
+    it("reports a program that can't be started as failed, with the reason logged", async () => {
+      expect((await runner({ claudeBin: join(repo.root, "no-such-claude") }).run(pickup(), never)).outcome).toBe("failed");
+      expect(logs.join("\n")).toMatch(/ENOENT/);
+    });
+  });
+
+  describe("comment IDs", () => {
+    it("lists the comments and reviews a run posted, and only those", async () => {
+      scenario({
+        events: [
+          init,
+          ...posted(1),
+          ...posted(2, "gh issue view 12 --comments", "https://github.com/acme/widgets/issues/12#issuecomment-2"),
+          ...posted(3, "gh api repos/acme/widgets/pulls/32/reviews --input r.json", JSON.stringify({ id: 3, html_url: "https://github.com/acme/widgets/pull/32#pullrequestreview-3" })),
+          ...posted(4, "gh api repos/acme/widgets/issues/12/comments", JSON.stringify([{ id: 4, html_url: "https://github.com/acme/widgets/issues/12#issuecomment-4" }])),
+          ...posted(5, "gh issue comment 12 -b x", "https://github.com/acme/other/issues/12#issuecomment-5"),
+          result("Reviewed."),
+        ],
+      });
+      expect((await runner().run(review(), never)).commentIds).toEqual([1, 3]);
+    });
+
+    it("keeps the IDs of a run that was stopped", async () => {
+      scenario({ events: [init, ...posted(9)], hang: true });
+      const outcome = await runner({ timeoutMs: 500 }).run(pickup(), never);
+      expect(outcome).toMatchObject({ outcome: "timeout", commentIds: [9] });
+    });
+  });
+
+  describe("stopping", () => {
+    it("kills the whole process group at runMinutes and reports a timeout", async () => {
+      scenario({ events: [init], hang: true, spawnChild: true });
+      const outcome = await runner({ timeoutMs: 500 }).run(pickup(), never);
+      expect(outcome.outcome).toBe("timeout");
+      const ran = seen();
+      expect(ran.childPid).not.toBeNull();
+      expect(live(ran.pid)).toBe(false);
+      expect(live(ran.childPid)).toBe(false);
+    });
+
+    it("kills the whole group when the signal is aborted and reports cancelled", async () => {
+      scenario({ events: [init], hang: true, spawnChild: true });
+      const controller = new AbortController();
+      const running = runner().run(pickup(), controller.signal);
+      await until(() => existsSync(recordPath) && seen().childPid !== null);
+      const ran = seen();
+      expect(live(ran.childPid)).toBe(true);
+      controller.abort();
+      expect((await running).outcome).toBe("cancelled");
+      expect(live(ran.pid)).toBe(false);
+      expect(live(ran.childPid)).toBe(false);
+    });
+
+    it("uses SIGKILL on a run that ignores SIGTERM", async () => {
+      scenario({ events: [init], hang: true, spawnChild: true, ignoreSigterm: true });
+      const outcome = await runner({ timeoutMs: 400, killGraceMs: 200 }).run(pickup(), never);
+      expect(outcome.outcome).toBe("timeout");
+      expect(live(seen().pid)).toBe(false);
+      expect(live(seen().childPid)).toBe(false);
+    });
+
+    it("stops a stray left behind by a run that ended normally", async () => {
+      scenario({ events: [init, result(planText)], spawnChild: true });
+      expect((await runner().run(pickup(), never)).outcome).toBe("done");
+      await until(() => !live(seen().childPid), 3000);
+    });
+
+    it("takes the timeout from the project's runMinutes when no override is given", async () => {
+      scenario({ events: [init, result(planText)] });
+      const outcome = await runner({ timeoutMs: undefined }).run(pickup({ project: project({ limits: { runMinutes: 1 } }) }), never);
+      expect(outcome.outcome).toBe("done");
+    });
+
+    it("returns cancelled at once for a signal that is already aborted, starting nothing", async () => {
+      scenario({ events: [init, result(planText)] });
+      const outcome = await runner().run(pickup(), AbortSignal.abort());
+      expect(outcome).toMatchObject({ outcome: "cancelled", commentIds: [], sessionId: null });
+      expect(existsSync(recordPath)).toBe(false);
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+    });
+  });
+
+  describe("the token", () => {
+    it("reaches the child through its environment, and nothing inherited from the caller does", async () => {
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup(), never);
+      const ran = seen();
+      expect(ran.hasToken).toBe(true);
+      expect(ran.tokenSha256).toBe(createHash("sha256").update(TOKEN).digest("hex"));
+      expect(ran.tokenVars).toEqual(["GH_TOKEN"]);
+    });
+
+    it("is never in argv, the result, the log or any file the run could see", async () => {
+      scenario({ events: [init], exitCode: 1, printToken: true, stderr: "boom\n" });
+      const outcome = await runner().run(pickup(), never);
+      expect(outcome.outcome).toBe("failed");
+      expect(JSON.stringify(seen())).not.toContain(TOKEN);
+      expect(JSON.stringify(outcome)).not.toContain(TOKEN);
+      expect(logs.join("\n")).not.toContain(TOKEN);
+      expect(logs.join("\n")).toContain("[redacted]");
+      // The worktree is kept after a failure. Search all of it, and the clone, for the token.
+      const hits: string[] = [];
+      const walk = (dir: string): void => {
+        for (const name of readdirSync(dir)) {
+          const path = join(dir, name);
+          if (name === "origin.git") continue;
+          if (statSync(path).isDirectory()) walk(path);
+          else if (readFileSync(path).includes(TOKEN)) hits.push(path);
+        }
+      };
+      walk(repo.root);
+      expect(hits).toEqual([]);
+    });
+
+    it("is requested once per run, and a failure to get it stops the run before anything starts", async () => {
+      scenario({ events: [init, result(planText)] });
+      let asked = 0;
+      await runner({ tokens: { getToken: async () => (++asked, TOKEN) } }).run(pickup(), never);
+      expect(asked).toBe(1);
+      const failing: TokenProvider = { getToken: async () => Promise.reject(new Error("no token")) };
+      await expect(runner({ tokens: failing }).run(pickup({ ticket: 13 }), never)).rejects.toThrow("no token");
+      expect(existsSync(worktreePath(repo.workdir, 13))).toBe(false);
+    });
+  });
+
+  describe("resuming", () => {
+    it("passes --resume with the session ID when there is one", async () => {
+      scenario({ events: [init, result("PR.\n<!-- krispy:result=pr pr=32 -->")] });
+      await runner().run(build({ resumeSessionId: "11111111-2222-3333-4444-555555555555" }), never);
+      const { argv } = seen();
+      expect(argv.slice(argv.indexOf("--resume"), argv.indexOf("--resume") + 2)).toEqual(["--resume", "11111111-2222-3333-4444-555555555555"]);
+    });
+
+    it("leaves --resume out when there isn't one", async () => {
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup(), never);
+      expect(seen().argv).not.toContain("--resume");
+    });
+
+    it.each(["--dangerously-skip-permissions", "a b", "x;y", "", "$(id)"])("refuses the session ID %j", async (id) => {
+      await expect(runner().run(build({ resumeSessionId: id }), never)).rejects.toThrow(RunnerConfigError);
+    });
+  });
+
+  describe("the tool list", () => {
+    it("is passed exactly as configured, never skipping permissions", async () => {
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup(), never);
+      const { argv } = seen();
+      const at = argv.indexOf("--allowedTools");
+      expect(argv.slice(at + 1)).toEqual(ALLOWED);
+      expect(argv.join(" ")).not.toMatch(/dangerously|bypassPermissions|skip-permissions/);
+      const denied = argv.indexOf("--disallowedTools");
+      expect(argv.slice(denied + 1, at)).toEqual([...DENIED_TOOLS]);
+    });
+
+    it.each([
+      ["empty", []],
+      ["a bare Bash", ["Read", "Bash"]],
+      ["Bash(*)", ["Bash(*)"]],
+      ["Bash(:*)", ["Bash(:*)"]],
+      ["an empty Bash()", ["Bash()"]],
+      ["a rule starting with a wildcard", ["Bash(* foo)"]],
+      ["a shell", ["Bash(bash:*)"]],
+      ["node", ["Bash(node:*)"]],
+      ["npx", ["Bash(npx:*)"]],
+      ["python", ["Bash(python3:*)"]],
+      ["curl", ["Bash(curl:*)"]],
+      ["a bare git", ["Bash(git:*)"]],
+      ["git -c", ["Bash(git -c:*)"]],
+      ["a bare pnpm", ["Bash(pnpm:*)"]],
+      ["pnpm exec", ["Bash(pnpm exec:*)"]],
+      ["pnpm dlx", ["Bash(pnpm dlx:*)"]],
+      ["npm exec", ["Bash(npm exec:*)"]],
+      ["yarn dlx", ["Bash(yarn dlx:*)"]],
+      ["a git fetch that names no remote", ["Bash(git fetch:*)"]],
+      ["a git fetch with an option first", ["Bash(git fetch --upload-pack=x origin)"]],
+      ["a git fetch of another remote", ["Bash(git fetch upstream:*)"]],
+      ["a git pull that names no remote", ["Bash(git pull:*)"]],
+      ["a git push that names no remote", ["Bash(git push:*)"]],
+      ["a git push with an unknown option first", ["Bash(git push --receive-pack=x origin)"]],
+      ["a git clone", ["Bash(git clone:*)"]],
+      ["a flag", ["--dangerously-skip-permissions"]],
+      ["a denied step", ["Bash(gh pr merge:*)"]],
+      ["a blank rule", ["Read", "  "]],
+    ])("refuses to start with %s, before anything is created", async (_name, allowedTools) => {
+      await expect(runner().run(pickup({ project: project({ allowedTools }) }), never)).rejects.toThrow(RunnerConfigError);
+      expect(existsSync(recordPath)).toBe(false);
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+    });
+
+    it("refuses an empty list from a project that never set one", async () => {
+      const bare = projectSchema.parse({ id: "widgets", repo: "acme/widgets", workdir: repo.workdir, commandUserIds: [1001], reviewerBotUserId: 2002 });
+      await expect(runner().run(pickup({ project: bare }), never)).rejects.toThrow(/empty/);
+    });
+  });
+
+  describe("the command line", () => {
+    // The flags `claude --help` lists for Claude Code 2.1.332. The fake accepts any argv, so this pins what the runner
+    // sends to the documented set: a flag the real CLI doesn't know would make every run fail.
+    const DOCUMENTED = new Set([
+      "-p",
+      "--output-format",
+      "--verbose",
+      "--permission-mode",
+      "--permission-prompts",
+      "--resume",
+      "--disallowedTools",
+      "--allowedTools",
+    ]);
+
+    it("uses only documented flags, with documented values", async () => {
+      scenario({ events: [init, result("PR.\n<!-- krispy:result=pr pr=32 -->")] });
+      await runner().run(build({ resumeSessionId: "11111111-2222-3333-4444-555555555555" }), never);
+      const { argv } = seen();
+      // No value the runner sends starts with a dash, so every dashed argument is a flag.
+      for (const flag of argv.filter((arg) => arg.startsWith("-"))) expect(DOCUMENTED.has(flag), flag).toBe(true);
+      expect(argv[argv.indexOf("--output-format") + 1]).toBe("stream-json");
+      expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("dontAsk");
+      expect(argv[argv.indexOf("--permission-prompts") + 1]).toBe("none");
+    });
+
+    it("puts the prompt right after -p, before any list that takes many values", async () => {
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup(), never);
+      const { argv } = seen();
+      expect(argv.slice(0, 2)).toEqual(["-p", "/pickup 12"]);
+      expect(argv.indexOf("--allowedTools")).toBeGreaterThan(argv.indexOf("--disallowedTools"));
+    });
+  });
+
+  describe("the deny list", () => {
+    /** A minimal reading of Claude Code's `Bash(prefix:*)` and `Bash(a *b* c)` rules: enough to pin what we mean. */
+    const denies = (command: string): boolean =>
+      DENIED_TOOLS.some((rule) => {
+        const inner = /^Bash\((.*)\)$/.exec(rule)?.[1];
+        if (inner === undefined) return false;
+        if (inner.endsWith(":*")) return command === inner.slice(0, -2) || command.startsWith(`${inner.slice(0, -2)} `);
+        const pattern = inner.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
+        return new RegExp(`^${pattern}$`).test(command);
+      });
+
+    it.each([
+      "gh pr merge 32 --squash",
+      "gh pr ready 32",
+      "gh pr close 32",
+      "gh pr review 32 --approve",
+      "gh issue close 12",
+      "gh api -X PUT repos/acme/widgets/pulls/32/merge",
+      "gh api repos/acme/widgets/pulls/32/merge -X PUT",
+      "gh api --method=DELETE repos/acme/widgets/git/refs/heads/x",
+      "gh api --method DELETE repos/acme/widgets/git/refs/heads/x",
+      "gh api -XPATCH repos/acme/widgets/pulls/32 -f state=closed",
+      "gh api -X patch repos/acme/widgets/pulls/32 -f state=open",
+      "gh api repos/acme/widgets/pulls/32 -f state=closed",
+      "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {}) { clientMutationId } }'",
+      "git push --force origin x",
+      "git push origin x --force-with-lease",
+      "git push -f origin x",
+      "git push origin +HEAD:x",
+      "git push -u origin +x",
+      "git push origin --delete x",
+      "git push origin -d x",
+      "env",
+      "printenv GH_TOKEN",
+    ])("denies %s", (command) => {
+      expect(denies(command), command).toBe(true);
+    });
+
+    it.each([
+      "gh api repos/acme/widgets/pulls/32/reviews --input review.json",
+      "gh api repos/acme/widgets/pulls/32/comments/9/replies -f body=Fixed",
+      "gh api graphql -f query='query { viewer { login } }'",
+      "gh pr create --draft --title x --body-file b.md",
+      "gh pr comment 32 --body-file c.md",
+      "git push -u origin HEAD",
+      "git push origin krispy/13-local-runner",
+    ])("lets the commands' own steps through: %s", (command) => {
+      expect(denies(command), command).toBe(false);
+    });
+  });
+
+  describe("the request", () => {
+    it.each([
+      ["a review with no PR", () => review({ pr: undefined })],
+      ["a fix with no PR", () => fix({ pr: undefined })],
+      ["a fix on a new branch", () => fix({ branch: { kind: "new" } })],
+      ["a pickup on an existing branch", () => pickup({ branch: { kind: "existing", name: "x" } })],
+      ["a build on an existing branch", () => build({ branch: { kind: "existing", name: "x" } })],
+      ["ticket 0", () => pickup({ ticket: 0 })],
+      ["a fractional ticket", () => pickup({ ticket: 1.5 })],
+    ])("refuses %s", async (_name, make) => {
+      await expect(runner().run(make(), never)).rejects.toThrow(RunnerConfigError);
+    });
+
+    it("refuses a workdir whose origin isn't the project's repo", async () => {
+      await expect(runner({ checkOrigin: () => false }).run(pickup(), never)).rejects.toThrow(/origin/);
+      expect(existsSync(recordPath)).toBe(false);
+    });
+
+    it("checks the real GitHub URL check by default, so a local clone isn't accepted", async () => {
+      await expect(runner({ checkOrigin: undefined }).run(pickup(), never)).rejects.toThrow(/origin/);
+    });
+
+    it("refuses a workdir that isn't a git clone", async () => {
+      await expect(runner().run(pickup({ project: project({ workdir: repo.root }) }), never)).rejects.toThrow(RunnerConfigError);
+    });
+
+    it("reports a branch that doesn't exist as failed, not as a thrown error", async () => {
+      scenario({ events: [init, result("x")] });
+      const outcome = await runner().run(fix({ branch: { kind: "existing", name: "no-such-branch" } }), never);
+      expect(outcome.outcome).toBe("failed");
+      expect(existsSync(recordPath)).toBe(false);
+      expect(logs.join("\n")).toContain("worktree");
+    });
+  });
+});
+
+describe("validateAllowedTools", () => {
+  it.each([
+    ["Read"],
+    ["Bash(git status:*)"],
+    ["Bash(git push origin:*)"],
+    ["Bash(git push -u origin:*)"],
+    ["Bash(git push --set-upstream origin:*)"],
+    ["Bash(git fetch origin:*)"],
+    ["Bash(git fetch origin)"],
+    ["Bash(gh issue view:*)"],
+    ["Bash(pnpm test)"],
+    ["Bash(pnpm install --frozen-lockfile)"],
+    ["Bash(pnpm run build:*)"],
+    ["mcp__docs__search"],
+    ["Edit"],
+  ])("accepts %s", (rule) => {
+    expect(() => validateAllowedTools([rule])).not.toThrow();
+  });
+
+  it.each(["env:*", "sudo:*", "xargs:*", "sh -c:*", "zsh:*", "eval:*", "?:*", "[a]b:*"])("rejects Bash(%s)", (spec) => {
+    expect(() => validateAllowedTools([`Bash(${spec})`])).toThrow(RunnerConfigError);
+  });
+
+  it("rejects a Bash rule whatever its case", () => {
+    expect(() => validateAllowedTools(["bash"])).toThrow(RunnerConfigError);
+  });
+
+  it.each(["node:*", "npx:*", "python:*", "perl:*", "ruby:*", "bun:*", "docker:*", "curl:*", "wget:*", "ssh:*", "make:*"])(
+    "rejects Bash(%s), which runs any code or sends data anywhere",
+    (spec) => {
+      expect(() => validateAllowedTools([`Bash(${spec})`])).toThrow(RunnerConfigError);
+    },
+  );
+
+  it("allows the example config's list", () => {
+    const text = readFileSync(new URL("../../config/project.example.yaml", import.meta.url), "utf8");
+    const tools = [...text.matchAll(/^ {2}- (.+)$/gm)].map((m) => m[1] ?? "").filter((rule) => /^(Read|Grep|Glob|Write|Edit|Agent|Bash\()/.test(rule));
+    expect(tools.length).toBeGreaterThan(5);
+    expect(() => validateAllowedTools(tools)).not.toThrow();
+  });
+});

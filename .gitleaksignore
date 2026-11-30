@@ -1,0 +1,4 @@
+# A made-up token that a test used to check LocalRunner never leaks one. Commit efae059 wrote it as a literal in
+# src/runners/local.test.ts; every later commit builds it at run time instead. Fixing that commit would need a
+# force-push, so only this one finding (commit, file, rule, line) is ignored. Nothing else is.
+efae059151eb0cb5be0af999db4dda7dc7f80711:src/runners/local.test.ts:github-pat:14

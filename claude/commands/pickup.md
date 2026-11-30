@@ -29,7 +29,7 @@ If any check fails, post **one** comment with `gh issue comment` that lists exac
 <!-- krispy:result=blocked -->
 ```
 
-Then stop and tell me what's missing.
+Then stop and tell me what's missing, and end that message with the same `<!-- krispy:result=blocked -->` line, so a headless run can read how this ended.
 
 ## 3. Load project context
 
@@ -75,3 +75,5 @@ Style: short and concrete. No filler ("This plan outlines…", "In summary…"),
 Write the plan to a temp file, then run `gh issue comment $ARGUMENTS --body-file <file>`.
 
 In chat, give me the plan ID, the comment link and any questions. Then stop. Building only starts when I run `/build $ARGUMENTS`.
+
+End that chat message with the same final marker line as the comment (`<!-- krispy:plan id=<id> -->`, or `<!-- krispy:result=question -->` if you asked a blocking question), on a line of its own. A run with no person at the keyboard reads how it ended from that line.

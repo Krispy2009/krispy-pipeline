@@ -18,3 +18,5 @@ Each PR gets at most **3 agent reviews**. Follow-ups only review what changed si
 - Verdict `approve`: tell me it's ready for my review. Don't mark the PR ready yourself.
 - `capped`: tell me the 3 agent reviews are used up and the PR is mine to review, with the latest review link. Don't run the reviewer another way.
 - `unchanged`: tell me nothing was pushed since the last review, with its link.
+
+When the verdict is `approve` or `changes`, end your reply with `<!-- krispy:verdict=<verdict> sha=<head> -->` on a line of its own, where `<head>` is the PR's current `headRefOid` (`gh pr view $ARGUMENTS --json headRefOid -q .headRefOid`). A run with no person at the keyboard reads the verdict from that line; the trusted record is still the review on GitHub, not this line.

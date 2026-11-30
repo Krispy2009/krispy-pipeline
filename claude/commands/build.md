@@ -68,3 +68,5 @@ Closes #$ARGUMENTS · Plan <id>
 Comment on the issue with the PR link, ending with `<!-- krispy:result=pr pr=<number> -->`.
 
 In chat, give me the PR link and suggest `/review-pr <number>`.
+
+End that chat message with the same `<!-- krispy:result=pr pr=<number> -->` line, on a line of its own. If you stop to ask me something instead (the plan was wrong, or a check can't pass), end that message with `<!-- krispy:result=question -->`. A run with no person at the keyboard reads how it ended from that line.

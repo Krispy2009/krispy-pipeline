@@ -8,6 +8,42 @@ reviewerBotUserId: 2002    # the reviewer App's bot user ID (the user.id on its 
 triggerLabel: agent:build  # label that starts work on a ticket
 workdir: ~/krispy/widgets
 decisions: docs/decisions/
+# What a headless run may use. Name subcommands: a bare `git`, `pnpm`, `npm`, `yarn`, `node`, `python`, `sh` or `curl`
+# rule lets the run execute anything with the GitHub token in its environment, and the runner refuses it. `gh api` is
+# wide too: it can call any endpoint the token can, so a run is held back from merging or closing only by the runner's
+# deny list, which is best effort, until a token without merge rights exists.
+allowedTools:
+  - Read
+  - Grep
+  - Glob
+  - Write
+  - Edit
+  - Agent
+  - Bash(gh issue view:*)
+  - Bash(gh issue comment:*)
+  - Bash(gh pr view:*)
+  - Bash(gh pr create:*)
+  - Bash(gh pr comment:*)
+  - Bash(gh pr checkout:*)
+  - Bash(gh pr diff:*)
+  - Bash(gh api:*)
+  - Bash(gh repo view:*)
+  - Bash(git status:*)
+  - Bash(git diff:*)
+  - Bash(git log:*)
+  - Bash(git show:*)
+  - Bash(git cat-file:*)
+  - Bash(git rev-parse:*)
+  - Bash(git fetch origin:*)
+  - Bash(git switch:*)
+  - Bash(git add:*)
+  - Bash(git commit:*)
+  - Bash(git push origin:*)
+  - Bash(git push -u origin:*)
+  - Bash(pnpm install --frozen-lockfile)
+  - Bash(pnpm typecheck)
+  - Bash(pnpm lint)
+  - Bash(pnpm test)
 setup:
   - docker compose -p widgets-slot${SLOT} up -d db
   - pnpm install --frozen-lockfile

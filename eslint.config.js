@@ -8,7 +8,15 @@ export default tseslint.config(
   {
     // The decision core is pure (ADR 0008): it takes state as arguments and never reads anything itself. Types may be
     // imported, because they vanish at compile time; values from I/O modules may not.
-    files: ["src/decide.ts", "src/markers.ts", "src/commands.ts", "src/state.ts", "src/dedupe.ts"],
+    files: [
+      "src/decide.ts",
+      "src/markers.ts",
+      "src/commands.ts",
+      "src/state.ts",
+      "src/dedupe.ts",
+      "src/runner.ts",
+      "src/runners/stream.ts",
+    ],
     rules: {
       "@typescript-eslint/no-restricted-imports": [
         "error",
@@ -23,6 +31,10 @@ export default tseslint.config(
               message: "The decision core knows nothing about GitHub or any source.",
             },
             {
+              group: ["**/runners/local.js", "**/runners/worktree.js"],
+              message: "The runner interface knows nothing about the local implementation.",
+            },
+            {
               group: ["**/config.js", "**/events.js"],
               allowTypeImports: true,
               message: "These modules read files or hash; import their types only.",
@@ -31,5 +43,10 @@ export default tseslint.config(
         },
       ],
     },
+  },
+  {
+    // The fake `claude` is a plain Node script, so it needs Node's globals declared.
+    files: ["src/testing/*.mjs"],
+    languageOptions: { globals: { process: "readonly", setInterval: "readonly" } },
   },
 );
