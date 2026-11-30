@@ -77,6 +77,10 @@ const RUNS_ANYTHING = new Set([
 ]);
 /** Tools whose rule must name a subcommand: bare, they run anything (`pnpm exec …`, `git -c alias.x='!…' x`). */
 const NEEDS_SUBCOMMAND = new Set(["git", "pnpm", "npm", "yarn"]);
+/** `git` subcommands that talk to a remote. Given any other remote or option, `fetch --upload-pack=<cmd>` runs <cmd>. */
+const GIT_TRANSPORT = new Set(["fetch", "pull", "push", "clone", "ls-remote"]);
+/** The only options that may sit between a transport subcommand and `origin`. */
+const GIT_SAFE_FLAGS = new Set(["-u", "--set-upstream", "-q", "--quiet"]);
 /** Package manager subcommands that fetch and run any program. */
 const RUNS_CODE = new Set(["exec", "dlx", "x", "create", "init"]);
 const TOOL_RULE = /^([A-Za-z_][\w.:-]*)(?:\(([\s\S]*)\))?$/;
@@ -84,7 +88,8 @@ const TOOL_RULE = /^([A-Za-z_][\w.:-]*)(?:\(([\s\S]*)\))?$/;
 /**
  * Throws `RunnerConfigError` unless `tools` is a usable allowlist: not empty, every rule well formed and not starting
  * with `-` (it would be read as a flag), no bare `Bash`, no wildcard `Bash` rule, no command that runs any code or
- * sends data anywhere, no bare `git` or package manager, and nothing the deny list rules out.
+ * sends data anywhere, no bare `git` or package manager, no `git fetch`, `pull` or `push` that doesn't name `origin`
+ * (an option or another remote can run a command), and nothing the deny list rules out.
  */
 export function validateAllowedTools(tools: readonly string[]): void {
   if (tools.length === 0) throw new RunnerConfigError("allowedTools is empty: a run needs an explicit tool list");
@@ -107,6 +112,13 @@ export function validateAllowedTools(tools: readonly string[]): void {
       }
       if (first !== "git" && RUNS_CODE.has(second)) {
         throw new RunnerConfigError(`allowedTools has a Bash rule that runs any program: ${rule}`);
+      }
+      if (first === "git" && GIT_TRANSPORT.has(second)) {
+        const rest = words.slice(2);
+        while (rest[0] !== undefined && GIT_SAFE_FLAGS.has(rest[0])) rest.shift();
+        if (rest[0]?.toLowerCase() !== "origin") {
+          throw new RunnerConfigError(`allowedTools has a git ${second} rule that doesn't name origin: ${rule}`);
+        }
       }
     }
   }

@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { appendFile, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { scrubbedEnv } from "../github/token.js";
@@ -117,41 +117,37 @@ export async function createWorktree(
       throw new WorktreeError(`the clone already has a local branch ${branch.name}; move it away so the run can use its own copy`);
     }
     await git(workdir, ["worktree", "add", "--quiet", "--track", "-b", branch.name, path, `refs/remotes/origin/${base}`], env);
+    await git(workdir, ["config", "--local", branchKey(ticket), branch.name], env);
     return { path, branch: branch.name };
   }
   const own = runBranch(ticket);
   await git(workdir, ["worktree", "add", "--quiet", "-B", own, path, `refs/remotes/origin/${base}`], env);
+  await git(workdir, ["config", "--local", branchKey(ticket), own], env);
   return { path, branch: own };
 }
 
-/**
- * The branch checked out in the worktree at `path`, or undefined when there is no worktree there. A directory that is
- * only a folder inside the clone would answer with the clone's own branch, so the path must be its own top level.
- */
-async function branchOfWorktree(path: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
-  try {
-    const top = await git(path, ["rev-parse", "--show-toplevel"], env);
-    if ((await realpath(top)) !== (await realpath(path))) return undefined;
-    return (await git(path, ["symbolic-ref", "--quiet", "--short", "HEAD"], env)) || undefined;
-  } catch {
-    return undefined;
-  }
+/** The git config key that records the local branch `createWorktree` made for a ticket. */
+function branchKey(ticket: number): string {
+  return `krispy.branch-${ticket}`;
 }
 
 /**
- * Removes a ticket's worktree and the local branch it was on, which only a run of the runner can have created: the
- * runner's own branch, or a PR's head branch that `createWorktree` refused to take over from the clone. Quiet when
- * there is nothing to remove.
+ * Removes a ticket's worktree and the local branch `createWorktree` made for it, and nothing else: the branch is the one
+ * recorded in the clone's git config when it was made (the runner's own, or a PR's head branch that `createWorktree`
+ * refused to take over from the clone). It is not whichever branch the worktree happens to have checked out, because a
+ * run, or a person looking at a kept worktree, may have switched to a branch of their own. Quiet when there is nothing
+ * to remove.
  */
 export async function removeWorktree(workdir: string, ticket: number, env: NodeJS.ProcessEnv): Promise<void> {
   const path = worktreePath(workdir, ticket);
   const root = join(resolve(workdir), WORKTREE_DIR) + sep;
   if (!path.startsWith(root)) throw new WorktreeError("worktree path escapes the workdir");
-  const onBranch = await branchOfWorktree(path, env);
+  const made = await git(workdir, ["config", "--local", "--get", branchKey(ticket)], env).catch(() => undefined);
   await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
   await rm(path, { recursive: true, force: true });
   await git(workdir, ["worktree", "prune"], env).catch(() => undefined);
-  for (const name of new Set([runBranch(ticket), onBranch])) {
+  for (const name of new Set([runBranch(ticket), made])) {
     if (name !== undefined && name !== "") await git(workdir, ["branch", "-D", name], env).catch(() => undefined);
   }
+  await git(workdir, ["config", "--local", "--unset", branchKey(ticket)], env).catch(() => undefined);
 }

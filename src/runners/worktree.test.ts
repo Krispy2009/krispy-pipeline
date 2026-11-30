@@ -129,6 +129,40 @@ describe("removeWorktree", () => {
     expect(git(repo.workdir, "branch", "--list", "trunk")).toContain("trunk");
   });
 
+  it.each([
+    ["a new branch", { kind: "new" } as const, "krispy-run/12"],
+    ["an existing branch", { kind: "existing", name: "krispy/12-widgets" } as const, "krispy/12-widgets"],
+  ])("keeps a local branch of the person's own that the run switched to, after %s", async (_name, branch, made) => {
+    git(repo.workdir, "branch", "keep-me");
+    git(repo.workdir, "branch", "unpushed", "trunk");
+    const tree = await createWorktree(repo.workdir, 12, branch, env);
+    git(tree.path, "switch", "unpushed");
+    git(tree.path, "commit", "--allow-empty", "-m", "work that exists nowhere else");
+    git(tree.path, "switch", "keep-me");
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "keep-me")).toContain("keep-me");
+    expect(git(repo.workdir, "branch", "--list", "unpushed")).toContain("unpushed");
+    expect(git(repo.workdir, "log", "-1", "--format=%s", "unpushed")).toBe("work that exists nowhere else");
+    expect(git(repo.workdir, "branch", "--list", made)).toBe("");
+  });
+
+  it("removes the branch it made even when the run switched away from it, and forgets the record", async () => {
+    const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    git(tree.path, "switch", "--detach");
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+    // git config exits non-zero when no key matches.
+    expect(() => git(repo.workdir, "config", "--local", "--get-regexp", "^krispy\\.branch-")).toThrow();
+  });
+
+  it("doesn't delete a branch of the same name that a person made after the record was cleared", async () => {
+    await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    await removeWorktree(repo.workdir, 12, env);
+    git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toContain("krispy/12-widgets");
+  });
+
   it("leaves the clone's own branch alone when the worktree path is only a folder", async () => {
     const { mkdirSync } = await import("node:fs");
     mkdirSync(worktreePath(repo.workdir, 12), { recursive: true });
