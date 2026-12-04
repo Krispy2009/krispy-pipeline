@@ -1,0 +1,96 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { projectSchema, type Project } from "./config.js";
+import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type LauncherConfig } from "./launcher-config.js";
+
+let dir: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "krispy-launcher-config-"));
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+async function load(yaml: string): Promise<ReturnType<typeof loadLauncherConfig>> {
+  const file = join(dir, "launcher.yaml");
+  await writeFile(file, yaml);
+  return loadLauncherConfig(file);
+}
+
+const project = (over: object = {}): Project =>
+  projectSchema.parse({
+    id: "widgets",
+    repo: "acme/widgets",
+    auth: "byo-token",
+    commandUserIds: [1001],
+    workdir: "/tmp/widgets",
+    ...over,
+  });
+
+describe("loadLauncherConfig", () => {
+  it("defaults to polling and the local runner when there is no file", () => {
+    expect(loadLauncherConfig(join(dir, "missing.yaml"))).toEqual({ sources: ["polling"], runner: "local" });
+  });
+
+  it("defaults an empty file too", async () => {
+    expect(await load("")).toEqual({ sources: ["polling"], runner: "local" });
+  });
+
+  it("reads the lists", async () => {
+    expect(await load("sources: [polling]\nrunner: local\n")).toEqual({ sources: ["polling"], runner: "local" });
+  });
+
+  it("rejects an unknown source", async () => {
+    await expect(load("sources: [carrier-pigeon]\n")).rejects.toThrow(/sources\.0/);
+  });
+
+  it("rejects an unknown runner", async () => {
+    await expect(load("runner: quantum\n")).rejects.toThrow(/runner/);
+  });
+
+  it("rejects an empty list of sources", async () => {
+    await expect(load("sources: []\n")).rejects.toThrow(/at least one source/);
+  });
+
+  it("rejects a repeated source and unknown keys", async () => {
+    await expect(load("sources: [polling, polling]\n")).rejects.toThrow(/repeat/);
+    await expect(load("extra: 1\n")).rejects.toThrow(/Invalid launcher config/);
+  });
+
+  it("rejects YAML that doesn't parse, without echoing it", async () => {
+    await expect(load("sources: [\n")).rejects.toThrow("Invalid launcher config: could not parse YAML");
+  });
+
+  it("an unreadable path other than a missing file is an error", () => {
+    expect(() => loadLauncherConfig(dir)).toThrow(/could not read/);
+  });
+
+  it("finds the file in the config dir, or where KRISPY_LAUNCHER_CONFIG says", () => {
+    expect(launcherConfigPath({ KRISPY_LAUNCHER_CONFIG: "/etc/k.yaml" })).toBe("/etc/k.yaml");
+    expect(launcherConfigPath({})).toMatch(/\.config\/krispy-pipeline\/launcher\.yaml$/);
+  });
+});
+
+describe("checkLauncherConfig", () => {
+  const config: LauncherConfig = { sources: ["polling"], runner: "local" };
+
+  it("accepts byo-token projects that share a label", () => {
+    expect(() => checkLauncherConfig(config, [project(), project({ id: "gadgets", repo: "acme/gadgets" })])).not.toThrow();
+  });
+
+  it("rejects the local runner with an app project", () => {
+    expect(() => checkLauncherConfig(config, [project({ auth: "app", reviewerBotUserId: 2002 })])).toThrow(/widgets: runner local needs auth: byo-token/);
+  });
+
+  it("rejects projects with different trigger labels", () => {
+    expect(() => checkLauncherConfig(config, [project(), project({ id: "gadgets", repo: "acme/gadgets", triggerLabel: "other" })])).toThrow(/share one triggerLabel/);
+  });
+
+  it("compares labels without regard to case", () => {
+    expect(() => checkLauncherConfig(config, [project(), project({ id: "gadgets", repo: "acme/gadgets", triggerLabel: "AGENT:BUILD" })])).not.toThrow();
+  });
+
+  it("rejects no projects", () => {
+    expect(() => checkLauncherConfig(config, [])).toThrow(/no projects/);
+  });
+});
