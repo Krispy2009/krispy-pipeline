@@ -4,7 +4,7 @@
 
 An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a builder bot plans it, and you approve the plan. The builder then builds it, a reviewer bot grades the PR against the issue's acceptance criteria, and the two loop until it's clean. You merge.
 
-> **Status:** early. Today this repo holds the interactive Claude Code commands (`claude/`) that the bots will run. The launcher package is scaffolded (`src/`), with no launcher logic yet.
+> **Status:** early. This repo holds the interactive Claude Code commands (`claude/`) and the launcher (`src/`) that runs them for you: it polls GitHub, decides the next step and runs Claude. The two GitHub Apps are not built yet, so the launcher runs in single-identity mode (`auth: byo-token`), posting as you.
 
 ## How it works (target design)
 
@@ -41,6 +41,47 @@ Then, in any repo with `gh` authenticated:
 | `/fix-review <pr>` | Works the unresolved threads, pushes, replies |
 
 Copy `.github/ISSUE_TEMPLATE/agent-task.md` into a repo to give its issues the contract shape.
+
+## Run the launcher
+
+The launcher polls the repos in your project configs and carries each labelled ticket from plan to "ready for your review". It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring, and it never merges.
+
+**Set up once**
+
+1. Log in: `gh auth login`. The token must be in the keyring; don't use `--insecure-storage`.
+2. Copy `config/project.example.yaml` to `~/.config/krispy-pipeline/projects/<id>.yaml` and fill it in. Set `auth: byo-token` and your numeric user ID in `commandUserIds`. All projects must share one `triggerLabel`.
+3. Optional: copy `config/launcher.example.yaml` to `~/.config/krispy-pipeline/launcher.yaml`. Without it you get `sources: [polling]` and `runner: local`.
+4. Install the commands the runs use: `./scripts/install-commands.sh`.
+
+**Try it in a terminal**
+
+```bash
+pnpm start     # builds, then runs dist/main.js; Ctrl-C stops it cleanly
+```
+
+**Run it as a service** (Linux, `systemd --user`)
+
+```bash
+pnpm build
+cp deploy/krispy-launcher.service ~/.config/systemd/user/   # then edit the Node path and the clone path in it
+systemctl --user daemon-reload
+systemctl --user enable --now krispy-launcher
+loginctl enable-linger "$USER"                              # keep it running when you're logged out
+```
+
+| To | Run |
+|---|---|
+| Check it | `systemctl --user status krispy-launcher` |
+| Follow the logs | `journalctl --user -u krispy-launcher -f` |
+| Restart after `git pull && pnpm build` | `systemctl --user restart krispy-launcher` |
+| Stop | `systemctl --user stop krispy-launcher` |
+
+- **State** lives in `~/.local/state/krispy-pipeline/` (`$XDG_STATE_HOME`): `cursor.json` (what the poller has seen) and `runs.json` (the run ledger). The launcher refuses to start on a ledger it can't read. Fix or move the file; it never starts from an empty one.
+- **Logs** go to journald through one redaction helper that masks GitHub tokens and bearer headers. Errors carry priority 3, so `journalctl -p err` shows them. A line starting `LOST DOORBELL` means the launcher gave up on one event after retrying; nothing rings again for it until something else happens on that ticket, so look at the ticket.
+- **Stopping cancels the run in flight.** It's recorded as `cancelled`, and its `/approve` isn't used up. Nothing re-rings the doorbell after a restart, so post or edit the `/approve` again to restart that build.
+- **Keyring under systemd.** `gh auth token` needs your session's Secret Service keyring to be unlocked. If runs fail with "could not get a GitHub token", that is why: log in to a desktop session, or unlock the keyring, and restart.
+- **Ready for review.** When the reviewer approves and the checks are green, the launcher comments on the PR and adds the label `agent:ready`. GitHub doesn't let a PR's author be asked to review it, and in this mode that's you. You merge.
+- **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist.
 
 ## Development
 

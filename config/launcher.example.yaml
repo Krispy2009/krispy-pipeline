@@ -1,0 +1,3 @@
+# Copy to ~/.config/krispy-pipeline/launcher.yaml. Optional: without the file, these defaults apply.
+sources: [polling]   # where events come from; every source feeds one dedupe step. Known: polling
+runner: local        # where Claude Code runs. Known: local (needs auth: byo-token on every project)
