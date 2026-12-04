@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import { GitHubApiError, GitHubResponseError, RateLimitedError, redact, stripControl, type RequestInfo } from "./errors.js";
-import { TokenUnavailableError, type TokenProvider } from "./token.js";
+import { GH_TOKEN_MESSAGE, PROVIDER_TOKEN_MESSAGE, TokenUnavailableError, type TokenProvider } from "./token.js";
 
 export const GITHUB_API = "https://api.github.com";
 const API_VERSION = "2022-11-28";
@@ -155,13 +155,17 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
   };
 }
 
-/** Asks the provider for a token. Whatever it throws is dropped: a provider's error text could hold a secret. */
+/**
+ * Asks the provider for a token. Whatever it throws is dropped and a new error is built from fixed text: a provider's
+ * error (even a `TokenUnavailableError`, which takes any message) could hold a secret or carry a `cause`. The only text
+ * kept is the `gh` hint, and only when the message is exactly the one `GhCliTokenProvider` uses.
+ */
 async function getToken(tokens: TokenProvider): Promise<string> {
   try {
     return await tokens.getToken();
   } catch (err) {
-    if (err instanceof TokenUnavailableError) throw err;
-    throw new TokenUnavailableError("could not get a GitHub token from the token provider");
+    const fromGh = err instanceof TokenUnavailableError && err.message === GH_TOKEN_MESSAGE;
+    throw new TokenUnavailableError(fromGh ? GH_TOKEN_MESSAGE : PROVIDER_TOKEN_MESSAGE);
   }
 }
 

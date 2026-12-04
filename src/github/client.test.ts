@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createGitHubClient, GITHUB_API, MAX_ETAG_ENTRIES } from "./client.js";
 import { GitHubApiError, GitHubResponseError, RateLimitedError, redact } from "./errors.js";
-import { TokenUnavailableError, type TokenProvider } from "./token.js";
+import { GH_TOKEN_MESSAGE, PROVIDER_TOKEN_MESSAGE, TokenUnavailableError, type TokenProvider } from "./token.js";
 
 const TOKEN = "ghp_FAKEtoken1111111111111111111111111111";
 const tokens: TokenProvider = { getToken: async () => TOKEN };
@@ -402,17 +402,29 @@ describe("createGitHubClient", () => {
       const failing: TokenProvider = { getToken: async () => Promise.reject(new Error(`boom ${TOKEN}`)) };
       const err = await caught(createGitHubClient({ tokens: failing, fetch }).get(PATH, issueSchema));
       expect(err).toBeInstanceOf(TokenUnavailableError);
-      expect(err.message).toBe("could not get a GitHub token from the token provider");
+      expect(err.message).toBe(PROVIDER_TOKEN_MESSAGE);
       expect(err.cause).toBeUndefined();
       expectNoToken(err);
       expect(calls).toHaveLength(0);
     });
 
-    it("passes a TokenUnavailableError from the provider through unchanged", async () => {
-      const original = new TokenUnavailableError();
+    it("keeps the gh hint when the provider's error carries exactly that message", async () => {
+      const failing: TokenProvider = { getToken: async () => Promise.reject(new TokenUnavailableError()) };
+      const err = await caught(createGitHubClient({ tokens: failing, fetch: stub().fetch }).get(PATH, issueSchema));
+      expect(err).toBeInstanceOf(TokenUnavailableError);
+      expect(err.message).toBe(GH_TOKEN_MESSAGE);
+    });
+
+    it("builds a new error when a provider throws a TokenUnavailableError with its own text and a cause", async () => {
+      const original = new TokenUnavailableError(`boom ${TOKEN}`);
+      original.cause = new Error(TOKEN);
       const failing: TokenProvider = { getToken: async () => Promise.reject(original) };
       const err = await caught(createGitHubClient({ tokens: failing, fetch: stub().fetch }).get(PATH, issueSchema));
-      expect(err).toBe(original);
+      expect(err).not.toBe(original);
+      expect(err).toBeInstanceOf(TokenUnavailableError);
+      expect(err.message).toBe(PROVIDER_TOKEN_MESSAGE);
+      expect(err.cause).toBeUndefined();
+      expectNoToken(err);
     });
   });
 });
