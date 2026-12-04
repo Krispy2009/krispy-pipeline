@@ -45,6 +45,25 @@ export default tseslint.config(
     },
   },
   {
+    // Only `src/main.ts` builds concrete sources, runners, trackers and clients (ADR 0008). The launcher and its parts
+    // take them as interfaces. Types may be imported.
+    files: ["src/launcher.ts", "src/tracker.ts", "src/ledger.ts", "src/log.ts", "src/queue.ts", "src/launcher-config.ts"],
+    rules: {
+      "@typescript-eslint/no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              group: ["**/sources/polling.js", "**/runners/local.js", "**/trackers/github.js", "**/github/client.js", "**/github/token.js"],
+              allowTypeImports: true,
+              message: "Only src/main.ts imports a concrete implementation; use the interface.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
     // The fake `claude` is a plain Node script, so it needs Node's globals declared.
     files: ["src/testing/*.mjs"],
     languageOptions: { globals: { process: "readonly", setInterval: "readonly" } },

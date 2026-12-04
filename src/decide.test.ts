@@ -108,6 +108,7 @@ const pr = (over: Partial<PrState> = {}): PrState => ({
   number: PR,
   open: true,
   headSha: SHA_A,
+  headRef: "krispy/1-widgets",
   checks: "green",
   reviews: [],
   ...over,

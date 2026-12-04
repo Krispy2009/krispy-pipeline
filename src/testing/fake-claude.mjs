@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A stand-in for the `claude` executable, for tests of LocalRunner. It makes no model calls and touches no network.
 //
-// FAKE_CLAUDE_SCENARIO: path to a JSON file describing what to do:
+// FAKE_CLAUDE_SCENARIO: path to a JSON file describing what to do. A scenario with `byPrompt` is a table from the exact
+// prompt (the `-p` argument, e.g. "/pickup 7") to a scenario of the shape below, so one file can script a whole ticket:
 //   events:        objects printed to stdout, one JSON line each (a stream-json run)
 //   exitCode:      exit code (default 0)
 //   hang:          keep running after the events, until killed
@@ -14,7 +15,9 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 
-const scenario = JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCENARIO, "utf8"));
+const file = JSON.parse(readFileSync(process.env.FAKE_CLAUDE_SCENARIO, "utf8"));
+const prompt = process.argv[process.argv.indexOf("-p") + 1];
+const scenario = file.byPrompt ? (file.byPrompt[prompt] ?? { exitCode: 3, stderr: `no scenario for prompt ${prompt}` }) : file;
 const recordPath = process.env.FAKE_CLAUDE_RECORD;
 
 function git(...args) {

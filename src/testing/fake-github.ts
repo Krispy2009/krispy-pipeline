@@ -9,7 +9,20 @@ export interface FakeRepo {
   comments: { updated_at: string; [key: string]: unknown }[];
   pulls: unknown[];
   checkSuites: Record<string, unknown[]>;
+  /** PR number to its reviews. */
+  reviews: Record<number, unknown[]>;
+  /** Head SHA to its combined status. */
+  statuses: Record<string, unknown>;
 }
+
+/** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
+export interface FakeWrite {
+  path: string;
+  body: unknown;
+}
+
+/** The numeric ID comments made through `post` are attributed to (the token's owner in BYO-token mode). */
+export const FAKE_SELF_ID = 1001;
 
 const ROUTE = /^\/repos\/([^/]+\/[^/?]+)(\/[^?]*)?(?:\?(.*))?$/;
 
@@ -24,6 +37,10 @@ export class FakeGitHub implements GitHubClient {
   /** When set, the next request for this repo fails with a rate limit until `resetAt`. */
   rateLimit: { repo: string; resetAt: Date } | undefined;
   readonly calls: string[] = [];
+  /** Every POST, in order. */
+  readonly writes: FakeWrite[] = [];
+  /** The ID the next comment made through `post` gets. */
+  nextCommentId = 9001;
   /** The `unchanged` flag each successful request returned, in the same order as `calls` (failed requests have none). */
   readonly unchangedLog: { path: string; unchanged: boolean }[] = [];
   private readonly last = new Map<string, string>();
@@ -31,7 +48,7 @@ export class FakeGitHub implements GitHubClient {
   repo(name: string): FakeRepo {
     let repo = this.repos.get(name);
     if (repo === undefined) {
-      repo = { issueEvents: [], issues: [], comments: [], pulls: [], checkSuites: {} };
+      repo = { issueEvents: [], issues: [], comments: [], pulls: [], checkSuites: {}, reviews: {}, statuses: {} };
       this.repos.set(name, repo);
     }
     return repo;
@@ -57,8 +74,29 @@ export class FakeGitHub implements GitHubClient {
     return { data: schema.parse(body), unchanged };
   }
 
-  async post<T>(): Promise<T> {
-    throw new Error("fake GitHub: an event source must not post");
+  async post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+    this.writes.push({ path, body });
+    const match = ROUTE.exec(path);
+    const [, name = "", rest = ""] = match ?? [];
+    const comment = /^\/issues\/(\d+)\/comments$/.exec(rest);
+    if (comment !== null) {
+      const repo = this.repo(name);
+      const id = this.nextCommentId++;
+      const text = typeof body === "object" && body !== null && "body" in body ? String(body.body) : "";
+      const now = new Date().toISOString();
+      repo.comments.push({
+        id,
+        issue_url: `https://api.github.com/repos/${name}/issues/${comment[1]}`,
+        body: text,
+        user: ghUser(FAKE_SELF_ID),
+        created_at: now,
+        updated_at: now,
+      });
+      return schema.parse({ id });
+    }
+    if (/^\/issues\/\d+\/labels$/.test(rest)) return schema.parse([]);
+    // Anything else (a merge, a close, a ready-for-review) is a bug in the code under test.
+    throw new Error(`fake GitHub: unexpected write to ${path}`);
   }
 
   private body(repo: FakeRepo, rest: string, query: URLSearchParams): unknown {
@@ -72,7 +110,33 @@ export class FakeGitHub implements GitHubClient {
         .sort((a, b) => Date.parse(a.updated_at) - Date.parse(b.updated_at))
         .slice(0, Number(query.get("per_page") ?? 30));
     }
-    if (rest === "/pulls") return repo.pulls;
+    if (rest === "/pulls") {
+      const state = query.get("state") ?? "open";
+      return repo.pulls.filter((pull) => state === "all" || (pull as { state?: string }).state === state);
+    }
+    const pull = /^\/pulls\/(\d+)$/.exec(rest);
+    if (pull !== null) {
+      const found = repo.pulls.find((p) => (p as { number: number }).number === Number(pull[1]));
+      if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
+      return found;
+    }
+    const reviews = /^\/pulls\/(\d+)\/reviews$/.exec(rest);
+    if (reviews !== null) return page(repo.reviews[Number(reviews[1])] ?? [], query);
+    const issue = /^\/issues\/(\d+)$/.exec(rest);
+    if (issue !== null) {
+      const found = repo.issues.find((i) => (i as { number: number }).number === Number(issue[1]));
+      if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
+      return found;
+    }
+    const issueComments = /^\/issues\/(\d+)\/comments$/.exec(rest);
+    if (issueComments !== null) {
+      const mine = repo.comments
+        .filter((c) => String(c.issue_url).endsWith(`/issues/${issueComments[1]}`))
+        .sort((a, b) => Number(a.id) - Number(b.id));
+      return page(mine, query);
+    }
+    const status = /^\/commits\/([0-9a-f]+)\/status$/.exec(rest);
+    if (status !== null) return repo.statuses[status[1] ?? ""] ?? { state: "pending", total_count: 0, statuses: [] };
     const suites = /^\/commits\/([0-9a-f]+)\/check-suites$/.exec(rest);
     if (suites !== null) {
       const list = repo.checkSuites[suites[1] ?? ""] ?? [];
@@ -80,6 +144,12 @@ export class FakeGitHub implements GitHubClient {
     }
     throw new Error(`fake GitHub: unexpected path ${rest}`);
   }
+}
+
+function page(items: unknown[], query: URLSearchParams): unknown[] {
+  const size = Number(query.get("per_page") ?? 30);
+  const index = Number(query.get("page") ?? 1) - 1;
+  return items.slice(index * size, (index + 1) * size);
 }
 
 // ---- Builders for GitHub-shaped payloads ----
@@ -96,7 +166,7 @@ export function labeledEvent(id: number, issue: number, label: string, actorId: 
 }
 
 export function ghIssue(number: number, body: string, authorId = 1): unknown {
-  return { number, title: `Issue ${number}`, body, user: ghUser(authorId), labels: [{ name: "agent:build" }] };
+  return { number, title: `Issue ${number}`, body, state: "open", user: ghUser(authorId), labels: [{ name: "agent:build" }] };
 }
 
 export function ghComment(
@@ -118,7 +188,7 @@ export function ghComment(
 }
 
 export function ghPull(number: number, repo: string, ref: string, sha: string, authorId = 1): unknown {
-  return { number, user: ghUser(authorId), head: { ref, sha, repo: { full_name: repo } } };
+  return { number, state: "open", user: ghUser(authorId), head: { ref, sha, repo: { full_name: repo } } };
 }
 
 export function ghSuite(id: number, appId: number, status: string, conclusion: string | null, updatedAt: string): unknown {

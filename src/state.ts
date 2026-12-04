@@ -25,6 +25,8 @@ export interface PrState {
   number: number;
   open: boolean;
   headSha: string;
+  /** The head branch name (`krispy/<issue>-…`). `fix` works on it. */
+  headRef: string;
   checks: ChecksState;
   /** Oldest first. */
   reviews: ReviewState[];
@@ -64,6 +66,9 @@ export interface RunRecord {
   planId?: string;
   /** The PR head a `review`, `fix`, `ready` or PR-round `handback` was for. */
   headSha?: string;
+  /** ISO times the launcher started and finished the run, for the log and for people reading `runs.json`. */
+  startedAt?: string;
+  finishedAt?: string;
 }
 
 export type History = readonly RunRecord[];

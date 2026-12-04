@@ -1,0 +1,153 @@
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { configDir, loadProjects, type Project } from "./config.js";
+import type { EventSource } from "./events.js";
+import { createGitHubClient } from "./github/client.js";
+import { GhCliTokenProvider } from "./github/token.js";
+import { createLauncher, type Launcher } from "./launcher.js";
+import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type LauncherConfig } from "./launcher-config.js";
+import { createLedger, ledgerPath, type Ledger } from "./ledger.js";
+import { createLogger, type Logger } from "./log.js";
+import type { Runner } from "./runner.js";
+import { LocalRunner } from "./runners/local.js";
+import { cursorPath } from "./sources/cursor.js";
+import { createPollingSource } from "./sources/polling.js";
+import type { Tracker } from "./tracker.js";
+import { GitHubTracker } from "./trackers/github.js";
+
+/**
+ * The launcher's entry point and the only file that builds concrete sources, runners and trackers (ADR 0008). Everything
+ * else imports interfaces. `main(deps)` takes its parts as arguments so tests can supply fakes; run as a program it uses
+ * the real ones: `PollingSource`, `LocalRunner` and `GitHubTracker`, all on the token from `gh auth token` (the OS keyring).
+ */
+
+/** How long shutdown waits for the run in flight to be recorded before exiting anyway. */
+export const SHUTDOWN_MS = 30_000;
+
+export interface Parts {
+  tracker: Tracker;
+  runner: Runner;
+  sources: EventSource[];
+}
+
+export interface BuildContext {
+  projects: readonly Project[];
+  config: LauncherConfig;
+  env: NodeJS.ProcessEnv;
+  log: Logger;
+  /** Hand this to each source as its error callback, so an abandoned event is logged loudly. */
+  onSourceError: (repo: string, error: unknown) => void;
+}
+
+export interface MainDeps {
+  env?: NodeJS.ProcessEnv;
+  log?: Logger;
+  /** Builds the tracker, runner and sources. Tests replace it; the default builds the concrete ones. */
+  build?: (context: BuildContext) => Parts;
+  ledger?: Ledger;
+  /** Registers a shutdown handler. Defaults to `process.once`. */
+  onSignal?: (signal: "SIGTERM" | "SIGINT", handler: () => void) => void;
+  /** Defaults to `process.exit`. */
+  exit?: (code: number) => void;
+  shutdownMs?: number;
+}
+
+export function buildConcrete(context: BuildContext): Parts {
+  const { projects, config, env, log } = context;
+  const tokens = new GhCliTokenProvider(undefined, env);
+  const client = createGitHubClient({ tokens });
+  const triggerLabel = projects[0]?.triggerLabel;
+  const sources = config.sources.map((name): EventSource => {
+    switch (name) {
+      case "polling":
+        return createPollingSource({
+          client,
+          repos: projects.map((project) => project.repo),
+          ...(triggerLabel === undefined ? {} : { triggerLabel }),
+          cursorFile: cursorPath(env),
+          onError: context.onSourceError,
+        });
+    }
+  });
+  let runner: Runner;
+  switch (config.runner) {
+    case "local":
+      runner = new LocalRunner({ tokens, env, log: (message) => log.warn(`runner: ${message}`) });
+      break;
+  }
+  return { tracker: new GitHubTracker(client), runner, sources };
+}
+
+/** Loads the config, builds the launcher, starts it and arranges a clean exit on SIGTERM or SIGINT. */
+export async function main(deps: MainDeps = {}): Promise<Launcher> {
+  const env = deps.env ?? process.env;
+  const log = deps.log ?? createLogger();
+  const exit = deps.exit ?? ((code: number): void => process.exit(code));
+  const onSignal = deps.onSignal ?? ((signal, handler): void => void process.once(signal, handler));
+
+  const projects = loadProjects(configDir(env));
+  const config = loadLauncherConfig(launcherConfigPath(env));
+  checkLauncherConfig(config, projects);
+
+  // The sources need a callback into the launcher they feed, and the launcher needs the sources.
+  const late: { launcher?: Launcher } = {};
+  const { tracker, runner, sources } = (deps.build ?? buildConcrete)({
+    projects,
+    config,
+    env,
+    log,
+    onSourceError: (repo, error) => late.launcher?.reportSourceError(repo, error),
+  });
+  const launcher = createLauncher({ sources, tracker, runner, ledger: deps.ledger ?? createLedger(ledgerPath(env)), projects, log });
+  late.launcher = launcher;
+
+  // Registered before `start()`: it waits for the first full poll, and runs can begin during it. A signal in that
+  // window must still cancel the run and write its ledger entry, not take Node's default action.
+  let shuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    log.info(`${signal} received: stopping`);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tooLong = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        log.warn("shutdown took too long; exiting without waiting for the run to be recorded");
+        resolve();
+      }, deps.shutdownMs ?? SHUTDOWN_MS);
+    });
+    try {
+      await Promise.race([launcher.stop(), tooLong]);
+    } catch (error) {
+      log.error("error while stopping", { error });
+    } finally {
+      clearTimeout(timer);
+    }
+    exit(0);
+  };
+  onSignal("SIGTERM", () => void shutdown("SIGTERM"));
+  onSignal("SIGINT", () => void shutdown("SIGINT"));
+
+  await launcher.start();
+  if (!shuttingDown) {
+    log.info("launcher started", { projects: projects.map((project) => project.id), sources: config.sources, runner: config.runner });
+  }
+  return launcher;
+}
+
+function isEntryPoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint()) {
+  main().catch((error: unknown) => {
+    // Config errors list paths and schema messages only, never values; the logger redacts either way.
+    createLogger().error("could not start", { error });
+    process.exit(1);
+  });
+}
