@@ -6,12 +6,17 @@ export interface TokenProvider {
   getToken(): Promise<string>;
 }
 
-/** Thrown when no token could be obtained. The message is fixed, so it can't echo command output. */
+const GH_MESSAGE = "could not get a GitHub token from `gh auth token`; run `gh auth login`";
+
+/**
+ * Thrown when no token could be obtained. The message comes from code, never from a caught error, so it can't echo
+ * command output or a provider's own error text. No `cause` is ever attached.
+ */
 export class TokenUnavailableError extends Error {
   override name = "TokenUnavailableError";
 
-  constructor() {
-    super("could not get a GitHub token from `gh auth token`; run `gh auth login`");
+  constructor(message: string = GH_MESSAGE) {
+    super(message);
   }
 }
 

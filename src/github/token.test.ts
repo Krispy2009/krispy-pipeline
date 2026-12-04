@@ -73,3 +73,10 @@ describe("scrubbedEnv", () => {
     expect(env.GITHUB_PAT_TOKEN).toBe("x");
   });
 });
+
+describe("TokenUnavailableError", () => {
+  it("keeps the gh message by default and takes another fixed message", () => {
+    expect(new TokenUnavailableError().message).toContain("gh auth login");
+    expect(new TokenUnavailableError("other").message).toBe("other");
+  });
+});
