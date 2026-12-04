@@ -115,6 +115,43 @@ describe("main", () => {
     expect(await readdir(join(dir, "state", "krispy-pipeline"))).toEqual(["runs.json"]);
   });
 
+  it("handles SIGTERM while the first poll is still running, cancelling the run in flight", async () => {
+    const ledgerFile = join(dir, "state", "krispy-pipeline", "runs.json");
+    const h = harness();
+    const pollDone = gate();
+    // A source like PollingSource: `start()` doesn't resolve until its first poll is done, and `stop()` waits for it.
+    const slow = new FakeSource();
+    slow.start = async (onEvent) => {
+      slow.deliver = onEvent;
+      await pollDone.promise;
+    };
+    slow.stop = async () => {
+      slow.stopped = true;
+      pollDone.open();
+    };
+    const started = gate();
+    h.parts.runner.replies.set("pickup", (_request, signal) => {
+      started.open();
+      return new Promise((resolve) =>
+        signal.addEventListener("abort", () => resolve({ outcome: "cancelled", marker: null, sessionId: null, commentIds: [], durationMs: 1 })),
+      );
+    });
+    const build = (context: BuildContext): Parts => ({ ...h.deps.build?.(context), sources: [slow] }) as Parts;
+    const starting = main({ ...h.deps, build });
+    await vi.waitFor(() => expect(h.signals.size).toBe(2));
+    expect(h.logs.some((line) => line.includes("launcher started"))).toBe(false);
+    // The first poll hands over an event, so a run is in flight before `start()` has returned.
+    await slow.emit(labelled);
+    await started.promise;
+    h.signals.get("SIGTERM")?.();
+    await vi.waitFor(() => expect(h.exits).toEqual([0]));
+    await starting;
+    const saved = JSON.parse(await readFile(ledgerFile, "utf8")) as { runs: RunRecord[] };
+    expect(saved.runs).toEqual([expect.objectContaining({ command: "pickup", outcome: "cancelled" })]);
+    expect(slow.stopped).toBe(true);
+    expect(h.logs.some((line) => line.includes("launcher started"))).toBe(false);
+  });
+
   it("a second signal doesn't start a second shutdown", async () => {
     const h = harness();
     await main(h.deps);

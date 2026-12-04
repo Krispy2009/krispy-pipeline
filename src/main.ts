@@ -100,9 +100,9 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   });
   const launcher = createLauncher({ sources, tracker, runner, ledger: deps.ledger ?? createLedger(ledgerPath(env)), projects, log });
   late.launcher = launcher;
-  await launcher.start();
-  log.info("launcher started", { projects: projects.map((project) => project.id), sources: config.sources, runner: config.runner });
 
+  // Registered before `start()`: it waits for the first full poll, and runs can begin during it. A signal in that
+  // window must still cancel the run and write its ledger entry, not take Node's default action.
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
@@ -126,6 +126,11 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   };
   onSignal("SIGTERM", () => void shutdown("SIGTERM"));
   onSignal("SIGINT", () => void shutdown("SIGINT"));
+
+  await launcher.start();
+  if (!shuttingDown) {
+    log.info("launcher started", { projects: projects.map((project) => project.id), sources: config.sources, runner: config.runner });
+  }
   return launcher;
 }
 

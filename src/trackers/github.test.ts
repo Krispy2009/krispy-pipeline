@@ -101,14 +101,17 @@ describe("GitHubTracker.read", () => {
     expect((await tracker.read(REPO, 7)).pr).toBeUndefined();
   });
 
-  it("prefers the open PR over a closed one", async () => {
+  it("reads only open PRs: a closed PR for the ticket is no PR", async () => {
     const { github, tracker } = setup();
     const closed = ghPull(29, REPO, "krispy/7-old", SHA_B) as { state: string };
     closed.state = "closed";
-    github.repo(REPO).pulls.push(closed, ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+    github.repo(REPO).pulls.push(closed);
+    expect((await tracker.read(REPO, 7)).pr).toBeUndefined();
+    github.repo(REPO).pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
     const pr = (await tracker.read(REPO, 7)).pr;
     expect(pr?.number).toBe(30);
     expect(pr?.open).toBe(true);
+    expect(github.calls.some((call) => call.includes("/pulls?state=all"))).toBe(false);
   });
 
   it("reports a closed issue as not open", async () => {

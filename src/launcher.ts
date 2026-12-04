@@ -154,8 +154,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       commentIds: result?.commentIds ?? [],
       startedAt,
       finishedAt: iso(),
-      // A run the launcher itself cut short hasn't acted on its command: after a restart the same `/approve` may start it.
-      ...(decision.triggerCommentId === undefined || outcome === "cancelled" ? {} : { triggerCommentId: decision.triggerCommentId }),
+      // A run that never got going (the launcher cut it short, or the runner threw before starting: a locked keyring, a
+      // bad workdir) hasn't acted on its command, so the same `/approve` may start it again once that is fixed.
+      ...(decision.triggerCommentId === undefined || outcome === "cancelled" || result === undefined
+        ? {}
+        : { triggerCommentId: decision.triggerCommentId }),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),

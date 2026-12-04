@@ -207,6 +207,40 @@ describe("launcher", () => {
     expect(build?.triggerCommentId).toBeUndefined();
   });
 
+  it("a runner that throws before starting doesn't use up the /approve, so it can start the build later", async () => {
+    const r = await rig();
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+    // A locked keyring: the runner throws before it spawns anything.
+    r.runner.replies.set("build", async () => Promise.reject(new Error("could not get a GitHub token")));
+    await r.sources[0]?.emit(commentEvent(5002, approve.body));
+    await settle(r.launcher);
+    const failed = r.ledger.runs.find((run) => run.command === "build");
+    expect(failed).toEqual(expect.objectContaining({ outcome: "failed" }));
+    expect(failed?.triggerCommentId).toBeUndefined();
+    // The keyring is unlocked and the human edits the same comment: the build starts.
+    r.runner.replies.set("build", { outcome: "done", marker: { kind: "result", value: "pr", pr: 30 } });
+    await r.sources[0]?.emit(commentEvent(5002, approve.body, "2026-12-04T11:00:00Z"));
+    await settle(r.launcher);
+    expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "build", "build"]);
+    expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "build", outcome: "done", triggerCommentId: 5002 }));
+  });
+
+  it("a run that started and failed does use up the /approve", async () => {
+    const r = await rig();
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    r.runner.replies.set("build", { outcome: "failed" });
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    r.tracker.states.set(7, ticket({ comments: [planComment, { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` }] }));
+    await r.sources[0]?.emit(commentEvent(5002, `/approve ${PLAN}`));
+    await settle(r.launcher);
+    expect(r.ledger.runs.find((run) => run.command === "build")?.triggerCommentId).toBe(5002);
+  });
+
   it("records a runner that throws as a failed run", async () => {
     const r = await rig();
     r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));

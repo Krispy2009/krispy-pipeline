@@ -103,7 +103,7 @@ export class GitHubTracker implements Tracker {
         return isPipelinePull(data, repo) ? issueOfBranch(data.head.ref) : undefined;
       }
       case "checks-completed": {
-        const pulls = await this.#pulls(repo, "open");
+        const pulls = await this.#pulls(repo);
         const match = pulls.find((pull) => pull.head.sha === event.sha && isPipelinePull(pull, repo));
         return match === undefined ? undefined : issueOfBranch(match.head.ref);
       }
@@ -158,14 +158,18 @@ export class GitHubTracker implements Tracker {
     return combineChecks(suites.data, status.data);
   }
 
-  /** The ticket's pipeline PR: an open one if there is one, else the most recently updated closed one. */
+  /**
+   * The ticket's open pipeline PR. Only open PRs are listed: a closed PR never changes a decision (every step that
+   * needs a PR ignores one that isn't open), and listing closed ones would cost a request per page of the repo's whole
+   * history on every event.
+   */
   async #pullFor(repo: string, issue: number): Promise<Pull | undefined> {
-    const pulls = (await this.#pulls(repo, "all")).filter((pull) => isPipelinePull(pull, repo) && issueOfBranch(pull.head.ref) === issue);
-    return pulls.find((pull) => pull.state === "open") ?? pulls[0];
+    const pulls = await this.#pulls(repo);
+    return pulls.find((pull) => isPipelinePull(pull, repo) && issueOfBranch(pull.head.ref) === issue);
   }
 
-  #pulls(repo: string, state: "open" | "all"): Promise<Pull[]> {
-    return this.#all(`/repos/${repo}/pulls?state=${state}&sort=updated&direction=desc`, pullSchema);
+  #pulls(repo: string): Promise<Pull[]> {
+    return this.#all(`/repos/${repo}/pulls?state=open&sort=updated&direction=desc`, pullSchema);
   }
 
   async #all<T>(path: string, schema: z.ZodType<T>): Promise<T[]> {
