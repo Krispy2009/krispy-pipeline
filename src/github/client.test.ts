@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createGitHubClient, GITHUB_API, MAX_ETAG_ENTRIES } from "./client.js";
 import { GitHubApiError, GitHubResponseError, RateLimitedError, redact } from "./errors.js";
-import type { TokenProvider } from "./token.js";
+import { TokenUnavailableError, type TokenProvider } from "./token.js";
 
 const TOKEN = "ghp_FAKEtoken1111111111111111111111111111";
 const tokens: TokenProvider = { getToken: async () => TOKEN };
@@ -157,6 +157,28 @@ describe("createGitHubClient", () => {
       await expect(client.get(PATH, issueSchema)).resolves.toEqual({ data: issue, unchanged: true });
     });
 
+    it("mutating the data of a 304 does not change what the next 304 returns", async () => {
+      const { fetch } = stub(
+        json({ nested: { n: 1 } }, 200, { etag: '"a"' }),
+        new Response(null, { status: 304 }),
+        new Response(null, { status: 304 }),
+      );
+      const client = createGitHubClient({ tokens, fetch });
+      await client.get(PATH, z.unknown());
+      const first = (await client.get(PATH, z.unknown())).data as { nested: { n: number } };
+      first.nested.n = 99;
+      const second = await client.get(PATH, z.unknown());
+      expect(second.data).toEqual({ nested: { n: 1 } });
+    });
+
+    it("mutating the data of a 200 does not change what a later 304 returns", async () => {
+      const { fetch } = stub(json({ nested: { n: 1 } }, 200, { etag: '"a"' }), new Response(null, { status: 304 }));
+      const client = createGitHubClient({ tokens, fetch });
+      const first = (await client.get(PATH, z.unknown())).data as { nested: { n: number } };
+      first.nested.n = 99;
+      expect((await client.get(PATH, z.unknown())).data).toEqual({ nested: { n: 1 } });
+    });
+
     it("keeps ETags per path", async () => {
       const other = "/repos/acme/widgets/issues/8";
       const { fetch, calls } = stub(json(issue, 200, { etag: '"a"' }), json(issue, 200, { etag: '"b"' }), json(issue));
@@ -258,6 +280,27 @@ describe("createGitHubClient", () => {
       expect((err as RateLimitedError).resetAt).toEqual(new Date(NOW + 5_000));
     });
 
+    it("429 with an HTTP-date retry-after uses that date", async () => {
+      const date = new Date(NOW + 90_000);
+      const { fetch } = stub(json({ message: "slow down" }, 429, { "retry-after": date.toUTCString() }));
+      const err = await caught(createGitHubClient({ tokens, fetch, now: () => NOW }).get(PATH, issueSchema));
+      expect(err).toBeInstanceOf(RateLimitedError);
+      expect((err as RateLimitedError).resetAt).toEqual(date);
+    });
+
+    it("403 with an HTTP-date retry-after uses that date", async () => {
+      const date = new Date(NOW + 30_000);
+      const { fetch } = stub(json({ message: "limit" }, 403, { "retry-after": date.toUTCString() }));
+      const err = await caught(createGitHubClient({ tokens, fetch, now: () => NOW }).get(PATH, issueSchema));
+      expect((err as RateLimitedError).resetAt).toEqual(date);
+    });
+
+    it.each(["soon", "", "   ", "-5", "12abc"])("unusable retry-after %j backs off 60 s", async (value) => {
+      const { fetch } = stub(json({ message: "slow down" }, 429, { "retry-after": value }));
+      const err = await caught(createGitHubClient({ tokens, fetch, now: () => NOW }).get(PATH, issueSchema));
+      expect((err as RateLimitedError).resetAt).toEqual(new Date(NOW + 60_000));
+    });
+
     it("403 secondary rate limit with neither header backs off 60 s", async () => {
       const { fetch } = stub(json({ message: "You have exceeded a secondary rate limit." }, 403));
       const err = await caught(createGitHubClient({ tokens, fetch, now: () => NOW }).get(PATH, issueSchema));
@@ -354,12 +397,68 @@ describe("createGitHubClient", () => {
       expectNoToken(err);
     });
 
-    it("from a failing token provider", async () => {
+    it("from a failing token provider, whatever its error says", async () => {
       const { fetch, calls } = stub();
-      const failing: TokenProvider = { getToken: async () => Promise.reject(new Error("no token")) };
-      await expect(createGitHubClient({ tokens: failing, fetch }).get(PATH, issueSchema)).rejects.toThrow("no token");
+      const failing: TokenProvider = { getToken: async () => Promise.reject(new Error(`boom ${TOKEN}`)) };
+      const err = await caught(createGitHubClient({ tokens: failing, fetch }).get(PATH, issueSchema));
+      expect(err).toBeInstanceOf(TokenUnavailableError);
+      expect(err.message).toBe("could not get a GitHub token from the token provider");
+      expect(err.cause).toBeUndefined();
+      expectNoToken(err);
       expect(calls).toHaveLength(0);
     });
+
+    it("passes a TokenUnavailableError from the provider through unchanged", async () => {
+      const original = new TokenUnavailableError();
+      const failing: TokenProvider = { getToken: async () => Promise.reject(original) };
+      const err = await caught(createGitHubClient({ tokens: failing, fetch: stub().fetch }).get(PATH, issueSchema));
+      expect(err).toBe(original);
+    });
+  });
+});
+
+describe("timeouts", () => {
+  const never = (): Promise<Response> => new Promise(() => undefined);
+
+  it("rejects a request that never answers, even if fetch ignores the signal", async () => {
+    const hanging = (async () => never()) as typeof fetch;
+    const err = await caught(createGitHubClient({ tokens, fetch: hanging, timeoutMs: 20 }).get(PATH, issueSchema));
+    expect(err).toBeInstanceOf(GitHubApiError);
+    expect(err.message).toBe(`GET ${PATH}: request timed out after 20 ms`);
+    expect((err as GitHubApiError).status).toBeUndefined();
+    expectNoToken(err);
+  });
+
+  it("applies to post as well", async () => {
+    const hanging = (async () => never()) as typeof fetch;
+    const err = await caught(createGitHubClient({ tokens, fetch: hanging, timeoutMs: 20 }).post(PATH, {}, z.unknown()));
+    expect(err).toBeInstanceOf(GitHubApiError);
+    expect(err.message).toContain("timed out");
+  });
+
+  it("passes an abort signal to fetch", async () => {
+    const { fetch, calls } = stub(json(issue));
+    await createGitHubClient({ tokens, fetch }).get(PATH, issueSchema);
+    expect(calls[0]?.init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("times out a body that never finishes", async () => {
+    const stalled = new Response(new ReadableStream({ start: () => undefined }), { status: 200 });
+    const { fetch } = stub(stalled);
+    const err = await caught(createGitHubClient({ tokens, fetch, timeoutMs: 20 }).get(PATH, issueSchema));
+    expect(err).toBeInstanceOf(GitHubApiError);
+    expect(err.message).toContain("timed out");
+  });
+
+  it("still gives the status when an error body never finishes", async () => {
+    const stalled = new Response(new ReadableStream({ start: () => undefined }), { status: 500 });
+    const { fetch } = stub(stalled);
+    const err = await caught(createGitHubClient({ tokens, fetch, timeoutMs: 20 }).get(PATH, issueSchema));
+    expect((err as GitHubApiError).status).toBe(500);
+  });
+
+  it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY])("rejects timeoutMs %s at creation", (timeoutMs) => {
+    expect(() => createGitHubClient({ tokens, fetch: stub().fetch, timeoutMs })).toThrow(RangeError);
   });
 });
 
