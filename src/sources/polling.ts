@@ -3,6 +3,7 @@ import {
   bodyHash,
   checksCompletedEventId,
   commentEventId,
+  DeliveryAbandonedError,
   headEventId,
   issueEditedEventId,
   LauncherEvent,
@@ -12,6 +13,9 @@ import {
 import type { GitHubClient } from "../github/client.js";
 import { RateLimitedError } from "../github/errors.js";
 import { cursorPath, loadCursor, saveCursor, type Cursor, type RepoCursor } from "./cursor.js";
+
+// Lives in events.ts so every source and the launcher share one class; re-exported for existing importers.
+export { DeliveryAbandonedError };
 
 export const DEFAULT_INTERVAL_MS = 45_000;
 /** ADR 0008 keeps 0001's 30–60 s polling interval. */
@@ -62,18 +66,6 @@ export interface PollingSourceOptions {
   onPollEnd?: () => void;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
-}
-
-/** Reported to `onError` when the handler rejected one event `maxDeliveryAttempts` times and the source skipped it. */
-export class DeliveryAbandonedError extends Error {
-  constructor(
-    readonly eventId: string,
-    readonly attempts: number,
-    options: { cause: unknown },
-  ) {
-    super(`gave up delivering ${eventId} after ${attempts} attempts`, options);
-    this.name = "DeliveryAbandonedError";
-  }
 }
 
 // ---- GitHub response shapes: only the fields used. Everything else is ignored. ----

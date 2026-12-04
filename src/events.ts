@@ -19,6 +19,18 @@ export interface EventSource {
   stop(): Promise<void>;
 }
 
+/** Reported by a source when the handler rejected one event `maxDeliveryAttempts` times and the source skipped it. */
+export class DeliveryAbandonedError extends Error {
+  constructor(
+    readonly eventId: string,
+    readonly attempts: number,
+    options: { cause: unknown },
+  ) {
+    super(`gave up delivering ${eventId} after ${attempts} attempts`, options);
+    this.name = "DeliveryAbandonedError";
+  }
+}
+
 // ---- Event IDs (ADR 0008): they name the GitHub object, not the transport, so two sources agree. ----
 
 /** The first 12 hex characters of the SHA-256 of an issue body. A missing body hashes like an empty one. */
