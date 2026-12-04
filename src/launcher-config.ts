@@ -32,7 +32,7 @@ export function loadLauncherConfig(path: string = launcherConfigPath()): Launche
     text = readFileSync(path, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return launcherConfigSchema.parse({});
-    throw new Error(`Invalid launcher config: could not read ${path}`);
+    throw new Error(`Invalid launcher config: could not read ${path}`, { cause: err });
   }
   let raw: unknown;
   try {
