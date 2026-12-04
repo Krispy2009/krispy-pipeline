@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import { GitHubApiError, GitHubResponseError, RateLimitedError, redact, stripControl, type RequestInfo } from "./errors.js";
-import type { TokenProvider } from "./token.js";
+import { GH_TOKEN_MESSAGE, PROVIDER_TOKEN_MESSAGE, TokenUnavailableError, type TokenProvider } from "./token.js";
 
 export const GITHUB_API = "https://api.github.com";
 const API_VERSION = "2022-11-28";
@@ -8,12 +8,16 @@ const USER_AGENT = "krispy-pipeline";
 /** Used when GitHub signals a rate limit without saying when it ends. */
 const DEFAULT_BACKOFF_MS = 60_000;
 const MAX_MESSAGE_LENGTH = 200;
+/** e.g. `Sun, 06 Nov 1994 08:49:37 GMT` */
+const IMF_FIXDATE = /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/;
+/** How long one request may take, from sending it to the last byte of the body. */
+const DEFAULT_TIMEOUT_MS = 30_000;
 /** Oldest entries are evicted past this, so the cache can't grow without bound once paths vary (e.g. pagination). */
 export const MAX_ETAG_ENTRIES = 256;
 
 export interface GetResult<T> {
   data: T;
-  /** True when GitHub answered 304 and `data` is the cached body from the previous 200. */
+  /** True when GitHub answered 304 and `data` is a copy of the cached body from the previous 200. */
   unchanged: boolean;
 }
 
@@ -27,6 +31,8 @@ export interface GitHubClientOptions {
   fetch?: typeof globalThis.fetch;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
+  /** Per-request limit in milliseconds, covering the response body too. Default 30 s. */
+  timeoutMs?: number;
 }
 
 interface CacheEntry {
@@ -41,17 +47,21 @@ interface CacheEntry {
 export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const now = options.now ?? Date.now;
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new RangeError("timeoutMs must be a positive number");
   const etags = new Map<string, CacheEntry>();
 
   async function send(
     request: RequestInfo,
     headers: Record<string, string>,
     body?: string,
-  ): Promise<{ response: Response; token: string }> {
+  ): Promise<{ response: Response; token: string; signal: AbortSignal }> {
     const url = resolve(request);
-    const token = await options.tokens.getToken();
+    const token = await getToken(options.tokens);
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      const response = await fetchImpl(url, {
+      const response = await withSignal(signal, () => timeoutError(request, timeoutMs), fetchImpl(url, {
+        signal,
         method: request.method,
         headers: {
           Accept: "application/vnd.github+json",
@@ -64,7 +74,7 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
         // "manual" (not "error") so a 3xx arrives as a response and can be reported as what it is.
         redirect: "manual",
         ...(body !== undefined ? { body } : {}),
-      });
+      }));
       if (isRedirect(response)) {
         await discard(response);
         throw new GitHubApiError(
@@ -73,7 +83,7 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
           response.status,
         );
       }
-      return { response, token };
+      return { response, token, signal };
     } catch (err) {
       if (err instanceof GitHubApiError) throw err;
       const message = err instanceof Error ? err.message : "unknown error";
@@ -81,13 +91,13 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
     }
   }
 
-  async function fail(request: RequestInfo, response: Response, token: string): Promise<never> {
+  async function fail(request: RequestInfo, response: Response, token: string, signal: AbortSignal): Promise<never> {
     const resetAt = rateLimitReset(response, now());
     if (resetAt !== undefined) {
       await discard(response);
       throw new RateLimitedError(request, response.status, resetAt);
     }
-    const message = await errorMessage(response, token);
+    const message = await errorMessage(response, token, signal);
     if (response.status === 403 && /secondary rate limit/i.test(message)) {
       // GitHub: a secondary limit with neither header means "wait at least one minute".
       throw new RateLimitedError(request, 403, new Date(now() + DEFAULT_BACKOFF_MS));
@@ -100,25 +110,29 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
     async get<T>(path: string, schema: z.ZodType<T>): Promise<GetResult<T>> {
       const request = { method: "GET", path };
       const cached = etags.get(path);
-      const { response, token } = await send(request, cached !== undefined ? { "If-None-Match": cached.etag } : {});
+      const { response, token, signal } = await send(
+        request,
+        cached !== undefined ? { "If-None-Match": cached.etag } : {},
+      );
       if (response.status === 304) {
         await discard(response);
         // Fail closed: a 304 we never asked for has no body to return.
         if (cached === undefined) throw new GitHubApiError("HTTP 304 without a cached response", request, 304);
-        const data = validate(cached.body, schema, request, 304);
+        const data = validate(structuredClone(cached.body), schema, request, 304);
         // Re-inserted so eviction drops the least recently used path, not the one unchanged longest.
         etags.delete(path);
         etags.set(path, cached);
         return { data, unchanged: true };
       }
-      if (!response.ok) return fail(request, response, token);
-      const body = await readJson(response, request);
+      if (!response.ok) return fail(request, response, token, signal);
+      const body = await withSignal(signal, () => timeoutError(request, timeoutMs), readJson(response, request));
       const data = validate(body, schema, request, response.status);
       const etag = response.headers.get("etag");
       // Stored only once the body has passed validation, so a bad response is never replayed as "unchanged".
       etags.delete(path);
       if (etag !== null && etag !== "") {
-        etags.set(path, { etag, body });
+        // A copy, so a schema that passes values through can't hand the caller the object the cache holds.
+        etags.set(path, { etag, body: structuredClone(body) });
         if (etags.size > MAX_ETAG_ENTRIES) {
           const oldest = etags.keys().next().value;
           if (oldest !== undefined) etags.delete(oldest);
@@ -129,11 +143,56 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
 
     async post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
       const request = { method: "POST", path };
-      const { response, token } = await send(request, { "Content-Type": "application/json" }, JSON.stringify(body));
-      if (!response.ok) return fail(request, response, token);
-      return validate(await readJson(response, request), schema, request, response.status);
+      const { response, token, signal } = await send(
+        request,
+        { "Content-Type": "application/json" },
+        JSON.stringify(body),
+      );
+      if (!response.ok) return fail(request, response, token, signal);
+      const parsed = await withSignal(signal, () => timeoutError(request, timeoutMs), readJson(response, request));
+      return validate(parsed, schema, request, response.status);
     },
   };
+}
+
+/**
+ * Asks the provider for a token. Whatever it throws is dropped and a new error is built from fixed text: a provider's
+ * error (even a `TokenUnavailableError`, which takes any message) could hold a secret or carry a `cause`. The only text
+ * kept is the `gh` hint, and only when the message is exactly the one `GhCliTokenProvider` uses.
+ */
+async function getToken(tokens: TokenProvider): Promise<string> {
+  try {
+    return await tokens.getToken();
+  } catch (err) {
+    const fromGh = err instanceof TokenUnavailableError && err.message === GH_TOKEN_MESSAGE;
+    throw new TokenUnavailableError(fromGh ? GH_TOKEN_MESSAGE : PROVIDER_TOKEN_MESSAGE);
+  }
+}
+
+function timeoutError(request: RequestInfo, timeoutMs: number): GitHubApiError {
+  return new GitHubApiError(`request timed out after ${timeoutMs} ms`, request);
+}
+
+/**
+ * Settles with `work`, or rejects with a timeout error once `signal` aborts. Racing (rather than trusting `fetch` to
+ * honour the signal) keeps the limit when a body or a stub never ends.
+ */
+function withSignal<T>(signal: AbortSignal, onTimeout: () => Error, work: Promise<T>): Promise<T> {
+  return new Promise<T>((resolvePromise, reject) => {
+    const timedOut = (): void => reject(onTimeout());
+    if (signal.aborted) return timedOut();
+    signal.addEventListener("abort", timedOut, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", timedOut);
+        resolvePromise(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", timedOut);
+        reject(err);
+      },
+    );
+  });
 }
 
 function resolve(request: RequestInfo): URL {
@@ -156,8 +215,15 @@ export function rateLimitReset(response: Response, nowMs: number): Date | undefi
   }
   const retryAfter = headers.get("retry-after");
   if (retryAfter !== null) {
-    const seconds = Number(retryAfter);
-    return validDate(seconds >= 0 ? nowMs + seconds * 1000 : NaN, nowMs);
+    // RFC 9110: delta-seconds or an HTTP-date. Digits only for the first, so "" and " " don't read as 0. Only the
+    // preferred date format (IMF-fixdate) is read: Date.parse alone accepts junk like "12abc".
+    const trimmed = retryAfter.trim();
+    const ms = /^\d+$/.test(trimmed)
+      ? nowMs + Number(trimmed) * 1000
+      : IMF_FIXDATE.test(trimmed)
+        ? Date.parse(trimmed)
+        : NaN;
+    return validDate(ms, nowMs);
   }
   // 429 always means "slow down", even without headers. A bare 403 is a permission error.
   return response.status === 429 ? new Date(nowMs + DEFAULT_BACKOFF_MS) : undefined;
@@ -209,9 +275,9 @@ function validate<T>(body: unknown, schema: z.ZodType<T>, request: RequestInfo, 
  * GitHub's own `message` field, with the token redacted, control characters removed and shortened, or "" if there is
  * none. Never the raw body, which could hold anything. Redaction runs first, so a cut can't split the token.
  */
-async function errorMessage(response: Response, token: string): Promise<string> {
+async function errorMessage(response: Response, token: string, signal: AbortSignal): Promise<string> {
   try {
-    const body = (await response.json()) as unknown;
+    const body = (await withSignal(signal, () => new Error("timed out"), response.json())) as unknown;
     if (typeof body === "object" && body !== null && "message" in body && typeof body.message === "string") {
       return stripControl(redact(body.message, [token])).replace(/\s+/g, " ").trim().slice(0, MAX_MESSAGE_LENGTH);
     }
