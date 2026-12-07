@@ -30,12 +30,19 @@ export interface PrState {
   checks: ChecksState;
   /** Oldest first. */
   reviews: ReviewState[];
+  /**
+   * How many review threads are unresolved. `undefined` when they couldn't all be read, which never counts as none
+   * (ADR 0010 condition 3).
+   */
+  unresolvedThreads: number | undefined;
 }
 
 export interface TicketState {
   issue: number;
   open: boolean;
   labels: string[];
+  /** `bodyHash()` of the issue body as it is now, so an edit after the plan was written can be noticed (ADR 0010). */
+  bodyHash: string;
   /** Issue comments, oldest first. Position is the order they were posted in. */
   comments: CommentState[];
   /** The ticket's open or closed pipeline PR, if there is one. */
@@ -43,10 +50,11 @@ export interface TicketState {
 }
 
 /**
- * `handback` isn't a run of Claude: it is the launcher returning the ticket to the human, recorded so the same handback
- * isn't posted twice. A plan-round handback has no `headSha`; a PR-round handback has one.
+ * `handback` and `merge` aren't runs of Claude: they are the launcher's own steps, recorded so neither happens twice. A
+ * plan-round handback has no `headSha`; a PR handback has one. `ready` is no longer written (#37 replaced it with
+ * `merge`); an old ledger may still hold it, and a head it names stays with the human.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "ready" | "handback";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /** One entry of the run ledger (`runs.json`, #14). */
@@ -64,8 +72,15 @@ export interface RunRecord {
   sessionId?: string;
   /** The plan a `pickup` produced or a `build` was approved for. */
   planId?: string;
-  /** The PR head a `review`, `fix`, `ready` or PR-round `handback` was for. */
+  /** The PR head a `review`, `fix`, `merge` or PR `handback` was for. A `merge` names the approved head it merged. */
   headSha?: string;
+  /**
+   * On a `pickup`: `bodyHash()` of the issue body the plan was written from. Set only when the body was the same before
+   * and after the run, so a plan written while the body changed never counts as written from it.
+   */
+  bodyHash?: string;
+  /** On a `merge` that went through: the merge commit GitHub made. */
+  mergeCommitSha?: string;
   /** ISO times the launcher started and finished the run, for the log and for people reading `runs.json`. */
   startedAt?: string;
   finishedAt?: string;

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import { createGitHubClient, GITHUB_API, MAX_ETAG_ENTRIES } from "./client.js";
-import { GitHubApiError, GitHubResponseError, RateLimitedError, redact } from "./errors.js";
+import { GitHubApiError, GitHubGraphQLError, GitHubResponseError, RateLimitedError, redact } from "./errors.js";
 import { GH_TOKEN_MESSAGE, PROVIDER_TOKEN_MESSAGE, TokenUnavailableError, type TokenProvider } from "./token.js";
 
 const TOKEN = "ghp_FAKEtoken1111111111111111111111111111";
@@ -79,6 +79,65 @@ describe("createGitHubClient", () => {
     expect(calls[0]?.init.body).toBe(JSON.stringify({ body: "hello" }));
     expect(header(calls[0], "content-type")).toBe("application/json");
     expect(header(calls[0], "authorization")).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("put sends a JSON body with PUT and validates the response", async () => {
+    const { fetch, calls } = stub(json({ merged: true, sha: "c".repeat(40) }));
+    const client = createGitHubClient({ tokens, fetch });
+    const body = { sha: "a".repeat(40), merge_method: "squash" };
+    const result = await client.put("/repos/acme/widgets/pulls/30/merge", body, z.object({ merged: z.boolean(), sha: z.string() }));
+    expect(result).toEqual({ merged: true, sha: "c".repeat(40) });
+    expect(calls[0]?.url).toBe(`${GITHUB_API}/repos/acme/widgets/pulls/30/merge`);
+    expect(calls[0]?.init.method).toBe("PUT");
+    expect(calls[0]?.init.body).toBe(JSON.stringify(body));
+    expect(header(calls[0], "authorization")).toBe(`Bearer ${TOKEN}`);
+  });
+
+  it("put reports GitHub's refusal with its status", async () => {
+    const { fetch } = stub(json({ message: "Head branch was modified. Review and try the merge again." }, 409));
+    const err = await caught(createGitHubClient({ tokens, fetch }).put("/repos/acme/widgets/pulls/30/merge", {}, z.unknown()));
+    expect(err).toBeInstanceOf(GitHubApiError);
+    expect((err as GitHubApiError).status).toBe(409);
+    expect(err.message).toBe("PUT /repos/acme/widgets/pulls/30/merge: HTTP 409 (Head branch was modified. Review and try the merge again.)");
+  });
+
+  it("graphql posts the query and variables to /graphql and returns the validated data", async () => {
+    const { fetch, calls } = stub(json({ data: { viewer: { id: 1 } } }));
+    const client = createGitHubClient({ tokens, fetch });
+    const data = await client.graphql("query { viewer { id } }", { n: 1 }, z.object({ viewer: z.object({ id: z.number() }) }));
+    expect(data).toEqual({ viewer: { id: 1 } });
+    expect(calls[0]?.url).toBe(`${GITHUB_API}/graphql`);
+    expect(calls[0]?.init.method).toBe("POST");
+    expect(calls[0]?.init.body).toBe(JSON.stringify({ query: "query { viewer { id } }", variables: { n: 1 } }));
+  });
+
+  it("graphql throws on a 200 that carries errors, even with partial data, and keeps only the error types", async () => {
+    const { fetch } = stub(json({ data: { viewer: { id: 1 } }, errors: [{ type: "NOT_FOUND", message: `secret ${TOKEN}` }] }));
+    const err = await caught(createGitHubClient({ tokens, fetch }).graphql("query { viewer { id } }", {}, z.unknown()));
+    expect(err).toBeInstanceOf(GitHubGraphQLError);
+    expect(err.message).toBe("POST /graphql: GraphQL errors (NOT_FOUND)");
+    expectNoToken(err);
+  });
+
+  it("graphql treats an empty errors list as no errors", async () => {
+    const { fetch } = stub(json({ data: { ok: true }, errors: [] }));
+    await expect(createGitHubClient({ tokens, fetch }).graphql("query { ok }", {}, z.object({ ok: z.boolean() }))).resolves.toEqual({ ok: true });
+  });
+
+  it("graphql validates the data against the schema", async () => {
+    const { fetch } = stub(json({ data: { viewer: null } }));
+    const err = await caught(createGitHubClient({ tokens, fetch }).graphql("query { viewer { id } }", {}, z.object({ viewer: z.object({ id: z.number() }) })));
+    expect(err).toBeInstanceOf(GitHubResponseError);
+  });
+
+  it.each([
+    ["put", (client: ReturnType<typeof createGitHubClient>) => client.put(PATH, {}, z.unknown())],
+    ["graphql", (client: ReturnType<typeof createGitHubClient>) => client.graphql("query { x }", {}, z.unknown())],
+  ])("%s never leaks the token from an error message", async (_name, call) => {
+    const { fetch } = stub(json({ message: `bad token ${TOKEN}` }, 401));
+    const err = await caught(call(createGitHubClient({ tokens, fetch })));
+    expect(err.message).toContain("[redacted]");
+    expectNoToken(err);
   });
 
   it.each(["repos/acme/widgets", "//evil.example/x", "/\\evil.example", "https://evil.example/x", "/\t/evil.example/x"])(

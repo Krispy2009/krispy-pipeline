@@ -49,9 +49,18 @@ describe("projectSchema", () => {
       setup: [],
       checks: [],
       planApproval: "human",
+      mergeMethod: "merge",
       triggerLabel: "agent:build",
       limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
+  });
+
+  it.each([["squash"], ["merge"], ["rebase"]])("accepts the merge method %s", (mergeMethod) => {
+    expect(projectSchema.parse({ ...base, mergeMethod }).mergeMethod).toBe(mergeMethod);
+  });
+
+  it.each([["fast-forward"], ["SQUASH"], [""], [1]])("rejects the merge method %j", (mergeMethod) => {
+    expect(projectSchema.safeParse({ ...base, mergeMethod }).success).toBe(false);
   });
 
   it("fills in missing limits individually", () => {
@@ -149,6 +158,7 @@ describe("projectSchema", () => {
       workdir: join(homedir(), "krispy/widgets"),
       decisions: "docs/decisions/",
       planApproval: "human",
+      mergeMethod: "merge",
       checks: ["pnpm typecheck", "pnpm lint", "pnpm test"],
       limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });

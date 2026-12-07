@@ -23,17 +23,21 @@ export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 const id = z.number().int().positive();
+const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 
 const runRecordSchema = z.strictObject({
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
-  command: z.enum(["pickup", "build", "review", "fix", "ready", "handback"]),
+  // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
+  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   commentIds: z.array(id),
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),
-  headSha: z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/).optional(),
+  headSha: sha.optional(),
+  bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
+  mergeCommitSha: sha.optional(),
   startedAt: z.iso.datetime().optional(),
   finishedAt: z.iso.datetime().optional(),
 });

@@ -2,7 +2,7 @@ import type { EventSource, LauncherEvent } from "../events.js";
 import type { Ledger } from "../ledger.js";
 import type { Runner, RunRequest, RunResult } from "../runner.js";
 import type { RunRecord, TicketState } from "../state.js";
-import type { Tracker } from "../tracker.js";
+import type { MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** In-memory stand-ins for the launcher's plug points, shared by the launcher and `main` tests. */
 export class FakeSource implements EventSource {
@@ -26,6 +26,11 @@ export class FakeTracker implements Tracker {
   readonly comments: { number: number; body: string }[] = [];
   readonly labels: { number: number; label: string }[] = [];
   readonly writes: string[] = [];
+  readonly merges: { number: number; options: MergeOptions }[] = [];
+  /** What the next merges answer, in order; a merge with none left goes through. */
+  readonly mergeReplies: (MergeResult | Error)[] = [];
+  /** Called on each merge before it answers, e.g. to let a test hold it open. */
+  onMerge: (() => Promise<void>) | undefined;
   reads = 0;
   failNextRead = false;
   noTicket = false;
@@ -58,6 +63,14 @@ export class FakeTracker implements Tracker {
   async addLabel(_repo: string, number: number, label: string): Promise<void> {
     this.writes.push("label");
     this.labels.push({ number, label });
+  }
+  async merge(_repo: string, number: number, options: MergeOptions): Promise<MergeResult> {
+    this.writes.push("merge");
+    this.merges.push({ number, options });
+    await this.onMerge?.();
+    const reply = this.mergeReplies.shift() ?? { merged: true, commitSha: "e".repeat(40) };
+    if (reply instanceof Error) throw reply;
+    return reply;
   }
 }
 

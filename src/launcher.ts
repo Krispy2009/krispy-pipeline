@@ -1,5 +1,5 @@
 import type { Project } from "./config.js";
-import { decide, type Decision, type RunFinished } from "./decide.js";
+import { checkMerge, decide, type Decision, type RunFinished } from "./decide.js";
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import type { Ledger } from "./ledger.js";
@@ -7,21 +7,18 @@ import type { Logger } from "./log.js";
 import { createQueue } from "./queue.js";
 import { sessionToResume, type RunBranch, type Runner, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
 import type { RunRecord, TicketState } from "./state.js";
-import type { Tracker } from "./tracker.js";
+import type { MergeResult, Tracker } from "./tracker.js";
 
 /**
  * The launcher's main loop (ADR 0008). Events from every source pass one dedupe step, then for each one the launcher
  * re-reads the ticket through the `Tracker`, loads the ledger and asks `decide()` for the next step, then acts on it:
- * a run goes on a one-slot queue for the `Runner`, a handback or a request for review is a comment. It imports only
- * interfaces; `main.ts` chooses the implementations.
+ * a run goes on a one-slot queue for the `Runner`, a handback is a comment, and a merge is the launcher's own merge
+ * step. It imports only interfaces; `main.ts` chooses the implementations.
  *
  * An event is a doorbell, not the truth: nothing here reads an event's payload except to find the ticket it is about.
- * Nothing here merges, closes an issue or marks a PR ready yet. `ready` posts a comment and a label asking the human to
- * review. ADR 0010 replaces that with a merge step in this file (#37); until it lands, this is how a ticket ends.
+ * `merge()` is the only automated merge (ADR 0010): it re-reads the ticket, checks every condition again and merges the
+ * approved head with the SHA pinned. It never closes an issue; `Closes #N` on the merge does that.
  */
-
-/** The label `ready` adds to the PR. GitHub won't let the PR's author, who is the human in BYO-token mode, be asked to review it. */
-export const READY_LABEL = "agent:ready";
 
 export interface LauncherDeps {
   sources: readonly EventSource[];
@@ -52,6 +49,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const deduper = createDeduper();
   const abort = new AbortController();
   const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }));
+  // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
+  const merging = new Set<string>();
   let stopping: Promise<void> | undefined;
   // Events are handled one at a time, so the same event from two sources is seen as a duplicate, not raced.
   let chain: Promise<void> = Promise.resolve();
@@ -96,8 +95,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         return;
       case "handback":
         return handback(project, decision, state);
-      case "ready":
-        return ready(project, decision, state);
+      case "merge":
+        return merge(project, decision);
       case "pickup":
       case "build":
       case "review":
@@ -145,6 +144,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       log.error("the runner couldn't run the step", { repo, issue, command, error });
     }
     const outcome = result?.outcome ?? "failed";
+    const writtenFrom = command === "pickup" && outcome === "done" ? await sameBody(repo, issue, state.bodyHash) : undefined;
     const planId = command === "build" ? decision.planId : result?.marker?.kind === "plan" ? result.marker.id : undefined;
     const record: RunRecord = {
       repo,
@@ -162,6 +162,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+      ...(writtenFrom === undefined ? {} : { bodyHash: writtenFrom }),
     };
     await ledger.append(record);
     log.info(`run finished: ${command} ${outcome}`, { repo, issue, comments: record.commentIds.length, ms: result?.durationMs });
@@ -203,32 +204,83 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     });
   }
 
-  /** Asks the human to review. The only things it writes are a comment and a label. */
-  async function ready(project: Project, decision: Decision, state: TicketState): Promise<void> {
-    const repo = project.repo.toLowerCase();
-    const issue = decision.issue ?? state.issue;
-    if (decision.pr === undefined || decision.sha === undefined) throw new Error("a ready decision needs a PR and a head");
-    const startedAt = iso();
-    const id = await tracker.comment(
-      repo,
-      decision.pr,
-      `Ready for your review: the agent review approved \`${decision.sha.slice(0, 7)}\` and its checks are green. Nothing has been merged.`,
-    );
-    // Recorded before the label, so a failure on the label can't make the next doorbell post a second comment.
-    await ledger.append({
-      repo,
-      issue,
-      command: "ready",
-      outcome: "done",
-      commentIds: [id],
-      headSha: decision.sha,
-      startedAt,
-      finishedAt: iso(),
-    });
+  /**
+   * The issue body a plan was written from: its hash, if the body read before the run (`before`) is still the body
+   * after it. Otherwise `undefined`, and the merge gate fails closed on that plan (ADR 0010 condition 6).
+   */
+  async function sameBody(repo: string, issue: number, before: string): Promise<string | undefined> {
     try {
-      await tracker.addLabel(repo, decision.pr, READY_LABEL);
+      const after = await tracker.read(repo, issue);
+      return after.bodyHash === before ? before : undefined;
     } catch (error) {
-      log.warn("could not add the ready label; the comment was posted", { repo, pr: decision.pr, error });
+      log.warn("couldn't re-read the issue after the plan; its body isn't recorded, so this plan can't lead to a merge", {
+        repo,
+        issue,
+        error,
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * The launcher's merge step (ADR 0010). Re-reads the ticket, runs the merge gate again on what it reads and the ledger
+   * as it is now, and merges only the head the decision was for. A refusal is recorded first, so a redelivered event
+   * can't try again, then said in one comment. Never retries.
+   */
+  async function merge(project: Project, decision: Decision): Promise<void> {
+    const repo = project.repo.toLowerCase();
+    const { issue, pr, sha } = decision;
+    if (issue === undefined || pr === undefined || sha === undefined) throw new Error("a merge decision needs an issue, a PR and a head");
+    const key = `${repo}:${issue}:${sha}`;
+    if (merging.has(key)) {
+      log.info("a merge of this head is already in progress", { repo, issue, pr });
+      return;
+    }
+    merging.add(key);
+    try {
+      const state = await tracker.read(repo, issue);
+      if (state.pr?.number !== pr || state.pr.headSha !== sha) {
+        log.info("not merging: the PR or its head changed since the decision", { repo, issue, pr });
+        return;
+      }
+      const gate = checkMerge(repo, state, await ledger.load(), project);
+      if (!gate.ok) {
+        log.info(`not merging: ${gate.reason}`, { repo, issue, pr });
+        return;
+      }
+      const startedAt = iso();
+      let result: MergeResult;
+      try {
+        result = await tracker.merge(repo, pr, { sha, method: project.mergeMethod });
+      } catch (error) {
+        // A tracker should answer with a refusal, not throw. If one does, it is still not merged and never retried.
+        log.error("the merge step threw", { repo, issue, pr, error });
+        result = { merged: false, reason: "the merge step failed unexpectedly" };
+      }
+      const record: RunRecord = {
+        repo,
+        issue,
+        command: "merge",
+        outcome: result.merged ? "done" : "failed",
+        commentIds: [],
+        headSha: sha,
+        startedAt,
+        finishedAt: iso(),
+        ...(result.merged ? { mergeCommitSha: result.commitSha } : {}),
+      };
+      await ledger.append(record);
+      if (result.merged) {
+        log.info("merged", { repo, issue, pr, commit: result.commitSha });
+        return;
+      }
+      log.warn("the merge was refused; handing the PR back", { repo, issue, pr, reason: result.reason });
+      try {
+        await tracker.comment(repo, pr, `Couldn't merge \`${sha.slice(0, 7)}\`: ${result.reason}. Handing this back to you.`);
+      } catch (error) {
+        log.error("couldn't post the refused-merge comment; the refusal is in the ledger", { repo, issue, pr, error });
+      }
+    } finally {
+      merging.delete(key);
     }
   }
 

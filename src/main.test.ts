@@ -62,7 +62,7 @@ function harness(over: Partial<MainDeps> = {}): Harness {
   const exits: number[] = [];
   const logs: string[] = [];
   const contexts: BuildContext[] = [];
-  tracker.states.set(7, { issue: 7, open: true, labels: ["agent:build"], comments: [] });
+  tracker.states.set(7, { issue: 7, open: true, bodyHash: "0123456789ab", labels: ["agent:build"], comments: [] });
   const build = (context: BuildContext): Parts => {
     contexts.push(context);
     return { tracker, runner, sources: [source] };

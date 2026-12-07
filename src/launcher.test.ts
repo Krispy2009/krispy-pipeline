@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
-import { createLauncher, READY_LABEL, type Launcher } from "./launcher.js";
+import { createLauncher, type Launcher } from "./launcher.js";
 import { createLogger } from "./log.js";
 import type { PrState, TicketState } from "./state.js";
 import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
@@ -48,7 +48,15 @@ const headEvent = (pr = 30, sha = SHA_A): LauncherEvent => ({
   authorId: HUMAN,
 });
 
-const ticket = (over: Partial<TicketState> = {}): TicketState => ({ issue: 7, open: true, labels: ["agent:build"], comments: [], ...over });
+const BODY = "0123456789ab";
+const ticket = (over: Partial<TicketState> = {}): TicketState => ({
+  issue: 7,
+  open: true,
+  bodyHash: BODY,
+  labels: ["agent:build"],
+  comments: [],
+  ...over,
+});
 const planComment = { id: 5001, authorId: HUMAN, body: `## Plan ${PLAN}\n\n<!-- krispy:plan id=${PLAN} -->` };
 const prState = (over: Partial<PrState> = {}): PrState => ({
   number: 30,
@@ -57,6 +65,7 @@ const prState = (over: Partial<PrState> = {}): PrState => ({
   headRef: HEAD_REF,
   checks: "green",
   reviews: [],
+  unresolvedThreads: 0,
   ...over,
 });
 const verdictReview = (id: number, value: "approve" | "changes", sha = SHA_A): PrState["reviews"][number] => ({
@@ -250,43 +259,206 @@ describe("launcher", () => {
   });
 
   describe("after a review", () => {
-    async function reviewed(value: "approve" | "changes", checks: PrState["checks"] = "green"): Promise<Rig> {
+    const approval = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const approved = (pr: Partial<PrState> = {}, over: Partial<TicketState> = {}): TicketState =>
+      ticket({ comments: [planComment, approval], pr: prState({ reviews: [verdictReview(6001, "approve")], ...pr }), ...over });
+
+    async function reviewed(value: "approve" | "changes", pr: Partial<PrState> = {}): Promise<Rig> {
       const r = await rig();
-      r.tracker.states.set(
-        7,
-        ticket({ comments: [planComment], pr: prState({ checks, reviews: [verdictReview(6001, value)] }) }),
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval], pr: prState({ reviews: [verdictReview(6001, value)], ...pr }) }));
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
       );
-      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN });
       r.runner.replies.set("review", { commentIds: [6001] });
       await r.sources[0]?.emit(headEvent());
       await settle(r.launcher);
       return r;
     }
+    const checksEvent = (suite: number): LauncherEvent => ({
+      type: "checks-completed",
+      repo: REPO,
+      id: `checks-completed:${SHA_A}:${suite}:${AT}`,
+      sha: SHA_A,
+      checkSuiteId: suite,
+      appId: 15368,
+      conclusion: "success",
+      updatedAt: AT,
+    });
 
-    it("an approving verdict on green checks requests the human's review and nothing else", async () => {
+    it("an approving verdict on green checks merges the approved head, and records it", async () => {
       const r = await reviewed("approve");
       expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
       expect(r.runner.requests[0]).toEqual(expect.objectContaining({ pr: 30, ticket: 7 }));
-      expect(r.tracker.writes).toEqual(["comment", "label"]);
-      expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("Ready for your review") }]);
-      expect(r.tracker.labels).toEqual([{ number: 30, label: READY_LABEL }]);
-      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "ready", headSha: SHA_A, commentIds: [7001] }));
+      expect(r.tracker.writes).toEqual(["merge"]);
+      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
+      expect(r.ledger.runs.at(-1)).toEqual(
+        expect.objectContaining({ command: "merge", outcome: "done", headSha: SHA_A, mergeCommitSha: "e".repeat(40), commentIds: [] }),
+      );
     });
 
-    it("doesn't request review twice for the same head", async () => {
+    it("uses the project's merge method", async () => {
+      const r = await rig({ project: project({ mergeMethod: "rebase" }) });
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "rebase" } }]);
+    });
+
+    it("a repeated doorbell doesn't merge twice", async () => {
       const r = await reviewed("approve");
-      await r.sources[0]?.emit({ type: "checks-completed", repo: REPO, id: `checks-completed:${SHA_A}:1:${AT}`, sha: SHA_A, checkSuiteId: 1, appId: 15368, conclusion: "success", updatedAt: AT });
+      // The tracker still shows the PR open, as a late read could: the ledger alone has to stop a second merge.
+      await r.sources[0]?.emit(checksEvent(1));
+      await r.sources[0]?.emit(checksEvent(2));
       await settle(r.launcher);
-      expect(r.tracker.writes).toEqual(["comment", "label"]);
+      expect(r.tracker.writes).toEqual(["merge"]);
     });
 
-    it("an approval waits for the checks, then a completed suite requests review", async () => {
-      const r = await reviewed("approve", "pending");
-      expect(r.tracker.writes).toEqual([]);
-      r.tracker.states.set(7, ticket({ comments: [planComment], pr: prState({ checks: "green", reviews: [verdictReview(6001, "approve")] }) }));
-      await r.sources[0]?.emit({ type: "checks-completed", repo: REPO, id: `checks-completed:${SHA_A}:2:${AT}`, sha: SHA_A, checkSuiteId: 2, appId: 15368, conclusion: "success", updatedAt: AT });
+    it("a review's follow-up and an event deciding merge at the same time merge once", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+      );
+      r.runner.replies.set("review", { commentIds: [6001] });
+      const held = gate();
+      r.tracker.onMerge = () => held.promise;
+      // The review run's follow-up (on the queue) decides `merge` and is held inside the merge.
+      await r.sources[0]?.emit(headEvent());
+      for (let i = 0; i < 50 && r.tracker.merges.length === 0; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(r.tracker.merges).toHaveLength(1);
+      // Meanwhile an event (on the event chain) sees no merge in the ledger yet and decides `merge` too.
+      await r.sources[0]?.emit(checksEvent(1));
+      held.open();
       await settle(r.launcher);
-      expect(r.tracker.writes).toEqual(["comment", "label"]);
+      expect(r.tracker.merges).toHaveLength(1);
+      expect(r.ledger.runs.filter((run) => run.command === "merge")).toEqual([expect.objectContaining({ outcome: "done" })]);
+      expect(r.logs.some((line) => line.includes("a merge of this head is already in progress"))).toBe(true);
+    });
+
+    it("a refused merge comments once, is recorded as failed, and is never retried", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      r.tracker.mergeReplies.push({ merged: false, reason: "HTTP 405 (Pull Request is not mergeable)" });
+      const comment = r.tracker.comment.bind(r.tracker);
+      let recordedFirst = false;
+      r.tracker.comment = async (repo, number, body) => {
+        recordedFirst = r.ledger.runs.at(-1)?.command === "merge";
+        return comment(repo, number, body);
+      };
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      await r.sources[0]?.emit(checksEvent(2));
+      await settle(r.launcher);
+      expect(r.tracker.writes).toEqual(["merge", "comment"]);
+      expect(r.tracker.comments).toEqual([
+        { number: 30, body: `Couldn't merge \`aaaaaaa\`: HTTP 405 (Pull Request is not mergeable). Handing this back to you.` },
+      ]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "failed", headSha: SHA_A }));
+      expect(r.ledger.runs.at(-1)?.mergeCommitSha).toBeUndefined();
+      // Recorded before the comment, so a crash between them can't lead to a second try.
+      expect(recordedFirst).toBe(true);
+    });
+
+    it("a merge step that throws is recorded as failed and handed back, not retried", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      r.tracker.mergeReplies.push(new Error("socket hang up"));
+      await r.sources[0]?.emit(checksEvent(1));
+      await r.sources[0]?.emit(checksEvent(2));
+      await settle(r.launcher);
+      expect(r.tracker.writes).toEqual(["merge", "comment"]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "failed" }));
+    });
+
+    it("a failed refusal comment is logged, not thrown", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      r.tracker.mergeReplies.push({ merged: false, reason: "conflict" });
+      r.tracker.comment = async () => Promise.reject(new Error("GitHub is down"));
+      await expect(r.sources[0]?.emit(checksEvent(1))).resolves.toBeUndefined();
+      expect(r.logs.some((line) => line.includes("couldn't post the refused-merge comment"))).toBe(true);
+    });
+
+    it("a head that moved between the decision and the re-read isn't merged", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      const read = r.tracker.read.bind(r.tracker);
+      let reads = 0;
+      r.tracker.read = async (repo, issue) => {
+        const state = await read(repo, issue);
+        // The second read is the merge step's own: a push has landed by then.
+        if (++reads === 2 && state.pr !== undefined) state.pr.headSha = "b".repeat(40);
+        return state;
+      };
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.tracker.merges).toEqual([]);
+      expect(r.ledger.runs.some((run) => run.command === "merge")).toBe(false);
+    });
+
+    it("a /stop that lands between the decision and the re-read stops the merge", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      const read = r.tracker.read.bind(r.tracker);
+      let reads = 0;
+      r.tracker.read = async (repo, issue) => {
+        const state = await read(repo, issue);
+        if (++reads === 2) state.comments.push({ id: 5003, authorId: HUMAN, body: "/stop" });
+        return state;
+      };
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.tracker.merges).toEqual([]);
+    });
+
+    it("an approved, green PR with an unresolved thread is handed back once, not merged", async () => {
+      const r = await reviewed("approve", { unresolvedThreads: 1 });
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.tracker.writes).toEqual(["comment"]);
+      expect(r.tracker.comments[0]?.body).toContain("1 review thread is unresolved");
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", headSha: SHA_A }));
+    });
+
+    it("an approval waits for the checks, then a completed suite merges", async () => {
+      const r = await reviewed("approve", { checks: "pending" });
+      expect(r.tracker.writes).toEqual([]);
+      r.tracker.states.set(7, approved());
+      await r.sources[0]?.emit(checksEvent(2));
+      await settle(r.launcher);
+      expect(r.tracker.writes).toEqual(["merge"]);
     });
 
     it("changes requested starts a fix on the PR's own head branch", async () => {
@@ -298,11 +470,45 @@ describe("launcher", () => {
 
     it("a review that isn't in the ledger doesn't count, however it reads", async () => {
       const r = await rig();
-      r.tracker.states.set(7, ticket({ comments: [planComment], pr: prState({ reviews: [verdictReview(6666, "approve")] }) }));
+      r.tracker.states.set(7, approved({ reviews: [verdictReview(6666, "approve")] }));
       r.runner.replies.set("review", { commentIds: [] });
       await r.sources[0]?.emit(headEvent());
       await settle(r.launcher);
       expect(r.tracker.writes).toEqual([]);
+    });
+  });
+
+  describe("the body a plan was written from", () => {
+    it("is recorded on the pickup when the body didn't change during the run", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", bodyHash: BODY }));
+    });
+
+    it("isn't recorded when the body changed during the run", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", async () => {
+        r.tracker.states.set(7, ticket({ bodyHash: "fedcba987654" }));
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.ledger.runs[0]?.command).toBe("pickup");
+      expect(r.ledger.runs[0]?.bodyHash).toBeUndefined();
+    });
+
+    it("isn't recorded when the issue can't be read after the run", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", async () => {
+        r.tracker.failNextRead = true;
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.ledger.runs[0]?.bodyHash).toBeUndefined();
+      expect(r.logs.some((line) => line.includes("its body isn't recorded"))).toBe(true);
     });
   });
 

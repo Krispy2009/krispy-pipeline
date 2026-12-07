@@ -33,15 +33,7 @@ Two facts about GitHub shape the answer:
 
 ## What exists today
 
-This ADR changes the rule. The code catches up in #37. Until then:
-
-- `decide()` still returns `ready`, and the launcher still comments and adds `agent:ready`. Nothing merges.
-- `/stop` is parsed but not handled (`decide()` returns "isn't handled yet"), and an edit to the issue body is ignored.
-- `PrState` has no review threads, so condition 3 can't be checked yet.
-- The verdict path (`onVerdict` in `src/decide.ts`) never reads the ticket's labels, and no event says a label was removed, so "label still on it" and "removing the label stops the ticket" (conditions 5 and the Stopping bullet) aren't wired either.
-- Nothing records which plan a build followed or checks the issue body against the approved plan, so condition 6 isn't checked.
-
-#37 adds the merge step and checks **every** condition above; the gaps listed here are the ones known today. Nothing in the launcher may merge before all of them are checked.
+#37 built the merge step. `decide()` returns `merge` only when every condition above holds, and the launcher checks them again on a fresh read before merging. `/stop` and a removed label block every later step (a build from `/approve`, a new plan from `/changes`, and review, fix and merge), and a relabel starts a new plan. Review threads and an issue edited since the plan are read too. The `agent:ready` label is gone. A `ready` record in an old ledger still loads, and the head it names stays with the human.
 
 ## Consequences
 

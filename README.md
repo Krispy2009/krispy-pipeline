@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Krispy2009/krispy-pipeline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Krispy2009/krispy-pipeline/actions/workflows/ci.yml)
 
-An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a builder bot plans it, and you approve the plan. The builder then builds it, a reviewer bot grades the PR against the issue's acceptance criteria, and the two loop until it's clean. The launcher then merges the PR ([ADR 0010](docs/decisions/0010-launcher-merges.md); the merge step is #37, so until it ships you merge).
+An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a builder bot plans it, and you approve the plan. The builder then builds it, a reviewer bot grades the PR against the issue's acceptance criteria, and the two loop until it's clean. The launcher then merges the PR ([ADR 0010](docs/decisions/0010-launcher-merges.md)).
 
 > **Status:** early. This repo holds the interactive Claude Code commands (`claude/`) and the launcher (`src/`) that runs them for you: it polls GitHub, decides the next step and runs Claude. The two GitHub Apps are not built yet, so the launcher runs in single-identity mode (`auth: byo-token`), posting as you.
 
@@ -13,7 +13,7 @@ issue + label agent:build
   → ticket check → plan comment → you: /approve
   → build, checks, draft PR
   → reviewer pass ⇄ builder fixes   (max 3 reviews)
-  → approved + checks green → launcher merges   (after #37; today: ready for review, you merge)
+  → approved + checks green + no open thread → launcher merges (pinned to the approved head)
 ```
 
 - **Polling, not webhooks.** A launcher on your workstation polls the repos it's installed on. Nothing connects in.
@@ -44,7 +44,9 @@ Copy `.github/ISSUE_TEMPLATE/agent-task.md` into a repo to give its issues the c
 
 ## Run the launcher
 
-The launcher polls the repos in your project configs and carries each labelled ticket from plan to "ready for your review". It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Today it never merges; after #37 its own merge step will (ADR 0010), and agent runs still never do.
+The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.
+
+The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` → `/build` opens a draft PR → the reviewer reviews each new head, and `/fix-review` works a `changes` verdict (at most 3 reviews) → the launcher merges an approved, green PR. `Closes #N` in the PR closes the issue.
 
 **Set up once**
 
@@ -80,7 +82,10 @@ loginctl enable-linger "$USER"                              # keep it running wh
 - **Logs** go to journald through one redaction helper that masks GitHub tokens and bearer headers. Errors carry priority 3, so `journalctl -p err` shows them. A line starting `LOST DOORBELL` means the launcher gave up on one event after retrying; nothing rings again for it until something else happens on that ticket, so look at the ticket.
 - **Stopping cancels the run in flight.** It's recorded as `cancelled`, and its `/approve` isn't used up. Nothing re-rings the doorbell after a restart, so post or edit the `/approve` again to restart that build.
 - **Keyring under systemd.** `gh auth token` needs your session's Secret Service keyring to be unlocked. If runs fail with "could not get a GitHub token", that is why: log in to a desktop session or unlock the keyring, then restart the service and post or edit the `/approve` again. The failed attempt doesn't use up the comment, but nothing re-rings the doorbell by itself.
-- **Ready for review.** When the reviewer approves and the checks are green, the launcher comments on the PR and adds the label `agent:ready`. GitHub doesn't let a PR's author be asked to review it, and in this mode that's you. You merge. This goes away with #37: the launcher merges instead and the `agent:ready` label is retired (ADR 0010).
+- **Merge.** The launcher merges a PR only when every ADR 0010 condition holds for its current head: the latest trusted verdict approves it, the checks are green (every check suite and status, not only the required ones), no review thread is unresolved, no more than `maxPrRounds` agent reviews were used, the ticket isn't stopped and still has its trigger label, and the build ran the latest plan, approved by your `/approve`, with the issue body unchanged since that plan was written. Just before merging it reads the PR again and checks it all again. It marks the draft ready, then merges with `mergeMethod` from the project config and the approved head's SHA, so a push after the approval makes GitHub refuse. Nothing is posted when it merges; the ledger records the merge commit.
+- **Merge method.** `mergeMethod` defaults to `merge`: a merge commit, so the builder's commits and the fixes after each review stay in the history. `git log --first-parent` still shows one entry per PR, and `git revert -m 1 <merge>` undoes one. `squash` and `rebase` are there if a repo wants a linear history. Whichever you choose, the repo must allow it (Settings → General → Pull Requests), and for `merge` the ruleset must not require a linear history, or GitHub refuses every merge and the launcher hands each PR back.
+- **When it won't merge.** If an approved, green PR fails a condition you have to settle (an open thread, the review cap, an edited issue or a changed plan), the launcher comments once on that head saying which and leaves the PR to you. If GitHub refuses the merge (a conflict, the ruleset, a moved head), it comments once with GitHub's reason and never retries that head. A new push starts a new review.
+- **Stopping a ticket.** Comment `/stop` on the issue, or remove the trigger label. No further step starts on it: no build from an `/approve`, no new plan from `/changes`, and no review, fix or merge. A run already in flight finishes. Only a `/stop` from an allowlisted ID counts, and only one posted after the latest plan (for `/approve` and `/changes`) or after the `/approve` the build ran on (for the PR steps). To restart a stopped ticket that has no open PR, add the trigger label again: that starts a new plan, and the old `/stop` sits before it. A stopped ticket with an open PR is yours to finish. Undoing a merge is a normal revert PR.
 - **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist.
 
 ## Default-branch ruleset

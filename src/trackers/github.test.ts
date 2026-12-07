@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { z } from "zod";
+import { GitHubApiError, GitHubGraphQLError } from "../github/errors.js";
 import type { LauncherEvent } from "../events.js";
-import { FakeGitHub, ghComment, ghIssue, ghPull, ghSuite, SHA_A, SHA_B } from "../testing/fake-github.js";
+import { bodyHash } from "../events.js";
+import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghSuite, SHA_A, SHA_B } from "../testing/fake-github.js";
 import { combineChecks, GitHubTracker } from "./github.js";
 
 const REPO = "acme/widgets";
@@ -32,6 +35,7 @@ describe("GitHubTracker.read", () => {
     expect(state).toEqual({
       issue: 7,
       open: true,
+      bodyHash: bodyHash("Add widgets"),
       labels: ["agent:build"],
       comments: [
         { id: 10, authorId: HUMAN, body: "/approve" },
@@ -86,6 +90,67 @@ describe("GitHubTracker.read", () => {
       headRef: "krispy/7-widgets",
       checks: "green",
       reviews: [{ id: 600, authorId: HUMAN, commitId: SHA_A, body: "ok" }],
+      unresolvedThreads: 0,
+    });
+  });
+
+  it("hashes the issue body, so an edit changes the hash and a missing body hashes like an empty one", async () => {
+    const { github, tracker } = setup();
+    const before = (await tracker.read(REPO, 7)).bodyHash;
+    (github.repo(REPO).issues[0] as { body: string | null }).body = "Add widgets, and gadgets";
+    const after = (await tracker.read(REPO, 7)).bodyHash;
+    expect(after).not.toBe(before);
+    expect(after).toBe(bodyHash("Add widgets, and gadgets"));
+    (github.repo(REPO).issues[0] as { body: string | null }).body = null;
+    expect((await tracker.read(REPO, 7)).bodyHash).toBe(bodyHash(""));
+  });
+
+  describe("review threads", () => {
+    const withThreads = (threads: { isResolved: boolean }[]): ReturnType<typeof setup> => {
+      const rig = setup();
+      rig.github.repo(REPO).pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+      rig.github.repo(REPO).threads[30] = threads;
+      return rig;
+    };
+
+    it("counts the unresolved ones", async () => {
+      const { tracker } = withThreads([{ isResolved: true }, { isResolved: false }, { isResolved: false }]);
+      expect((await tracker.read(REPO, 7)).pr?.unresolvedThreads).toBe(2);
+    });
+
+    it("reads every page", async () => {
+      const threads = Array.from({ length: 250 }, (_, i) => ({ isResolved: i !== 230 }));
+      const { github, tracker } = withThreads(threads);
+      expect((await tracker.read(REPO, 7)).pr?.unresolvedThreads).toBe(1);
+      expect(github.calls.filter((call) => call.startsWith("graphql:"))).toHaveLength(3);
+    });
+
+    it("more pages than it reads is unknown, never none", async () => {
+      const { tracker } = withThreads(Array.from({ length: 1001 }, () => ({ isResolved: true })));
+      expect((await tracker.read(REPO, 7)).pr?.unresolvedThreads).toBeUndefined();
+    });
+
+    it("a GraphQL error is unknown, never none", async () => {
+      const { github, tracker } = withThreads([]);
+      github.graphql = async () => {
+        throw new GitHubGraphQLError({ method: "POST", path: "/graphql" }, ["NOT_FOUND"]);
+      };
+      expect((await tracker.read(REPO, 7)).pr?.unresolvedThreads).toBeUndefined();
+    });
+
+    it("a missing pull request in the answer is unknown", async () => {
+      const { github, tracker } = withThreads([]);
+      github.graphql = async <T>(_q: string, _v: Record<string, unknown>, schema: z.ZodType<T>) =>
+        schema.parse({ repository: { pullRequest: null } });
+      expect((await tracker.read(REPO, 7)).pr?.unresolvedThreads).toBeUndefined();
+    });
+
+    it("a transport failure fails the read, so the event is delivered again", async () => {
+      const { github, tracker } = withThreads([]);
+      github.graphql = async () => {
+        throw new GitHubApiError("HTTP 502", { method: "POST", path: "/graphql" }, 502);
+      };
+      await expect(tracker.read(REPO, 7)).rejects.toThrow("HTTP 502");
     });
   });
 
@@ -183,6 +248,108 @@ describe("GitHubTracker writes", () => {
     const { github, tracker } = setup();
     await tracker.addLabel(REPO, 30, "agent:ready");
     expect(github.writes).toEqual([{ path: `/repos/${REPO}/issues/30/labels`, body: { labels: ["agent:ready"] } }]);
+  });
+});
+
+describe("GitHubTracker.merge", () => {
+  const open = (draft = false): ReturnType<typeof setup> => {
+    const rig = setup();
+    rig.github.repo(REPO).pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A, HUMAN, draft));
+    return rig;
+  };
+  const pull = (github: FakeGitHub): { state: string; merged: boolean; draft: boolean } =>
+    github.repo(REPO).pulls[0] as { state: string; merged: boolean; draft: boolean };
+
+  it("merges with the sha and method pinned", async () => {
+    const { github, tracker } = open();
+    await expect(tracker.merge(REPO, 30, { sha: SHA_A, method: "rebase" })).resolves.toEqual({ merged: true, commitSha: FAKE_MERGE_SHA });
+    expect(github.writes).toEqual([
+      { method: "PUT", path: `/repos/${REPO}/pulls/30/merge`, body: { sha: SHA_A, merge_method: "rebase" } },
+    ]);
+    expect(pull(github)).toMatchObject({ state: "closed", merged: true });
+  });
+
+  it("marks a draft ready first, then merges", async () => {
+    const { github, tracker } = open(true);
+    await expect(tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" })).resolves.toMatchObject({ merged: true });
+    expect(github.writes).toEqual([
+      { path: "/graphql", body: { query: expect.stringContaining("markPullRequestReadyForReview"), variables: { id: "PR_node30" } } },
+      { method: "PUT", path: `/repos/${REPO}/pulls/30/merge`, body: { sha: SHA_A, merge_method: "squash" } },
+    ]);
+  });
+
+  it("a head that moved before the merge is refused and nothing merges", async () => {
+    const { github, tracker } = open(true);
+    const result = await tracker.merge(REPO, 30, { sha: SHA_B, method: "squash" });
+    expect(result).toEqual({ merged: false, reason: "the PR's head moved after the approval" });
+    expect(github.writes).toEqual([]);
+    expect(pull(github)).toMatchObject({ state: "open", merged: false, draft: true });
+  });
+
+  it("a head that moves between the read and the PUT is refused by GitHub (409) and nothing merges", async () => {
+    const { github, tracker } = open();
+    const get = github.get.bind(github);
+    github.get = async (path, schema) => {
+      const result = await get(path, schema);
+      // A push lands right after the tracker read the PR.
+      (github.repo(REPO).pulls[0] as { head: { sha: string } }).head.sha = SHA_B;
+      return result;
+    };
+    const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+    expect(result).toMatchObject({ merged: false, reason: expect.stringContaining("409") });
+    expect(pull(github)).toMatchObject({ state: "open", merged: false });
+  });
+
+  it.each([
+    [405, "Pull Request is not mergeable"],
+    [403, "Resource not accessible by personal access token"],
+    [422, "Required status check \"ci\" is expected."],
+  ])("a %i is refused with GitHub's reason, and isn't retried", async (status, message) => {
+    const { github, tracker } = open();
+    github.repo(REPO).mergeRefusals[30] = { status, message };
+    const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+    expect(result).toEqual({ merged: false, reason: expect.stringContaining(message) });
+    expect(github.writes.filter((w) => w.method === "PUT")).toHaveLength(1);
+  });
+
+  it("an unclear answer is settled by reading the PR again: merged when GitHub says so", async () => {
+    const { github, tracker } = open();
+    const put = github.put.bind(github);
+    github.put = async (path, body, schema) => {
+      await put(path, body, schema);
+      throw new GitHubApiError("request timed out after 30000 ms", { method: "PUT", path });
+    };
+    await expect(tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" })).resolves.toEqual({ merged: true, commitSha: FAKE_MERGE_SHA });
+    expect(github.writes.filter((w) => w.method === "PUT")).toHaveLength(1);
+  });
+
+  it("an unclear answer with the PR still open is a refusal, never a retry", async () => {
+    const { github, tracker } = open();
+    github.put = async (path) => {
+      github.writes.push({ method: "PUT", path, body: {} });
+      throw new GitHubApiError("HTTP 502", { method: "PUT", path }, 502);
+    };
+    const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+    expect(result).toEqual({ merged: false, reason: expect.stringContaining("couldn't confirm the merge") });
+    expect(github.writes).toHaveLength(1);
+  });
+
+  it("a closed PR isn't merged", async () => {
+    const { github, tracker } = open();
+    pull(github).state = "closed";
+    await expect(tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" })).resolves.toEqual({ merged: false, reason: "the PR isn't open" });
+    expect(github.writes).toEqual([]);
+  });
+
+  it("strips control characters from the reason", async () => {
+    const { github, tracker } = open();
+    github.repo(REPO).mergeRefusals[30] = { status: 405, message: "bad\u001b[31m red\u202e" };
+    const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+    expect(result.merged).toBe(false);
+    if (!result.merged) {
+      expect(result.reason).not.toContain("\u001b");
+      expect(result.reason).not.toContain("\u202e");
+    }
   });
 });
 

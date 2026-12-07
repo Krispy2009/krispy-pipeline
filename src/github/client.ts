@@ -1,5 +1,5 @@
-import type { z } from "zod";
-import { GitHubApiError, GitHubResponseError, RateLimitedError, redact, stripControl, type RequestInfo } from "./errors.js";
+import { z } from "zod";
+import { GitHubApiError, GitHubGraphQLError, GitHubResponseError, RateLimitedError, redact, stripControl, type RequestInfo } from "./errors.js";
 import { GH_TOKEN_MESSAGE, PROVIDER_TOKEN_MESSAGE, TokenUnavailableError, type TokenProvider } from "./token.js";
 
 export const GITHUB_API = "https://api.github.com";
@@ -24,7 +24,18 @@ export interface GetResult<T> {
 export interface GitHubClient {
   get<T>(path: string, schema: z.ZodType<T>): Promise<GetResult<T>>;
   post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T>;
+  put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T>;
+  /**
+   * POSTs to `/graphql`. `schema` validates `data`. A response carrying `errors` throws `GitHubGraphQLError`, even with
+   * HTTP 200 and some `data`: a partial answer is never returned as a whole one.
+   */
+  graphql<T>(query: string, variables: Record<string, unknown>, schema: z.ZodType<T>): Promise<T>;
 }
+
+const graphqlEnvelope = z.object({
+  data: z.unknown().optional(),
+  errors: z.array(z.object({ type: z.string().optional() }).loose()).optional(),
+});
 
 export interface GitHubClientOptions {
   tokens: TokenProvider;
@@ -106,6 +117,14 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
     throw new GitHubApiError(`HTTP ${response.status}${detail}`, request, response.status);
   }
 
+  async function write<T>(method: "POST" | "PUT", path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+    const request = { method, path };
+    const { response, token, signal } = await send(request, { "Content-Type": "application/json" }, JSON.stringify(body));
+    if (!response.ok) return fail(request, response, token, signal);
+    const parsed = await withSignal(signal, () => timeoutError(request, timeoutMs), readJson(response, request));
+    return validate(parsed, schema, request, response.status);
+  }
+
   return {
     async get<T>(path: string, schema: z.ZodType<T>): Promise<GetResult<T>> {
       const request = { method: "GET", path };
@@ -141,16 +160,21 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
       return { data, unchanged: false };
     },
 
-    async post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
-      const request = { method: "POST", path };
-      const { response, token, signal } = await send(
-        request,
-        { "Content-Type": "application/json" },
-        JSON.stringify(body),
-      );
-      if (!response.ok) return fail(request, response, token, signal);
-      const parsed = await withSignal(signal, () => timeoutError(request, timeoutMs), readJson(response, request));
-      return validate(parsed, schema, request, response.status);
+    post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+      return write("POST", path, body, schema);
+    },
+
+    put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+      return write("PUT", path, body, schema);
+    },
+
+    async graphql<T>(query: string, variables: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
+      const request = { method: "POST", path: "/graphql" };
+      const envelope = await write("POST", "/graphql", { query, variables }, graphqlEnvelope);
+      if (envelope.errors !== undefined && envelope.errors.length > 0) {
+        throw new GitHubGraphQLError(request, envelope.errors.map((error) => error.type ?? "unknown"));
+      }
+      return validate(envelope.data, schema, request, 200);
     },
   };
 }
