@@ -7,6 +7,7 @@ import { projectSchema, type Project } from "../config.js";
 import type { TokenProvider } from "../github/token.js";
 import type { RunRequest } from "../runner.js";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
+import { bashRuleMatches } from "../testing/tool-rules.js";
 import {
   deniedToolsFor,
   DENIED_TOOLS,
@@ -547,15 +548,7 @@ describe("LocalRunner", () => {
   });
 
   describe("the deny list", () => {
-    /** A minimal reading of Claude Code's `Bash(prefix:*)` and `Bash(a *b* c)` rules: enough to pin what we mean. */
-    const denies = (command: string, list: readonly string[] = DENIED_TOOLS): boolean =>
-      list.some((rule) => {
-        const inner = /^Bash\((.*)\)$/.exec(rule)?.[1];
-        if (inner === undefined) return false;
-        if (inner.endsWith(":*")) return command === inner.slice(0, -2) || command.startsWith(`${inner.slice(0, -2)} `);
-        const pattern = inner.split("*").map((part) => part.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*");
-        return new RegExp(`^${pattern}$`).test(command);
-      });
+    const denies = (command: string, list: readonly string[] = DENIED_TOOLS): boolean => bashRuleMatches(list, command);
 
     it.each([
       "gh pr merge 32 --squash",

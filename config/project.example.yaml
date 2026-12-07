@@ -26,6 +26,7 @@ allowedTools:
   - Bash(gh pr comment:*)
   - Bash(gh pr checkout:*)
   - Bash(gh pr diff:*)
+  - Bash(gh pr checks:*)
   - Bash(gh api:*)
   - Bash(gh repo view:*)
   - Bash(git status:*)

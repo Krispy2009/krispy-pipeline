@@ -8,6 +8,8 @@ model: sonnet
 
 You are the **builder**. My running this command is my approval of the latest plan on the issue.
 
+Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling. The checks in step 4 run one script at a time.
+
 ## Hard rules
 
 - Never merge, never close issues, never mark a PR ready for review.
@@ -52,7 +54,7 @@ Make small, focused commits with conventional-commit messages that reference `#$
 
 ## 6. Draft PR
 
-Run `gh pr create --draft --title "<issue title> (#$ARGUMENTS)" --body-file <file>`. The body:
+Write the body with `Write` to `.krispy/pr-body-$ARGUMENTS.md` in the working directory, then run `gh pr create --draft --title "<issue title> (#$ARGUMENTS)" --body-file .krispy/pr-body-$ARGUMENTS.md`. The body:
 
 ```
 Closes #$ARGUMENTS · Plan <id>
