@@ -71,6 +71,6 @@ export default tseslint.config(
   {
     // The sandbox smoke check (#43) is a plain Node script run by hand.
     files: ["scripts/*.mjs"],
-    languageOptions: { globals: { process: "readonly", console: "readonly", fetch: "readonly", AbortSignal: "readonly" } },
+    languageOptions: { globals: { process: "readonly", console: "readonly", fetch: "readonly", AbortSignal: "readonly", URL: "readonly" } },
   },
 );
