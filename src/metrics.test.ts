@@ -425,6 +425,46 @@ describe("merged", () => {
     expect(merged.leadTime.fromPickup).toEqual({ n: 1, missing: 0, p50Hours: 1, p90Hours: 1 });
   });
 
+  it("a reopened issue merged again is timed, costed and judged from after its earlier merge", () => {
+    const earlier = -3000;
+    const { merged } = overall([
+      // First cycle: merged before the window, with a fix after its first review.
+      run("pickup", 1, earlier, earlier + 5, { costUsd: 10 }),
+      run("build", 1, earlier + 10, earlier + 20, { costUsd: 20 }),
+      run("review", 1, earlier + 30, earlier + 40),
+      run("fix", 1, earlier + 50, earlier + 60),
+      merge(1, earlier + 100),
+      // Second cycle, merged in the window: a clean first review.
+      run("pickup", 1, 0, 5, { costUsd: 1 }),
+      run("build", 1, HOUR, HOUR + 30, { costUsd: 2 }),
+      run("review", 1, 2 * HOUR, 2 * HOUR + 10),
+      merge(1, 3 * HOUR),
+    ]);
+    expect(merged.tickets).toBe(1);
+    expect(merged.leadTime.fromPickup).toEqual({ n: 1, missing: 0, p50Hours: 3, p90Hours: 3 });
+    expect(merged.leadTime.fromBuild).toEqual({ n: 1, missing: 0, p50Hours: 2, p90Hours: 2 });
+    expect(merged.cost.totalUsd).toBe(3);
+    expect(merged.firstPassYield).toEqual({ reviewed: 1, clean: 1, unreviewed: 0, rate: 1 });
+  });
+
+  it("a second cycle with no pickup of its own has no pickup lead time, not the first cycle's", () => {
+    const earlier = -3000;
+    const { merged } = overall([run("pickup", 1, earlier, earlier + 5), merge(1, earlier + 100), run("build", 1, 0, 30), merge(1, 2 * HOUR)]);
+    expect(merged.leadTime.fromPickup).toEqual(none);
+    expect(merged.leadTime.fromBuild).toEqual({ n: 1, missing: 0, p50Hours: 2, p90Hours: 2 });
+  });
+
+  it("a refused merge isn't the start of a new cycle", () => {
+    const { merged } = overall([
+      run("pickup", 1, 0, 5, { costUsd: 1 }),
+      merge(1, HOUR, { outcome: "failed", mergeCommitSha: undefined }),
+      run("fix", 1, 2 * HOUR, 2 * HOUR + 10, { costUsd: 2 }),
+      merge(1, 3 * HOUR),
+    ]);
+    expect(merged.leadTime.fromPickup.p50Hours).toBe(3);
+    expect(merged.cost.totalUsd).toBe(3);
+  });
+
   it("costs a merged ticket by its runs up to the merge, with unknown cost counted as unknown, not $0", () => {
     const { merged } = overall([
       run("pickup", 1, 0, 5, { costUsd: 1 }),

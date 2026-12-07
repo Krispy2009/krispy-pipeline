@@ -284,6 +284,8 @@ function cost(runs: readonly RunRecord[]): Metrics["cost"] {
  * `runs` are in the window and say which tickets merged in it; `ledger` is everything, because a merged ticket's
  * pickup, build, cost and reviews may be from before the window. Only runs that started at or before the ticket's
  * (first) merge in the window count for it, so a re-plan or a later fix on a merged ticket's issue is not part of it.
+ * Runs from before an earlier merge that went through (the issue was reopened) belong to that earlier cycle and don't
+ * count either.
  */
 function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metrics["merged"] {
   const mergedAt = new Map<string, number>();
@@ -305,7 +307,18 @@ function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metri
   let clean = 0;
   let unreviewed = 0;
   for (const [ticket, mergeMs] of mergedAt) {
-    const upToMerge = (history.get(ticket) ?? []).filter((run) => (startOf(run) ?? Number.POSITIVE_INFINITY) <= mergeMs);
+    const all = history.get(ticket) ?? [];
+    // An issue that was merged, then reopened and merged again, has two cycles: the later merge owns only the runs
+    // after the earlier one that went through. A refused merge isn't a boundary, since the PR was still open.
+    const earlierMerges = all
+      .filter((run) => run.command === "merge" && run.outcome === "done")
+      .map((run) => startOf(run) ?? Number.POSITIVE_INFINITY)
+      .filter((start) => start < mergeMs);
+    const cycleStart = earlierMerges.length === 0 ? Number.NEGATIVE_INFINITY : Math.max(...earlierMerges);
+    const upToMerge = all.filter((run) => {
+      const start = startOf(run) ?? Number.POSITIVE_INFINITY;
+      return start > cycleStart && start <= mergeMs;
+    });
     const earliest = (command: string): number | undefined => {
       const starts = upToMerge.filter((run) => run.command === command).map((run) => startOf(run) ?? Number.POSITIVE_INFINITY);
       return starts.length === 0 ? undefined : Math.min(...starts);

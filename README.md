@@ -120,7 +120,7 @@ p50 and p90 use the **nearest-rank** method: the value at rank ⌈q·n⌉ of the
 
 **Cost on a resumed run.** A `build` resumes the session of the `pickup` that planned it, and Claude Code reports a resumed session's *running total* as `total_cost_usd`. So a build's cost already includes its pickup, and the totals count that pickup twice. That overstates cost, which is left as it is: the numbers are for watching the trend, not for exact spend. The ledger keeps the raw values.
 
-**Merged numbers and the window.** A ticket counts as merged in the window when its merge *started* in it, but the ticket's own history is read from the whole ledger. So a ticket picked up last month and merged this week is counted this week, with its lead time and cost running from that earlier pickup, even though `--since` would hide the pickup itself.
+**Merged numbers and the window.** A ticket counts as merged in the window when its merge *started* in it, but the ticket's own history is read from the whole ledger. So a ticket picked up last month and merged this week is counted this week, with its lead time and cost running from that earlier pickup, even though `--since` would hide the pickup itself. If an issue was merged, then reopened and merged again, the later merge is timed and costed only from the runs after the earlier merge.
 
 **Only the launcher's merges are seen.** The launcher writes a `merge` record when it merges (ADR 0010). A PR merged by hand, with `gh pr merge` or on GitHub, isn't in the ledger, so it isn't in throughput, lead time or the merged numbers.
 
