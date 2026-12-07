@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createLedger, LedgerError, ledgerPath } from "./ledger.js";
-import { computeStats, type Metrics, type Stats } from "./metrics.js";
+import { computeStats, type LeadTime, type Metrics, type Stats } from "./metrics.js";
 import type { RunRecord } from "./state.js";
 
 /**
@@ -105,8 +105,15 @@ export function render(stats: Stats): string {
     "next run on it, so it includes time queued behind other tickets' runs. Cost is what Claude Code reported; a run that",
     "reported none is counted as unknown, not free. A build resumes its plan's session, and Claude Code reports a resumed",
     "session's running total, so a build's cost includes the pickup before it and the totals above count that pickup twice.",
+    "Merged numbers count only merges the launcher made; a PR merged by hand isn't in the ledger. A merged ticket's lead time",
+    "and cost run from its earliest pickup or build on record, even one from before --since.",
   );
   return `${lines.map((line) => line.trimEnd()).join("\n")}\n`;
+}
+
+function leadTimeLine(label: string, lead: LeadTime, from: string): string {
+  const missing = lead.missing === 0 ? "" : `, ${lead.missing} with no ${from} on record`;
+  return `${label}p50 ${hours(lead.p50Hours)}, p90 ${hours(lead.p90Hours)} over ${plural(lead.n, "ticket")}${missing}`;
 }
 
 function block(title: string, m: Metrics): string[] {
@@ -128,6 +135,11 @@ function block(title: string, m: Metrics): string[] {
     `${pad("human wait")}p50 ${hours(m.humanWait.p50Hours)}, p90 ${hours(m.humanWait.p90Hours)}, total ${hours(m.humanWait.totalHours)} over ${plural(m.humanWait.n, "wait")}, ${m.humanWait.open} open`,
     `${pad("cost")}${usd(m.cost.totalUsd)} over ${plural(m.cost.knownRuns, "run")} (mean ${usd(m.cost.meanUsd)}); ${plural(m.cost.unknownCostRuns, "run")} with unknown cost`,
     ...dear.map((t) => `${pad("")}  ${t.ticket}: ${usd(t.usd)}`),
+    `${pad("merged tickets")}${m.merged.tickets}`,
+    leadTimeLine(pad("lead time (pickup)"), m.merged.leadTime.fromPickup, "pickup"),
+    leadTimeLine(pad("lead time (build)"), m.merged.leadTime.fromBuild, "build"),
+    `${pad("merged cost")}${usd(m.merged.cost.totalUsd)} (mean ${usd(m.merged.cost.meanPerTicketUsd)} over ${plural(m.merged.cost.ticketsWithCost, "ticket")} with a cost); ${plural(m.merged.cost.unknownCostRuns, "run")} with unknown cost`,
+    `${pad("merged first-pass")}${percent(m.merged.firstPassYield.rate)} (${m.merged.firstPassYield.clean} of ${plural(m.merged.firstPassYield.reviewed, "reviewed ticket")} had no fix after the first review); ${m.merged.firstPassYield.unreviewed} not reviewed`,
     `${pad("outcomes")}${commands.length === 0 ? "none" : ""}`,
     ...commands.map(
       ([command, row]) =>
