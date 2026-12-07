@@ -7,7 +7,9 @@ allowed-tools: Bash(gh issue view:*), Bash(gh issue comment:*), Bash(gh repo vie
 
 # Pick up issue #$ARGUMENTS
 
-You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code.
+You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The one file you write is the plan, in step 6.
+
+Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling.
 
 ## 1. Load the ticket
 
@@ -72,7 +74,7 @@ Style: short and concrete. No filler ("This plan outlines…", "In summary…"),
 
 ## 6. Post
 
-Write the plan to a temp file, then run `gh issue comment $ARGUMENTS --body-file <file>`.
+Write the plan with `Write` to `.krispy/plan-$ARGUMENTS.md` in the working directory (`.krispy/` is kept out of git in every launcher clone), then run `gh issue comment $ARGUMENTS --body-file .krispy/plan-$ARGUMENTS.md`.
 
 In chat, give me the plan ID, the comment link and any questions. Then stop. Building only starts when I run `/build $ARGUMENTS`.
 
