@@ -49,7 +49,7 @@ query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(nu
     comments(first:20){nodes{url body pullRequestReview{databaseId} author{... on User{databaseId} ... on Bot{databaseId}}}}}}}}}'
 ```
 
-A thread is **yours** only if its first comment's author `databaseId` is a trusted ID **and** that comment belongs to a verdict review (its `pullRequestReview.databaseId` is the ID of one of the verdict reviews counted above). In BYO-token mode the human, the builder and you all post as one user, so the ID alone can't tell a person's comment from yours; the verdict review can. You only ever judge or resolve your own threads. Any other thread, a person's included, is never touched: it stays as it is and keeps the PR from merging until a person resolves it.
+A thread is **yours** only if its first comment's author `databaseId` is a trusted ID **and** that comment belongs to a verdict review (its `pullRequestReview.databaseId` is the ID of one of the verdict reviews counted above, or of the review you post in step 5: its ID is the `id` that review's POST returns). In BYO-token mode the human, the builder and you all post as one user, so the ID alone can't tell a person's comment from yours; the verdict review can. You only ever judge or resolve your own threads. Any other thread, a person's included, is never touched: it stays as it is and keeps the PR from merging until a person resolves it.
 
 Of your threads, keep for step 4:
 
@@ -136,7 +136,7 @@ The verdict is `approve` only when every acceptance item is `met` or `n/a` and t
 Only after the review in step 5 was posted, and only on an `approve` or `changes` verdict (never on `capped`, `unchanged` or `error`), resolve:
 
 - **Any verdict:** each thread on the resolve list from step 4.
-- **`approve` only:** every other thread of yours that is still unresolved. Re-read the threads (the step 2 query) to pick up the ones in the review you just posted. An approval means none of them is blocking, and a non-blocking finding isn't worth another round (ADR 0009), so none should hold up the merge.
+- **`approve` only:** every other thread of yours that is still unresolved. Re-read the threads (the step 2 query) to pick up the ones in the review you just posted: they're yours, because that review is a verdict review, identified by the `id` its POST returned. An approval means none of them is blocking, and a non-blocking finding isn't worth another round (ADR 0009), so none should hold up the merge.
 
 Resolve each thread with this command, on one line, with the thread's `id` from the step 2 query:
 

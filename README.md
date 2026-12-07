@@ -106,7 +106,8 @@ ADR 0010 merges a PR only when none of its review threads is unresolved. The rev
 - On an approval, it also resolves the rest of its open threads, including the `[non-blocking]` ones in that review. They stay on the PR as a record but don't block the merge.
 - "Its own" means a thread that started in one of its verdict reviews. In `byo-token` mode you, the builder and the reviewer all post as one user, so the user ID alone can't tell them apart.
 - No other run may resolve a thread: `pickup`, `build` and `fix` runs are denied the `resolveReviewThread` call, and `/fix-review` is told never to.
-- Any other thread, yours included, is never resolved by an agent. An open comment from you stops the merge until you resolve it.
+- Any other thread, yours included, is never resolved by an agent. A new review comment from you stops the merge until you resolve it.
+- A reply you add inside one of the reviewer's threads doesn't hold the merge: the reviewer can still resolve that thread when it approves. To hold the merge, start a new comment.
 
 That deny rule is best effort, like the rest of the deny list: it matches the command text, so a run that sends the call another way (a query read from a file, say) could resolve a thread, a person's included. Resolving threads alone still can't make a PR mergeable: the merge also needs an approval that the launcher's own `review` run posted (ADR 0003).
 
