@@ -111,12 +111,18 @@ It prints one block for all repos and one per repo. A run counts for a window wh
 | human wait | From the end of such a run to the start of the next run on that ticket: p50, p90 and the total, in hours. It includes time queued behind other tickets' runs. A wait with no next run yet is counted as `open` and left out of the percentiles. |
 | outcomes | Per command, how many runs ended `done`, `question`, `failed`, `timeout` or `cancelled`. A command the stats don't know (`merge`, or a later one) gets its own row. |
 | cost | What Claude Code reported, summed: total, mean per run, and per ticket (top 5 in the text). A run that reported no cost is counted as **unknown**, never as free. |
+| merged tickets (throughput) | Tickets whose merge went through (a `merge` run that ended `done`) and started in the window. A ticket merged twice counts once. |
+| lead time | For each merged ticket, hours from its earliest `pickup` to the merge, and from its earliest `build` to the merge: p50, p90 and how many tickets each covers. A merged ticket with no such run on record is counted as `missing` and left out of that percentile. A pickup or build that started after the merge doesn't count. |
+| merged cost | What the merged tickets' runs cost up to their merges: total, and mean per merged ticket with a cost. Unknown cost is counted as unknown, as above. |
+| merged first-pass yield | As first-pass yield, over the merged tickets' runs up to their merges. A merged ticket with no `review` run is `not reviewed` and left out of the rate. |
 
 p50 and p90 use the **nearest-rank** method: the value at rank ⌈q·n⌉ of the sorted list. With no values the answer is `n/a`, and with one value it is that value.
 
-**Cost on a resumed run.** A `build` resumes the session of the `pickup` that planned it, and Claude Code reports a resumed session's *running total* as `total_cost_usd`. So a build's cost already includes its pickup, and the totals count that pickup twice. The ledger keeps the raw values, so a correction can be added later without losing data.
+**Cost on a resumed run.** A `build` resumes the session of the `pickup` that planned it, and Claude Code reports a resumed session's *running total* as `total_cost_usd`. So a build's cost already includes its pickup, and the totals count that pickup twice. That overstates cost, which is left as it is: the numbers are for watching the trend, not for exact spend. The ledger keeps the raw values.
 
-Throughput and lead time to merge are in #40.
+**Merged numbers and the window.** A ticket counts as merged in the window when its merge *started* in it, but the ticket's own history is read from the whole ledger. So a ticket picked up last month and merged this week is counted this week, with its lead time and cost running from that earlier pickup, even though `--since` would hide the pickup itself.
+
+**Only the launcher's merges are seen.** The launcher writes a `merge` record when it merges (ADR 0010). A PR merged by hand, with `gh pr merge` or on GitHub, isn't in the ledger, so it isn't in throughput, lead time or the merged numbers.
 
 **The output names real repos.** Never commit it, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002). It goes to stdout only; the tests use invented `acme/*` repos.
 
