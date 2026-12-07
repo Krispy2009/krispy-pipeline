@@ -129,6 +129,23 @@ pip install pre-commit && pre-commit install   # gitleaks on every commit
 
 Never commit real project configs, client names, logs or run transcripts. See [ADR 0002](docs/decisions/0002-public-engine-private-config.md).
 
+### Sandbox review check
+
+A headless run can only use the tools in the project's `allowedTools`, so a command the agent instructions need but the list doesn't allow fails only in a real unattended run. `src/claude-commands.test.ts` checks the commands written in `claude/` against the example config. This script checks the real thing: a headless `/review-pr` run against a throwaway repo you own.
+
+```bash
+pnpm build
+node scripts/sandbox-review-check.mjs <owner/repo> <pr> <clone dir>
+```
+
+- **When:** after changing anything in `claude/`, the example `allowedTools`, or the runner's deny list.
+- **What it does:** runs `claude -p "/review-pr <pr>"` in the clone with the flags the local runner passes for a review run. It prints the verdict, whether a new verdict review landed on the PR, every refused command, and the cost. It exits 0 only when a review was posted and nothing was refused.
+- **Setup:** use a sandbox repo with a small PR that has a planted bug and links an issue with an `## Acceptance` list. The clone must ignore `.krispy/`, where the reviewer writes its payload (add it to `.git/info/exclude`); the script refuses to run otherwise.
+- **Token:** read from the `gh` keyring like the runner, passed to the run only in its environment, never printed.
+- **Never commit** the script's output or the sandbox repo's name (ADR 0002). It never runs in CI (ADR 0006).
+
+Interactive sessions write the same files under `.krispy/` in your own clone. Add `.krispy/` to that clone's `.git/info/exclude` so they don't show up as untracked.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
