@@ -7,7 +7,7 @@ import type { TicketState } from "./state.js";
  *
  * Everything it returns is untrusted data: who wrote a comment is a numeric ID, and what a comment says is text.
  * Writes are limited to what the launcher itself does: a comment and a label. Nothing here merges, closes or marks a
- * PR ready (ADR 0007, 0008 rule 4).
+ * PR ready yet. ADR 0010 adds a merge write for the launcher's own merge step (#37); agents never get one.
  */
 export interface Tracker {
   /**

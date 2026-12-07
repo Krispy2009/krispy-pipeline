@@ -14,8 +14,9 @@ import { createWorktree, originMatches, originUrl, removeWorktree, WorktreeError
  * token's owner (BYO-token mode, ADR 0003).
  *
  * Limits (rule 4): the run may use only the tools in the project's `allowedTools`, never a skip-permissions mode, and a
- * fixed deny list rules out the steps no run may take. Until a scoped token exists (#28) the token still carries the
- * human's rights, so these limits rest on the tool list, not on the token.
+ * fixed deny list rules out the steps no run may take. The token carries the human's rights and no scoped token is
+ * planned (ADR 0010, #28 closed), so these limits rest on the tool list and the deny list, not on the token. Only the
+ * launcher's own merge step merges; a run never does.
  */
 
 export class RunnerConfigError extends Error {
@@ -37,8 +38,8 @@ const API_WRITES = ["PUT", "PATCH", "DELETE"]
  * This is best effort, not a wall: a rule matches the text of a command, and the same step can be spelled many ways
  * (a different argument order, the API instead of `gh pr`, a push to the default branch by name, a delete by `:ref`:
  * a rule ending in `:*` means "prefix" in Claude Code, so that one can't be written). The real limit is the
- * project's `allowedTools`, which `validateAllowedTools` keeps narrow. Until a token without merge rights exists (#28),
- * ADR 0008 rule 4 rests on that list and on these rules together.
+ * project's `allowedTools`, which `validateAllowedTools` keeps narrow. ADR 0008 rule 4 rests on that list and on these
+ * rules together (ADR 0010: no token without merge rights is planned).
  */
 export const DENIED_TOOLS: readonly string[] = [
   "Bash(gh pr merge:*)",
