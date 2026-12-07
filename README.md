@@ -96,7 +96,7 @@ ADR 0010 relies on a ruleset on each project repo's default branch, because no t
 | Restrict deletions | on |
 | Bypass list | empty |
 
-This is what GitHub enforces whoever holds the token. The agents' own no-merge limit rests on the tool allowlist and the deny list, and the launcher's merge step checks the verdict, the checks, the threads and the round cap itself.
+GitHub enforces this for any token that can't change repo rules: direct pushes, force-pushes, deletion, and merges without a PR and green checks. In `byo-token` mode your token is an admin token, so it can still change or delete the ruleset. Closing issues, repo settings and the ruleset itself rest on the agents' tool allowlist and deny list. The launcher's merge step checks every condition in ADR 0010 itself: the verdict, the checks, the threads, the review cap, that the ticket isn't stopped and still has its label, and that the plan is approved and the issue unedited since.
 
 ## Development
 
