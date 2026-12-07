@@ -1,0 +1,266 @@
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createLedger } from "./ledger.js";
+import { computeStats, type Stats } from "./metrics.js";
+import type { RunRecord } from "./state.js";
+import { parseArgs, render, runStats, USAGE } from "./stats.js";
+
+const NOW = new Date("2026-12-07T12:00:00Z");
+const DAY = 86_400_000;
+
+let dir: string;
+let env: NodeJS.ProcessEnv;
+let ledgerFile: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "krispy-stats-"));
+  env = { XDG_STATE_HOME: dir };
+  ledgerFile = join(dir, "krispy-pipeline", "runs.json");
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+function run(command: string, issue: number, daysAgo: number, minutes: number, over: Partial<RunRecord> = {}): RunRecord {
+  const start = NOW.getTime() - daysAgo * DAY;
+  return {
+    repo: "acme/widgets",
+    issue,
+    command: command as RunRecord["command"],
+    outcome: "done",
+    commentIds: [],
+    startedAt: new Date(start).toISOString(),
+    finishedAt: new Date(start + minutes * 60_000).toISOString(),
+    ...over,
+  };
+}
+
+const LEDGER: RunRecord[] = [
+  run("pickup", 7, 3, 10, { costUsd: 0.5, numTurns: 9 }),
+  run("build", 7, 3 - 0.1, 30, { costUsd: 2 }),
+  run("review", 7, 2, 10, { costUsd: 0.4 }),
+  run("fix", 7, 2 - 0.1, 10),
+  run("review", 7, 1, 10, { costUsd: 0.3 }),
+  run("merge", 7, 1 - 0.1, 1, { headSha: "a".repeat(40), mergeCommitSha: "e".repeat(40) }),
+  run("pickup", 8, 2, 10, { outcome: "question", costUsd: 0.2 }),
+  run("pickup", 8, 1.5, 10, { costUsd: 0.2 }),
+  run("pickup", 1, 4, 10, { repo: "acme/gadgets", costUsd: 1 }),
+  // Older than the default window.
+  run("pickup", 99, 90, 10, { costUsd: 50 }),
+];
+
+async function writeLedger(runs: RunRecord[]): Promise<void> {
+  const ledger = createLedger(ledgerFile);
+  for (const record of runs) await ledger.append(record);
+}
+
+function capture(): { out: string[]; err: string[]; io: { stdout(t: string): void; stderr(t: string): void } } {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { out, err, io: { stdout: (t) => void out.push(t), stderr: (t) => void err.push(t) } };
+}
+
+describe("parseArgs", () => {
+  it("defaults to the last 30 days, as text", () => {
+    expect(parseArgs([], NOW)).toEqual({ since: new Date(NOW.getTime() - 30 * DAY), json: false });
+  });
+
+  it.each([
+    [["--since", "7d"], new Date(NOW.getTime() - 7 * DAY)],
+    [["--since=7d"], new Date(NOW.getTime() - 7 * DAY)],
+    [["--since", "2026-12-01"], new Date("2026-12-01")],
+    [["--since", "2026-12-01T06:30:00Z"], new Date("2026-12-01T06:30:00Z")],
+    [["--since", "2026-12-01T06:30:00+02:00"], new Date("2026-12-01T04:30:00Z")],
+  ])("reads %j", (argv, since) => {
+    expect(parseArgs(argv, NOW)).toEqual({ since, json: false });
+  });
+
+  it("reads --json in any position", () => {
+    expect(parseArgs(["--json", "--since", "1d"], NOW)).toMatchObject({ json: true });
+    expect(parseArgs(["--since", "1d", "--json"], NOW)).toMatchObject({ json: true });
+  });
+
+  it.each([
+    [["--since"], "needs a value"],
+    [["--since", "0d"], "can't read"],
+    [["--since", "99999d"], "can't read"],
+    [["--since", "7"], "can't read"],
+    [["--since", "yesterday"], "can't read"],
+    [["--since", "2026-12-01T06:30:00"], "can't read"],
+    [["--since", "2026-13-45"], "can't read"],
+    [["--since", "2027-01-01"], "can't read"],
+    [["--since="], "can't read"],
+    [["--verbose"], "unknown argument"],
+    [["7d"], "unknown argument"],
+  ])("refuses %j", (argv, message) => {
+    const result = parseArgs(argv, NOW);
+    expect(result).toHaveProperty("error");
+    expect((result as { error: string }).error).toContain(message);
+  });
+});
+
+describe("runStats", () => {
+  it("text output has a row for every metric, per repo and overall", async () => {
+    await writeLedger(LEDGER);
+    const { out, err, io } = capture();
+    expect(await runStats([], env, NOW, io)).toBe(0);
+    expect(err).toEqual([]);
+    const text = out.join("");
+    for (const heading of ["== All repos ==", "== acme/gadgets ==", "== acme/widgets =="]) expect(text).toContain(heading);
+    // Every block has every metric.
+    const blocks = text.split("== ").slice(1);
+    expect(blocks).toHaveLength(3);
+    for (const block of blocks) {
+      for (const label of ["tickets", "review rounds", "first-pass yield", "loop tax", "human touch rate", "human wait", "cost", "outcomes"]) {
+        expect(block, label).toContain(label);
+      }
+    }
+    expect(text).toContain("nearest-rank");
+    expect(text).toContain("queued behind other tickets");
+    expect(text).toContain("count that pickup twice");
+    // The run from 90 days ago is outside the default window, so its $50 isn't in the cost.
+    expect(text).not.toContain("$50");
+  });
+
+  it("--json has the same numbers as the text", async () => {
+    await writeLedger(LEDGER);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    expect(json.out).toHaveLength(1);
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    // The JSON is exactly what the metrics return for that ledger and window ...
+    const window = { from: new Date(NOW.getTime() - 30 * DAY), to: NOW };
+    expect(stats).toEqual(JSON.parse(JSON.stringify(computeStats(LEDGER, window))));
+    // ... and the text is a rendering of that same object.
+    expect(text.out.join("")).toBe(render(stats));
+    expect(stats.overall.tickets).toBe(3);
+    expect(Object.keys(stats.perRepo)).toEqual(["acme/gadgets", "acme/widgets"]);
+    expect(stats.overall.reviewRounds.max).toBe(2);
+    // 0.5 + 2 + 0.4 + 0.3 + 0.2 + 0.2 + 1: everything in the window that reported a cost.
+    expect(stats.overall.cost.totalUsd).toBeCloseTo(4.6);
+  });
+
+  it("--since narrows the window", async () => {
+    await writeLedger(LEDGER);
+    const { out, io } = capture();
+    await runStats(["--json", "--since", "2d"], env, NOW, io);
+    const stats = JSON.parse(out.join("")) as Stats;
+    // Only the runs from the last two days: tickets 7 and 8.
+    expect(stats.overall.tickets).toBe(2);
+    expect(Object.keys(stats.perRepo)).toEqual(["acme/widgets"]);
+  });
+
+  it("prints an empty report for a ledger that doesn't exist yet", async () => {
+    const { out, err, io } = capture();
+    expect(await runStats([], env, NOW, io)).toBe(0);
+    expect(err).toEqual([]);
+    expect(out.join("")).toContain("== All repos ==");
+    expect(out.join("")).not.toContain("NaN");
+  });
+
+  it("says how many runs it left out for having no start time", async () => {
+    const undated = run("pickup", 5, 1, 5);
+    delete undated.startedAt;
+    await mkdirLedger();
+    await writeFile(ledgerFile, JSON.stringify({ version: 1, runs: [undated, run("pickup", 6, 1, 5)] }));
+    const { out, io } = capture();
+    await runStats([], env, NOW, io);
+    expect(out.join("")).toContain("1 run with no start time left out");
+  });
+
+  it("a corrupt ledger exits 1 with its message on stderr and nothing on stdout", async () => {
+    await mkdirLedger();
+    await writeFile(ledgerFile, "{ not json");
+    const { out, err, io } = capture();
+    expect(await runStats([], env, NOW, io)).toBe(1);
+    expect(out).toEqual([]);
+    expect(err.join("")).toContain("not valid JSON");
+  });
+
+  it("bad arguments exit 2 with the usage on stderr and nothing on stdout", async () => {
+    const { out, err, io } = capture();
+    expect(await runStats(["--since", "soon"], env, NOW, io)).toBe(2);
+    expect(out).toEqual([]);
+    expect(err.join("")).toContain(USAGE);
+  });
+
+  it("never writes the ledger or anything beside it", async () => {
+    await writeLedger(LEDGER);
+    const before = await readFile(ledgerFile, "utf8");
+    await runStats([], env, NOW, capture().io);
+    await runStats(["--json"], env, NOW, capture().io);
+    expect(await readFile(ledgerFile, "utf8")).toBe(before);
+    expect(await readdir(join(dir, "krispy-pipeline"))).toEqual(["runs.json"]);
+  });
+
+  it("makes no network call and reads no token", async () => {
+    await writeLedger(LEDGER);
+    const fetchStub = vi.fn(() => Promise.reject(new Error("the network was used")));
+    vi.stubGlobal("fetch", fetchStub);
+    // A token in the environment must not be looked at: the run output can't hold it, and no one is asked for one.
+    const secret = ["ghp", "FAKE" + "1".repeat(32)].join("_");
+    try {
+      const { out, err, io } = capture();
+      expect(await runStats([], { ...env, GH_TOKEN: secret, GITHUB_TOKEN: secret }, NOW, io)).toBe(0);
+      expect(await runStats(["--json"], { ...env, GH_TOKEN: secret }, NOW, io)).toBe(0);
+      expect(fetchStub).not.toHaveBeenCalled();
+      expect(out.join("") + err.join("")).not.toContain(secret);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe("what stats.ts can reach", () => {
+  const SRC = dirname(fileURLToPath(import.meta.url));
+  const IMPORT = /(?:^|\n)\s*(?:import|export)\s[^;]*?from\s+"([^"]+)"|(?:^|\n)\s*import\s+"([^"]+)"|import\(\s*"([^"]+)"\s*\)/g;
+
+  /** Every file reachable from `entry` through relative imports, type-only ones included, and every module they name. */
+  function reachable(entry: string): { files: string[]; modules: string[] } {
+    const files: string[] = [];
+    const modules = new Set<string>();
+    const queue = [entry];
+    while (queue.length > 0) {
+      const file = queue.pop() as string;
+      if (files.includes(file)) continue;
+      files.push(file);
+      for (const match of readFileSync(file, "utf8").matchAll(IMPORT)) {
+        const specifier = match[1] ?? match[2] ?? match[3] ?? "";
+        if (specifier.startsWith(".")) queue.push(resolve(dirname(file), specifier.replace(/\.js$/, ".ts")));
+        else modules.add(specifier);
+      }
+    }
+    return { files, modules: [...modules] };
+  }
+
+  const { files, modules } = reachable(join(SRC, "stats.ts"));
+  const rel = files.map((file) => file.slice(SRC.length + 1));
+
+  it("finds the files it is supposed to (so the checks below mean something)", () => {
+    expect(rel).toEqual(expect.arrayContaining(["stats.ts", "ledger.ts", "metrics.ts", "state.ts", "runner.ts"]));
+  });
+
+  it("imports nothing that can reach the network", () => {
+    for (const file of rel) expect(file, file).not.toMatch(/^(github|trackers|runners)\/|^sources\/polling/);
+    for (const module of modules) {
+      expect(module, module).not.toMatch(/^(node:)?(http|https|http2|net|tls|dgram|dns|child_process|cluster|worker_threads)$/);
+    }
+  });
+
+  it("calls no fetch and never touches a token", () => {
+    for (const file of files) {
+      const source = readFileSync(file, "utf8");
+      // Booleans, so a failure names the file instead of printing it.
+      expect(/\bfetch\s*\(/.test(source), `${file} calls fetch`).toBe(false);
+      expect(/GH_TOKEN|GITHUB_TOKEN|getToken|TokenProvider|keyring/i.test(source), `${file} touches a token`).toBe(false);
+    }
+  });
+});
+
+async function mkdirLedger(): Promise<void> {
+  const { mkdir } = await import("node:fs/promises");
+  await mkdir(dirname(ledgerFile), { recursive: true });
+}

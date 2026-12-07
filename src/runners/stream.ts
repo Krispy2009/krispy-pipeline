@@ -35,7 +35,41 @@ const resultEvent = z.looseObject({
   is_error: z.boolean().optional(),
   result: z.string().optional(),
   session_id: z.string().optional(),
+  // Read one by one below, so a bad value drops only itself.
+  total_cost_usd: z.unknown().optional(),
+  num_turns: z.unknown().optional(),
+  usage: z.unknown().optional(),
 });
+
+/** Token counts a run reported. A count that is missing or isn't a non-negative integer is left out, never zeroed. */
+export interface StreamTokens {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+const count = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+
+const cost = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+
+/** The token counts in a `usage` object, or undefined when none of the four parse. */
+function tokensOf(usage: unknown): StreamTokens | undefined {
+  if (typeof usage !== "object" || usage === null) return undefined;
+  const raw = usage as Record<string, unknown>;
+  const tokens: StreamTokens = {};
+  const input = count(raw.input_tokens);
+  const output = count(raw.output_tokens);
+  const cacheRead = count(raw.cache_read_input_tokens);
+  const cacheWrite = count(raw.cache_creation_input_tokens);
+  if (input !== undefined) tokens.input = input;
+  if (output !== undefined) tokens.output = output;
+  if (cacheRead !== undefined) tokens.cacheRead = cacheRead;
+  if (cacheWrite !== undefined) tokens.cacheWrite = cacheWrite;
+  return Object.keys(tokens).length === 0 ? undefined : tokens;
+}
 
 const initEvent = z.looseObject({ type: z.literal("system"), subtype: z.literal("init"), session_id: z.string().optional() });
 
@@ -49,6 +83,13 @@ export interface StreamSummary {
   resultText: string;
   /** Comments and reviews the run created in the project's repo, in the order they were posted. */
   commentIds: number[];
+  /**
+   * What the final `result` event reported. Each is present only when it was there and valid: a missing value means
+   * unknown, never zero.
+   */
+  costUsd?: number;
+  numTurns?: number;
+  tokens?: StreamTokens;
 }
 
 export class StreamReader {
@@ -61,6 +102,9 @@ export class StreamReader {
   #finished = false;
   #isError = false;
   #resultText = "";
+  #costUsd: number | undefined;
+  #numTurns: number | undefined;
+  #tokens: StreamTokens | undefined;
 
   /** `repo` is `owner/name`; GitHub names are case-insensitive. */
   constructor(repo: string) {
@@ -94,6 +138,9 @@ export class StreamReader {
       isError: this.#isError,
       resultText: this.#resultText,
       commentIds: [...new Set(this.#comments)],
+      ...(this.#costUsd === undefined ? {} : { costUsd: this.#costUsd }),
+      ...(this.#numTurns === undefined ? {} : { numTurns: this.#numTurns }),
+      ...(this.#tokens === undefined ? {} : { tokens: this.#tokens }),
     };
   }
 
@@ -116,6 +163,10 @@ export class StreamReader {
       this.#finished = true;
       this.#isError = result.data.is_error === true;
       this.#resultText = result.data.result ?? "";
+      // A later result replaces an earlier one whole, so a value the new event lacks isn't kept from the old.
+      this.#costUsd = cost(result.data.total_cost_usd);
+      this.#numTurns = count(result.data.num_turns);
+      this.#tokens = tokensOf(result.data.usage);
       if (result.data.session_id !== undefined && result.data.session_id !== "") this.#sessionId = result.data.session_id;
       return;
     }

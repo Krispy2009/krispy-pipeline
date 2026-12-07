@@ -184,6 +184,10 @@ export class LocalRunner implements Runner {
         sessionId: summary?.sessionId ?? null,
         commentIds: summary?.commentIds ?? [],
         durationMs: Math.max(0, Math.round(now() - started)),
+        // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
+        ...(summary?.costUsd === undefined ? {} : { costUsd: summary.costUsd }),
+        ...(summary?.numTurns === undefined ? {} : { numTurns: summary.numTurns }),
+        ...(summary?.tokens === undefined ? {} : { tokens: summary.tokens }),
       });
 
     if (signal.aborted) return finish("cancelled");

@@ -160,6 +160,33 @@ describe("launcher", () => {
     expect(r.runner.peak).toBe(1);
   });
 
+  it("a finished run's cost is in the ledger", async () => {
+    const r = await rig();
+    const tokens = { input: 10, output: 20, cacheRead: 300, cacheWrite: 4 };
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001], costUsd: 0.31, numTurns: 8, tokens });
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", costUsd: 0.31, numTurns: 8, tokens }));
+  });
+
+  it("a result without cost writes a record without it, not a zero", async () => {
+    const r = await rig();
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    expect(r.ledger.runs[0]?.command).toBe("pickup");
+    for (const key of ["costUsd", "numTurns", "tokens"]) expect(r.ledger.runs[0]).not.toHaveProperty(key);
+  });
+
+  it("a runner that throws leaves a record with no cost", async () => {
+    const r = await rig();
+    r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", outcome: "failed" }));
+    expect(r.ledger.runs[0]).not.toHaveProperty("costUsd");
+  });
+
   it("a finished run is in the ledger and the next decision sees it", async () => {
     const r = await rig();
     r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001], sessionId: "sess-1" });

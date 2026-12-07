@@ -163,6 +163,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
       ...(writtenFrom === undefined ? {} : { bodyHash: writtenFrom }),
+      // What the run reported about its cost, only when it reported it: absent means unknown, never zero (#39).
+      ...(result?.costUsd === undefined ? {} : { costUsd: result.costUsd }),
+      ...(result?.numTurns === undefined ? {} : { numTurns: result.numTurns }),
+      ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
     await ledger.append(record);
     log.info(`run finished: ${command} ${outcome}`, { repo, issue, comments: record.commentIds.length, ms: result?.durationMs });

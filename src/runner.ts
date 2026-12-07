@@ -43,6 +43,20 @@ export const RunResult = z.strictObject({
   /** Comments and reviews the run created. The ledger trusts a verdict or a plan only if its ID is here (ADR 0003). */
   commentIds: z.array(z.number().int().positive()),
   durationMs: z.number().int().nonnegative(),
+  /**
+   * What the run reported about its own cost (#39). Each is present only when the run reported a valid value; absent
+   * means unknown, never zero. A run that was stopped or crashed before its final result has none.
+   */
+  costUsd: z.number().finite().nonnegative().optional(),
+  numTurns: z.number().int().nonnegative().optional(),
+  tokens: z
+    .strictObject({
+      input: z.number().int().nonnegative().optional(),
+      output: z.number().int().nonnegative().optional(),
+      cacheRead: z.number().int().nonnegative().optional(),
+      cacheWrite: z.number().int().nonnegative().optional(),
+    })
+    .optional(),
 });
 export type RunResult = z.output<typeof RunResult>;
 

@@ -14,7 +14,8 @@
     "lint": "eslint .",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
-    "start": "pnpm build && node dist/main.js"
+    "start": "pnpm build && node dist/main.js",
+    "stats": "tsc -p tsconfig.build.json && node dist/stats.js"
   },
   "dependencies": {
     "yaml": "^2.9.1",
