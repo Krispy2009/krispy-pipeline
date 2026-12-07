@@ -14,8 +14,13 @@ import type { RunOutcome, RunRecord } from "./state.js";
  * - A **human-touch run** is one that put the ticket in a person's hands: a `question` outcome, any `handback`, or a
  *   `merge` that failed (a refused merge hands the PR back, ADR 0010).
  *
+ * - A ticket is **merged in the window** when it has a `merge` run that went through (`done`) and started in the window
+ *   (#40). Only merges the launcher made are in the ledger; a PR merged by hand is invisible here. Everything about a
+ *   merged ticket (its first pickup, its cost, its reviews) is read from the whole ledger up to its merge, so a ticket
+ *   planned before the window and merged inside it is counted, timed from that earlier pickup.
+ *
  * Commands are matched by name and anything else passes through (to the outcomes table, nothing more), so a command
- * added later never breaks this and #40 can add merge metrics as one more function over the same input.
+ * added later never breaks this.
  */
 
 const HOUR_MS = 3_600_000;
@@ -55,6 +60,28 @@ export interface Metrics {
     unknownCostRuns: number;
     perTicket: { ticket: string; usd: number }[];
   };
+  /** Tickets whose merge went through in the window (#40), judged over each ticket's history up to that merge. */
+  merged: {
+    /** Throughput: tickets merged in the window. A ticket merged twice counts once. */
+    tickets: number;
+    /** Hours from a ticket's earliest `pickup` (any outcome) or `build` before the merge, to the merge. */
+    leadTime: { fromPickup: LeadTime; fromBuild: LeadTime };
+    /**
+     * What the merged tickets' runs cost, up to each merge. It keeps #39's double count of a resumed session, so it is
+     * for trends. `ticketsWithCost` is the merged tickets with at least one run that reported a cost.
+     */
+    cost: { totalUsd: number; meanPerTicketUsd: number | null; ticketsWithCost: number; unknownCostRuns: number };
+    /** As `firstPassYield`, over merged tickets. One with no `review` run is `unreviewed`, left out of the rate. */
+    firstPassYield: { reviewed: number; clean: number; unreviewed: number; rate: number | null };
+  };
+}
+
+/** `missing` merged tickets have no such run on record and are left out of `n` and the percentiles. */
+export interface LeadTime {
+  n: number;
+  missing: number;
+  p50Hours: number | null;
+  p90Hours: number | null;
 }
 
 export interface TicketLoopTax {
@@ -138,6 +165,7 @@ function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[]): M
     humanWait: humanWait(runs, ledger),
     outcomes: outcomes(runs),
     cost: cost(runs),
+    merged: merged(runs, ledger),
   };
 }
 
@@ -155,16 +183,23 @@ function reviewRounds(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Metr
   };
 }
 
+/** Whether a ticket's runs have no `fix` after the first `review`; `undefined` when it has no `review` run. */
+function cleanAfterFirstReview(runs: readonly RunRecord[]): boolean | undefined {
+  const firstReview = Math.min(
+    ...runs.filter((run) => run.command === "review").map((run) => startOf(run) ?? Number.POSITIVE_INFINITY),
+  );
+  if (firstReview === Number.POSITIVE_INFINITY) return undefined;
+  return !runs.some((run) => run.command === "fix" && (startOf(run) ?? 0) > firstReview);
+}
+
 function firstPassYield(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Metrics["firstPassYield"] {
   let reviewed = 0;
   let clean = 0;
   for (const runs of byTicket.values()) {
-    const firstReview = Math.min(
-      ...runs.filter((run) => run.command === "review").map((run) => startOf(run) ?? Number.POSITIVE_INFINITY),
-    );
-    if (firstReview === Number.POSITIVE_INFINITY) continue;
+    const result = cleanAfterFirstReview(runs);
+    if (result === undefined) continue;
     reviewed++;
-    if (!runs.some((run) => run.command === "fix" && (startOf(run) ?? 0) > firstReview)) clean++;
+    if (result) clean++;
   }
   return { reviewed, clean, rate: ratio(clean, reviewed) };
 }
@@ -242,5 +277,67 @@ function cost(runs: readonly RunRecord[]): Metrics["cost"] {
     knownRuns: known.length,
     unknownCostRuns: runs.filter((run) => isClaudeRun(run) && run.costUsd === undefined).length,
     perTicket: [...perTicket].map(([ticket, usd]) => ({ ticket, usd })).sort((a, b) => b.usd - a.usd || a.ticket.localeCompare(b.ticket)),
+  };
+}
+
+/**
+ * `runs` are in the window and say which tickets merged in it; `ledger` is everything, because a merged ticket's
+ * pickup, build, cost and reviews may be from before the window. Only runs that started at or before the ticket's
+ * (first) merge in the window count for it, so a re-plan or a later fix on a merged ticket's issue is not part of it.
+ */
+function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metrics["merged"] {
+  const mergedAt = new Map<string, number>();
+  for (const run of runs) {
+    const at = startOf(run);
+    if (run.command !== "merge" || run.outcome !== "done" || at === undefined) continue;
+    const ticket = ticketOf(run);
+    const first = mergedAt.get(ticket);
+    if (first === undefined || at < first) mergedAt.set(ticket, at);
+  }
+
+  const history = groupBy(ledger, ticketOf);
+  const fromPickup: number[] = [];
+  const fromBuild: number[] = [];
+  let costUsd = 0;
+  let ticketsWithCost = 0;
+  let unknownCostRuns = 0;
+  let reviewed = 0;
+  let clean = 0;
+  let unreviewed = 0;
+  for (const [ticket, mergeMs] of mergedAt) {
+    const upToMerge = (history.get(ticket) ?? []).filter((run) => (startOf(run) ?? Number.POSITIVE_INFINITY) <= mergeMs);
+    const earliest = (command: string): number | undefined => {
+      const starts = upToMerge.filter((run) => run.command === command).map((run) => startOf(run) ?? Number.POSITIVE_INFINITY);
+      return starts.length === 0 ? undefined : Math.min(...starts);
+    };
+    const pickup = earliest("pickup");
+    const build = earliest("build");
+    if (pickup !== undefined) fromPickup.push(Math.max(0, mergeMs - pickup) / HOUR_MS);
+    if (build !== undefined) fromBuild.push(Math.max(0, mergeMs - build) / HOUR_MS);
+
+    const known = upToMerge.filter((run) => run.costUsd !== undefined);
+    if (known.length > 0) ticketsWithCost++;
+    costUsd += sum(known.map((run) => run.costUsd ?? 0));
+    unknownCostRuns += upToMerge.filter((run) => isClaudeRun(run) && run.costUsd === undefined).length;
+
+    const result = cleanAfterFirstReview(upToMerge);
+    if (result === undefined) unreviewed++;
+    else {
+      reviewed++;
+      if (result) clean++;
+    }
+  }
+
+  const leadTime = (hoursList: readonly number[]): LeadTime => ({
+    n: hoursList.length,
+    missing: mergedAt.size - hoursList.length,
+    p50Hours: percentile(hoursList, 0.5),
+    p90Hours: percentile(hoursList, 0.9),
+  });
+  return {
+    tickets: mergedAt.size,
+    leadTime: { fromPickup: leadTime(fromPickup), fromBuild: leadTime(fromBuild) },
+    cost: { totalUsd: costUsd, meanPerTicketUsd: ticketsWithCost === 0 ? null : costUsd / ticketsWithCost, ticketsWithCost, unknownCostRuns },
+    firstPassYield: { reviewed, clean, unreviewed, rate: ratio(clean, reviewed) },
   };
 }
