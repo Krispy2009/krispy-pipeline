@@ -915,6 +915,48 @@ const mergeRows: Row[] = [
 /** ADR 0010: a /stop or a removed label stops any further step, not only the merge. */
 const stopRows: Row[] = [
   {
+    name: "a /stop after the plan blocks its /approve → ignore",
+    event: commentEvent(601),
+    state: planned([comment(600, "/stop"), comment(601, "/approve")]),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "an /approve on a ticket without its label → ignore",
+    event: commentEvent(601),
+    state: planned([comment(601, "/approve")], { labels: [] }),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("label") },
+  },
+  {
+    name: "a /stop before the latest plan doesn't block its /approve (a relabel restarts the ticket) → build",
+    event: commentEvent(601),
+    state: ticket({ comments: [comment(499, "/stop"), planComment(500, PLAN1), comment(601, "/approve")] }),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 601 },
+  },
+  {
+    name: "a /stop from an ID that isn't allowlisted doesn't block /approve → build",
+    event: commentEvent(601),
+    state: planned([comment(600, "/stop", STRANGER), comment(601, "/approve")]),
+    history: planLedger,
+    expected: { action: "build" },
+  },
+  {
+    name: "a /stop after the plan blocks a /changes → ignore",
+    event: commentEvent(601, { body: "/changes" }),
+    state: planned([comment(600, "/stop"), comment(601, "/changes")]),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "a /changes on a ticket without its label → ignore",
+    event: commentEvent(601, { body: "/changes" }),
+    state: planned([comment(601, "/changes")], { labels: [] }),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("label") },
+  },
+  {
     name: "/stop itself starts nothing → ignore",
     event: commentEvent(502, { body: "/stop" }),
     state: approvedPr({}, withComments(comment(502, "/stop"))),

@@ -33,7 +33,7 @@ Two facts about GitHub shape the answer:
 
 ## What exists today
 
-#37 built the merge step. `decide()` returns `merge` only when every condition above holds, and the launcher checks them again on a fresh read before merging. `/stop`, a removed label, review threads and an issue edited since the plan are all read. The `agent:ready` label is gone. A `ready` record in an old ledger still loads, and the head it names stays with the human.
+#37 built the merge step. `decide()` returns `merge` only when every condition above holds, and the launcher checks them again on a fresh read before merging. `/stop` and a removed label block every later step (a build from `/approve`, a new plan from `/changes`, and review, fix and merge), and a relabel starts a new plan. Review threads and an issue edited since the plan are read too. The `agent:ready` label is gone. A `ready` record in an old ledger still loads, and the head it names stays with the human.
 
 ## Consequences
 

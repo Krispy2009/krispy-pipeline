@@ -194,7 +194,7 @@ function onComment(
   if (command === undefined) return ignore("the comment holds no command");
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
-  // Nothing to start: `stopped()` reads the /stop wherever a later step is decided (ADR 0010).
+  // Nothing to start: `haltReason()` reads the /stop wherever a later step is decided (ADR 0010).
   if (command.name === "stop") return ignore("/stop: no further step starts on this ticket");
   return ignore(`/${command.name} isn't handled yet`);
 }
@@ -216,6 +216,8 @@ function onApprove(
     .slice(plan.index + 1)
     .some((later) => isHumanCommand(later, launcher, config) && parseCommand(later.body)?.name === "changes");
   if (revising) return ignore("changes were requested on the latest plan, so it needs revising first");
+  const halted = haltReason(state, runs, config, plan.index);
+  if (halted !== undefined) return ignore(halted);
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
   if (runs.some((run) => run.command === "build" && run.planId === plan.id && run.outcome === "done")) {
     return ignore(`plan ${plan.id} was already built`);
@@ -233,6 +235,8 @@ function onChanges(
   const plan = latestPlan(state, runs);
   if (plan === undefined) return ignore("there's no plan to change");
   if (index < plan.index) return ignore("the request was posted before the latest plan");
+  const halted = haltReason(state, runs, config, plan.index);
+  if (halted !== undefined) return ignore(halted);
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
   return pickupOrHandback(state, runs, config, comment.id);
 }
@@ -372,20 +376,31 @@ function latestBuild(runs: readonly RunRecord[]): RunRecord | undefined {
 }
 
 /**
- * Why no further step may start (ADR 0010, Stopping), or `undefined`. The ticket is stopped by a person's `/stop` posted
- * after the `/approve` the latest build ran on (with no build on record, by any `/stop`), or by its trigger label
- * being gone.
+ * Why no further step may start (ADR 0010, Stopping), or `undefined`. The ticket is stopped by its trigger label being
+ * gone, or by a person's `/stop` posted after comment index `after`. For a PR step (`review`, `fix`, `merge`) that is
+ * the `/approve` the latest build ran on (with no build on record, any `/stop` counts); for a plan step (`build` on
+ * `/approve`, `pickup` on `/changes`) it is the latest plan. Adding the label again starts a new plan, which a `/stop`
+ * before it doesn't block: that is how a stopped ticket is restarted.
  */
-function haltReason(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): string | undefined {
+function haltReason(
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  after: number = approvalIndex(state, runs),
+): string | undefined {
   const wanted = config.triggerLabel.toLowerCase();
   if (!state.labels.some((label) => label.toLowerCase() === wanted)) return "the trigger label is no longer on the issue";
   const launcher = postedByLauncher(runs);
-  const approval = latestBuild(runs)?.triggerCommentId;
-  const from = approval === undefined ? -1 : state.comments.findIndex((comment) => comment.id === approval);
   const stop = state.comments
-    .slice(from + 1)
+    .slice(after + 1)
     .some((comment) => isHumanCommand(comment, launcher, config) && parseCommand(comment.body)?.name === "stop");
   return stop ? "the ticket was stopped with /stop" : undefined;
+}
+
+/** Where the `/approve` the latest build ran on sits in the comments, or -1 when there's no build or it's gone. */
+function approvalIndex(state: TicketState, runs: readonly RunRecord[]): number {
+  const approval = latestBuild(runs)?.triggerCommentId;
+  return approval === undefined ? -1 : state.comments.findIndex((comment) => comment.id === approval);
 }
 
 /** Condition 6, as the reason it fails, or `undefined` when it holds. */

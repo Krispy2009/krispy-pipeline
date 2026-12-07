@@ -319,24 +319,27 @@ describe("launcher", () => {
       expect(r.tracker.writes).toEqual(["merge"]);
     });
 
-    it("two decisions for the same head at once merge once", async () => {
+    it("a review's follow-up and an event deciding merge at the same time merge once", async () => {
       const r = await rig();
       r.tracker.states.set(7, approved());
       r.ledger.runs.push(
         { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
         { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
-        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
       );
+      r.runner.replies.set("review", { commentIds: [6001] });
       const held = gate();
       r.tracker.onMerge = () => held.promise;
-      // A run's follow-up and an event are handled on different paths; two events stand in for them here.
-      const first = r.launcher.handle(checksEvent(1));
-      for (let i = 0; i < 5; i++) await new Promise<void>((resolve) => setImmediate(resolve));
-      const second = r.launcher.handle(checksEvent(2));
+      // The review run's follow-up (on the queue) decides `merge` and is held inside the merge.
+      await r.sources[0]?.emit(headEvent());
+      for (let i = 0; i < 50 && r.tracker.merges.length === 0; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(r.tracker.merges).toHaveLength(1);
+      // Meanwhile an event (on the event chain) sees no merge in the ledger yet and decides `merge` too.
+      await r.sources[0]?.emit(checksEvent(1));
       held.open();
-      await Promise.all([first, second]);
       await settle(r.launcher);
       expect(r.tracker.merges).toHaveLength(1);
+      expect(r.ledger.runs.filter((run) => run.command === "merge")).toEqual([expect.objectContaining({ outcome: "done" })]);
+      expect(r.logs.some((line) => line.includes("a merge of this head is already in progress"))).toBe(true);
     });
 
     it("a refused merge comments once, is recorded as failed, and is never retried", async () => {
