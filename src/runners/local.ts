@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
-import { promptFor, RunResult, type RunRequest, type Runner } from "../runner.js";
+import { promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
 import { StreamReader, type StreamSummary } from "./stream.js";
 import { createWorktree, originMatches, originUrl, removeWorktree, WorktreeError } from "./worktree.js";
 
@@ -70,6 +70,21 @@ export const DENIED_TOOLS: readonly string[] = [
   "Bash(printenv:*)",
 ];
 
+/**
+ * Steps only a `review` run may take (#41): the reviewer resolves the review threads it has confirmed are done, and
+ * ADR 0010 merges only when none is left unresolved. Every other command, including one added later, is denied them.
+ *
+ * Best effort in the same way as `DENIED_TOOLS`: the rule matches the command text, so a query read from a file
+ * (`--input`, `-F query=@file`) isn't caught. Resolving a thread alone still can't make a PR mergeable: the merge also
+ * needs an approval that a launcher `review` run posted (ADR 0003, ledger trust).
+ */
+export const REVIEW_ONLY_TOOLS: readonly string[] = ["Bash(gh api *resolveReviewThread*)"];
+
+/** The deny list for one command's run. Any runner (ADR 0008 rule 4) must deny this list, not `DENIED_TOOLS` alone. */
+export function deniedToolsFor(command: RunnerCommand): readonly string[] {
+  return command === "review" ? DENIED_TOOLS : [...DENIED_TOOLS, ...REVIEW_ONLY_TOOLS];
+}
+
 /** Commands that run another command or any code, or send data anywhere, so allowing one allows everything. */
 const RUNS_ANYTHING = new Set([
   "sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "env", "sudo", "su", "doas", "xargs", "eval", "exec", "nohup",
@@ -90,7 +105,7 @@ const TOOL_RULE = /^([A-Za-z_][\w.:-]*)(?:\(([\s\S]*)\))?$/;
  * Throws `RunnerConfigError` unless `tools` is a usable allowlist: not empty, every rule well formed and not starting
  * with `-` (it would be read as a flag), no bare `Bash`, no wildcard `Bash` rule, no command that runs any code or
  * sends data anywhere, no bare `git` or package manager, no `git fetch`, `pull` or `push` that doesn't name `origin`
- * (an option or another remote can run a command), and nothing the deny list rules out.
+ * (an option or another remote can run a command), and nothing the deny list or the review-only list rules out.
  */
 export function validateAllowedTools(tools: readonly string[]): void {
   if (tools.length === 0) throw new RunnerConfigError("allowedTools is empty: a run needs an explicit tool list");
@@ -99,6 +114,8 @@ export function validateAllowedTools(tools: readonly string[]): void {
     const match = TOOL_RULE.exec(rule);
     if (match?.[1] === undefined) throw new RunnerConfigError(`allowedTools has a malformed rule: ${JSON.stringify(rule)}`);
     if (DENIED_TOOLS.includes(rule)) throw new RunnerConfigError(`allowedTools allows a step that is always denied: ${rule}`);
+    // The allowlist is per project, not per command, so it can't grant a review-only step.
+    if (REVIEW_ONLY_TOOLS.includes(rule)) throw new RunnerConfigError(`allowedTools allows a step only review runs may take: ${rule}`);
     if (match[1].toLowerCase() !== "bash") continue;
     const specifier = match[2]?.trim();
     if (specifier === undefined || specifier === "") throw new RunnerConfigError(`allowedTools has a wildcard Bash rule: ${rule}`);
@@ -211,7 +228,7 @@ export class LocalRunner implements Runner {
       "none",
       ...(request.resumeSessionId === undefined ? [] : ["--resume", request.resumeSessionId]),
       "--disallowedTools",
-      ...DENIED_TOOLS,
+      ...deniedToolsFor(request.command),
       "--allowedTools",
       ...project.allowedTools.map((rule) => rule.trim()),
     ];

@@ -7,7 +7,15 @@ import { projectSchema, type Project } from "../config.js";
 import type { TokenProvider } from "../github/token.js";
 import type { RunRequest } from "../runner.js";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
-import { DENIED_TOOLS, LocalRunner, RunnerConfigError, validateAllowedTools, type LocalRunnerOptions } from "./local.js";
+import {
+  deniedToolsFor,
+  DENIED_TOOLS,
+  LocalRunner,
+  REVIEW_ONLY_TOOLS,
+  RunnerConfigError,
+  validateAllowedTools,
+  type LocalRunnerOptions,
+} from "./local.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
@@ -449,7 +457,17 @@ describe("LocalRunner", () => {
       expect(argv.slice(at + 1)).toEqual(ALLOWED);
       expect(argv.join(" ")).not.toMatch(/dangerously|bypassPermissions|skip-permissions/);
       const denied = argv.indexOf("--disallowedTools");
-      expect(argv.slice(denied + 1, at)).toEqual([...DENIED_TOOLS]);
+      expect(argv.slice(denied + 1, at)).toEqual([...deniedToolsFor("pickup")]);
+    });
+
+    it("denies resolving review threads to every run but a review", async () => {
+      const deniedList = (argv: string[]): string[] => argv.slice(argv.indexOf("--disallowedTools") + 1, argv.indexOf("--allowedTools"));
+      scenario({ events: [init, result("Reviewed.\n<!-- krispy:verdict=approve sha=" + "a".repeat(40) + " -->")] });
+      await runner().run(review(), never);
+      expect(deniedList(seen().argv)).toEqual([...DENIED_TOOLS]);
+      scenario({ events: [init, result("Fixed.")] });
+      await runner().run(fix(), never);
+      expect(deniedList(seen().argv)).toEqual([...DENIED_TOOLS, ...REVIEW_ONLY_TOOLS]);
     });
 
     it.each([
@@ -480,6 +498,7 @@ describe("LocalRunner", () => {
       ["a git clone", ["Bash(git clone:*)"]],
       ["a flag", ["--dangerously-skip-permissions"]],
       ["a denied step", ["Bash(gh pr merge:*)"]],
+      ["a review-only step", ["Bash(gh api *resolveReviewThread*)"]],
       ["a blank rule", ["Read", "  "]],
     ])("refuses to start with %s, before anything is created", async (_name, allowedTools) => {
       await expect(runner().run(pickup({ project: project({ allowedTools }) }), never)).rejects.toThrow(RunnerConfigError);
@@ -529,8 +548,8 @@ describe("LocalRunner", () => {
 
   describe("the deny list", () => {
     /** A minimal reading of Claude Code's `Bash(prefix:*)` and `Bash(a *b* c)` rules: enough to pin what we mean. */
-    const denies = (command: string): boolean =>
-      DENIED_TOOLS.some((rule) => {
+    const denies = (command: string, list: readonly string[] = DENIED_TOOLS): boolean =>
+      list.some((rule) => {
         const inner = /^Bash\((.*)\)$/.exec(rule)?.[1];
         if (inner === undefined) return false;
         if (inner.endsWith(":*")) return command === inner.slice(0, -2) || command.startsWith(`${inner.slice(0, -2)} `);
@@ -575,6 +594,23 @@ describe("LocalRunner", () => {
       "git push origin krispy/13-local-runner",
     ])("lets the commands' own steps through: %s", (command) => {
       expect(denies(command), command).toBe(false);
+    });
+
+    /** The reviewer's own resolve command, read from the agent file so the test follows it. */
+    const reviewerResolve = (): string => {
+      const text = readFileSync(new URL("../../claude/agents/pr-reviewer.md", import.meta.url), "utf8");
+      const line = text.split("\n").find((l) => l.startsWith("gh api graphql") && l.includes("resolveReviewThread"));
+      if (line === undefined) throw new Error("pr-reviewer.md has no one-line resolveReviewThread command");
+      return line.trim();
+    };
+    const inlineResolve = "gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"PRRT_x\"}) { clientMutationId } }'";
+
+    it.each(["pickup", "build", "fix"] as const)("denies resolving a thread to a %s run", (command) => {
+      for (const attempt of [reviewerResolve(), inlineResolve]) expect(denies(attempt, deniedToolsFor(command)), attempt).toBe(true);
+    });
+
+    it("lets a review run resolve a thread", () => {
+      for (const attempt of [reviewerResolve(), inlineResolve]) expect(denies(attempt, deniedToolsFor("review")), attempt).toBe(false);
     });
   });
 
