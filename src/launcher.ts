@@ -16,8 +16,8 @@ import type { Tracker } from "./tracker.js";
  * interfaces; `main.ts` chooses the implementations.
  *
  * An event is a doorbell, not the truth: nothing here reads an event's payload except to find the ticket it is about.
- * Nothing here merges, closes an issue or marks a PR ready. `ready` posts a comment and a label asking the human to
- * review (ADR 0007, 0008 rule 4).
+ * Nothing here merges, closes an issue or marks a PR ready yet. `ready` posts a comment and a label asking the human to
+ * review. ADR 0010 replaces that with a merge step in this file (#37); until it lands, this is how a ticket ends.
  */
 
 /** The label `ready` adds to the PR. GitHub won't let the PR's author, who is the human in BYO-token mode, be asked to review it. */

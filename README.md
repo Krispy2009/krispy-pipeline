@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Krispy2009/krispy-pipeline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Krispy2009/krispy-pipeline/actions/workflows/ci.yml)
 
-An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a builder bot plans it, and you approve the plan. The builder then builds it, a reviewer bot grades the PR against the issue's acceptance criteria, and the two loop until it's clean. You merge.
+An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a builder bot plans it, and you approve the plan. The builder then builds it, a reviewer bot grades the PR against the issue's acceptance criteria, and the two loop until it's clean. The launcher then merges the PR ([ADR 0010](docs/decisions/0010-launcher-merges.md); the merge step is #37, so until it ships you merge).
 
 > **Status:** early. This repo holds the interactive Claude Code commands (`claude/`) and the launcher (`src/`) that runs them for you: it polls GitHub, decides the next step and runs Claude. The two GitHub Apps are not built yet, so the launcher runs in single-identity mode (`auth: byo-token`), posting as you.
 
@@ -12,8 +12,8 @@ An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a 
 issue + label agent:build
   → ticket check → plan comment → you: /approve
   → build, checks, draft PR
-  → reviewer pass ⇄ builder fixes   (max 10 rounds)
-  → ready for review → you merge
+  → reviewer pass ⇄ builder fixes   (max 3 reviews)
+  → approved + checks green → launcher merges   (after #37; today: ready for review, you merge)
 ```
 
 - **Polling, not webhooks.** A launcher on your workstation polls the repos it's installed on. Nothing connects in.
@@ -44,7 +44,7 @@ Copy `.github/ISSUE_TEMPLATE/agent-task.md` into a repo to give its issues the c
 
 ## Run the launcher
 
-The launcher polls the repos in your project configs and carries each labelled ticket from plan to "ready for your review". It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring, and it never merges.
+The launcher polls the repos in your project configs and carries each labelled ticket from plan to "ready for your review". It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Today it never merges; after #37 its own merge step will (ADR 0010), and agent runs still never do.
 
 **Set up once**
 
@@ -80,8 +80,23 @@ loginctl enable-linger "$USER"                              # keep it running wh
 - **Logs** go to journald through one redaction helper that masks GitHub tokens and bearer headers. Errors carry priority 3, so `journalctl -p err` shows them. A line starting `LOST DOORBELL` means the launcher gave up on one event after retrying; nothing rings again for it until something else happens on that ticket, so look at the ticket.
 - **Stopping cancels the run in flight.** It's recorded as `cancelled`, and its `/approve` isn't used up. Nothing re-rings the doorbell after a restart, so post or edit the `/approve` again to restart that build.
 - **Keyring under systemd.** `gh auth token` needs your session's Secret Service keyring to be unlocked. If runs fail with "could not get a GitHub token", that is why: log in to a desktop session or unlock the keyring, then restart the service and post or edit the `/approve` again. The failed attempt doesn't use up the comment, but nothing re-rings the doorbell by itself.
-- **Ready for review.** When the reviewer approves and the checks are green, the launcher comments on the PR and adds the label `agent:ready`. GitHub doesn't let a PR's author be asked to review it, and in this mode that's you. You merge.
+- **Ready for review.** When the reviewer approves and the checks are green, the launcher comments on the PR and adds the label `agent:ready`. GitHub doesn't let a PR's author be asked to review it, and in this mode that's you. You merge. This goes away with #37: the launcher merges instead and the `agent:ready` label is retired (ADR 0010).
 - **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist.
+
+## Default-branch ruleset
+
+ADR 0010 relies on a ruleset on each project repo's default branch, because no token can push a branch without being able to merge. Create it under Settings → Rules → Rulesets (target: the default branch):
+
+| Setting | Value |
+|---|---|
+| Require a pull request before merging | on |
+| Required approving reviews | **0**. GitHub won't let a PR's author approve it, and in `byo-token` mode that is you |
+| Require status checks to pass | on, with the project's CI job names |
+| Block force pushes | on |
+| Restrict deletions | on |
+| Bypass list | empty |
+
+GitHub enforces this for any token that can't change repo rules: direct pushes, force-pushes, deletion, and merges without a PR and green checks. In `byo-token` mode your token is an admin token, so it can still change or delete the ruleset. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the agents' tool allowlist and deny list, as they did. The launcher's merge step checks every condition in ADR 0010 itself: the verdict, the checks, the threads, the review cap, that the ticket isn't stopped and still has its label, and that the plan is approved and the issue unedited since.
 
 ## Development
 

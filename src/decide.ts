@@ -12,8 +12,8 @@ import type { History, PrState, RunCommand, RunOutcome, RunRecord, TicketState }
  * which commit is the head, whether a verdict counts) runs against `state`, never the event's payload. Commands count
  * by numeric user ID, verdicts by the run ledger, and each command comment counts once (ADR 0003).
  *
- * `ready` means "request the human's review" (ADR 0007, 0008 rule 4). Nothing here, and nothing a caller does with a
- * `Decision`, marks a PR ready or merges it.
+ * `ready` means "request the human's review". Nothing here, and nothing a caller does with a `Decision`, marks a PR
+ * ready or merges it yet. ADR 0010 makes the launcher merge an approved, green PR instead; #37 replaces `ready` with that.
  */
 
 export type Action = "pickup" | "build" | "review" | "fix" | "ready" | "handback" | "ignore";

@@ -1,6 +1,6 @@
 # 0009 — Three agent reviews per PR, follow-ups review only the new diff
 
-**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3.
+**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap.
 
 ## Context
 

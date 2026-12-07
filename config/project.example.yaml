@@ -11,7 +11,7 @@ decisions: docs/decisions/
 # What a headless run may use. Name subcommands: a bare `git`, `pnpm`, `npm`, `yarn`, `node`, `python`, `sh` or `curl`
 # rule lets the run execute anything with the GitHub token in its environment, and the runner refuses it. `gh api` is
 # wide too: it can call any endpoint the token can, so a run is held back from merging or closing only by the runner's
-# deny list, which is best effort, until a token without merge rights exists.
+# deny list, which is best effort (ADR 0010: only the launcher's own merge step merges; a run never does).
 allowedTools:
   - Read
   - Grep
