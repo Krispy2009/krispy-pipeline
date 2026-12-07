@@ -66,3 +66,18 @@ export class GitHubResponseError extends GitHubApiError {
     return new GitHubResponseError(`unexpected response shape (${fields.join("; ")})`, request, status);
   }
 }
+
+/**
+ * GitHub answered a GraphQL request with HTTP 200 and an `errors` list, so the data can't be trusted whole. Only the
+ * errors' `type` codes are kept (stripped and shortened), never their messages, which can echo anything.
+ */
+export class GitHubGraphQLError extends GitHubApiError {
+  override name = "GitHubGraphQLError";
+  readonly types: readonly string[];
+
+  constructor(request: RequestInfo, types: readonly string[]) {
+    const safe = types.map((type) => stripControl(type).slice(0, 40));
+    super(`GraphQL errors (${safe.length === 0 ? "unknown" : safe.join(", ")})`, request, 200);
+    this.types = safe;
+  }
+}
