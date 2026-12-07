@@ -88,6 +88,38 @@ loginctl enable-linger "$USER"                              # keep it running wh
 - **Stopping a ticket.** Comment `/stop` on the issue, or remove the trigger label. No further step starts on it: no build from an `/approve`, no new plan from `/changes`, and no review, fix or merge. A run already in flight finishes. Only a `/stop` from an allowlisted ID counts, and only one posted after the latest plan (for `/approve` and `/changes`) or after the `/approve` the build ran on (for the PR steps). To restart a stopped ticket that has no open PR, add the trigger label again: that starts a new plan, and the old `/stop` sits before it. A stopped ticket with an open PR is yours to finish. Undoing a merge is a normal revert PR.
 - **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist.
 
+## Metrics
+
+`pnpm stats` turns the run ledger (`runs.json`) into numbers, so you can tell whether the pipeline is getting better. It reads only that file: no GitHub calls, no token, and it never changes the ledger.
+
+```bash
+pnpm stats                          # the last 30 days, as text
+pnpm stats --since 7d               # the last 7 days
+pnpm stats --since 2026-12-01       # since a date (or a date and time with a zone, e.g. 2026-12-01T06:00:00Z)
+pnpm -s stats --json                # the same data as JSON; -s keeps pnpm's banner out of a pipe
+```
+
+It prints one block for all repos and one per repo. A run counts for a window when it **started** in it. A ticket is `repo#issue`.
+
+| Metric | Means |
+|---|---|
+| tickets | Tickets with at least one run in the window. |
+| review rounds | `review` runs per ticket that has one (every outcome counts): mean, max, and how many tickets had each count. |
+| first-pass yield | Of the tickets that reached review, the share with no `fix` run after their first `review`. |
+| loop tax | Time in `review` and `fix` runs ÷ time in all Claude runs (those with both a start and an end). Overall, and for the worst 5 tickets in the text (every ticket in `--json`). |
+| human touch rate | Tickets with a run that ended in a question, a handback, or a merge GitHub refused ÷ tickets. |
+| human wait | From the end of such a run to the start of the next run on that ticket: p50, p90 and the total, in hours. It includes time queued behind other tickets' runs. A wait with no next run yet is counted as `open` and left out of the percentiles. |
+| outcomes | Per command, how many runs ended `done`, `question`, `failed`, `timeout` or `cancelled`. A command the stats don't know (`merge`, or a later one) gets its own row. |
+| cost | What Claude Code reported, summed: total, mean per run, and per ticket (top 5 in the text). A run that reported no cost is counted as **unknown**, never as free. |
+
+p50 and p90 use the **nearest-rank** method: the value at rank ⌈q·n⌉ of the sorted list. With no values the answer is `n/a`, and with one value it is that value.
+
+**Cost on a resumed run.** A `build` resumes the session of the `pickup` that planned it, and Claude Code reports a resumed session's *running total* as `total_cost_usd`. So a build's cost already includes its pickup, and the totals count that pickup twice. The ledger keeps the raw values, so a correction can be added later without losing data.
+
+Throughput and lead time to merge are in #40.
+
+**The output names real repos.** Never commit it, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002). It goes to stdout only; the tests use invented `acme/*` repos.
+
 ## Default-branch ruleset
 
 ADR 0010 relies on a ruleset on each project repo's default branch, because no token can push a branch without being able to merge. Create it under Settings → Rules → Rulesets (target: the default branch):
