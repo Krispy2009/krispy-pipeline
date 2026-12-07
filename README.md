@@ -98,6 +98,18 @@ ADR 0010 relies on a ruleset on each project repo's default branch, because no t
 
 GitHub enforces this for any token that can't change repo rules: direct pushes, force-pushes, deletion, and merges without a PR and green checks. In `byo-token` mode your token is an admin token, so it can still change or delete the ruleset. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the agents' tool allowlist and deny list, as they did. The launcher's merge step checks every condition in ADR 0010 itself: the verdict, the checks, the threads, the review cap, that the ticket isn't stopped and still has its label, and that the plan is approved and the issue unedited since.
 
+### Review threads
+
+ADR 0010 merges a PR only when none of its review threads is unresolved. The reviewer agent resolves its own threads once it has checked them (#41):
+
+- On a follow-up review, it resolves each of its earlier threads that the new commits fix, or whose `Pushed back:` reply holds up. A thread it finds still open stays open and is raised again.
+- On an approval, it also resolves the rest of its open threads, including the `[non-blocking]` ones in that review. They stay on the PR as a record but don't block the merge.
+- "Its own" means a thread that started in one of its verdict reviews. In `byo-token` mode you, the builder and the reviewer all post as one user, so the user ID alone can't tell them apart.
+- No other run may resolve a thread: `pickup`, `build` and `fix` runs are denied the `resolveReviewThread` call, and `/fix-review` is told never to.
+- Any other thread, yours included, is never resolved by an agent. An open comment from you stops the merge until you resolve it.
+
+That deny rule is best effort, like the rest of the deny list: it matches the command text, so a run that sends the call another way (a query read from a file, say) could resolve a thread, a person's included. Resolving threads alone still can't make a PR mergeable: the merge also needs an approval that the launcher's own `review` run posted (ADR 0003).
+
 ## Development
 
 Requires Node 26 (`nvm use` reads `.nvmrc`) and pnpm.
