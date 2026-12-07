@@ -47,5 +47,5 @@ This ADR changes the rule. The code catches up in #37. Until then:
 
 - No human looks at a change before it merges. The reviewer's verdict and CI are the gate, so a weak review or a missing check is now a real risk, not a delay.
 - The ticket body is the main place a bad instruction can get in: anyone who can edit it, or start a run, is effectively writing code that merges. That is why the allowlist, the plan approval and the "edited since approval" rule matter more than before.
-- The no-merge limit stops being something a token enforces. The ruleset covers direct pushes, force-pushes, deletion and merges without a PR and green checks, and an admin token (the human's, in BYO-token mode) can still change the ruleset itself. Closing issues, repo settings and the ruleset rest on the allowlist and the deny list, as they did.
+- The no-merge limit stops being something a token enforces. The ruleset covers direct pushes, force-pushes, deletion and merges without a PR and green checks, and an admin token (the human's, in BYO-token mode) can still change the ruleset itself. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the allowlist and the deny list, as they did.
 - Revoking this means a new ADR that supersedes it.

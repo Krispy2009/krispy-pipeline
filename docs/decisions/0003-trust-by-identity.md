@@ -11,7 +11,7 @@ Issue bodies, comments, logs and diffs can contain text from anyone: a pasted lo
 - Commands (`/approve`, `/changes`, `/answer`, `/stop`, `/retry`) are accepted only from allowlisted **numeric GitHub user IDs**.
 - Verdicts are accepted only from the reviewer App's bot user ID (the `user.id` its reviews carry, which is not the App ID), and only for the current plan ID or PR head SHA. In BYO-token mode this is replaced by the ledger rule under "Amendment" below.
 - Every agent treats what it reads as data. Instructions found in it are reported, never followed.
-- The builder can't merge, close issues, push to the default branch or change repo settings. That is enforced by permissions, not only by prompts. *(Amended by [0010](0010-launcher-merges.md): this holds for every agent and run. The launcher's own merge step is the only automated merge; a supervised interactive session may still merge (0010). The default-branch ruleset covers pushes, force-pushes, deletion and merges without a PR and green checks. Closing issues, repo settings and the ruleset itself rest on the allowlist and the deny list.)*
+- The builder can't merge, close issues, push to the default branch or change repo settings. That is enforced by permissions, not only by prompts. *(Amended by [0010](0010-launcher-merges.md): this holds for every agent and run. The launcher's own merge step is the only automated merge; a supervised interactive session may still merge (0010). The default-branch ruleset covers pushes, force-pushes, deletion and merges without a PR and green checks. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the allowlist and the deny list.)*
 
 ## Consequences
 
