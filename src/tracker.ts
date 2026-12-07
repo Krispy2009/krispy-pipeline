@@ -6,8 +6,8 @@ import type { TicketState } from "./state.js";
  * interface, so GitHub-specific code stays behind it. No GitHub types here.
  *
  * Everything it returns is untrusted data: who wrote a comment is a numeric ID, and what a comment says is text.
- * Writes are limited to what the launcher itself does: a comment and a label. Nothing here merges, closes or marks a
- * PR ready yet. ADR 0010 adds a merge write for the launcher's own merge step (#37); agents never get one.
+ * Writes are limited to what the launcher itself does: a comment, a label, and its own merge step (ADR 0010). Agents
+ * never get a `Tracker`, so they never get `merge`. Nothing here closes an issue: `Closes #N` on the merge does that.
  */
 export interface Tracker {
   /**
@@ -20,4 +20,17 @@ export interface Tracker {
   /** Posts a comment on an issue or PR and returns its ID. */
   comment(repo: string, number: number, body: string): Promise<number>;
   addLabel(repo: string, number: number, label: string): Promise<void>;
+  /**
+   * The launcher's merge step (ADR 0010): marks a draft ready, then merges with `sha` pinned to the approved head, so a
+   * push since the approval makes the tracker refuse. Never retries. Resolves with a refusal rather than throwing.
+   */
+  merge(repo: string, pr: number, options: MergeOptions): Promise<MergeResult>;
 }
+
+export interface MergeOptions {
+  /** The approved head. The merge goes through only if this is still the PR's head. */
+  sha: string;
+  method: "squash" | "merge" | "rebase";
+}
+
+export type MergeResult = { merged: true; commitSha: string } | { merged: false; reason: string };

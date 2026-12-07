@@ -13,13 +13,22 @@ export interface FakeRepo {
   reviews: Record<number, unknown[]>;
   /** Head SHA to its combined status. */
   statuses: Record<string, unknown>;
+  /** PR number to its review threads, as GraphQL `reviewThreads` nodes. */
+  threads: Record<number, { isResolved: boolean }[]>;
+  /** PR number to the refusal its next merge gets, as GitHub would send it. */
+  mergeRefusals: Record<number, { status: number; message: string }>;
 }
 
 /** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
 export interface FakeWrite {
+  /** Absent for POST, so the many existing comment writes read as before. */
+  method?: "PUT";
   path: string;
   body: unknown;
 }
+
+/** The merge commit the fake reports for a merge that went through. */
+export const FAKE_MERGE_SHA = "e".repeat(40);
 
 /** The numeric ID comments made through `post` are attributed to (the token's owner in BYO-token mode). */
 export const FAKE_SELF_ID = 1001;
@@ -48,7 +57,17 @@ export class FakeGitHub implements GitHubClient {
   repo(name: string): FakeRepo {
     let repo = this.repos.get(name);
     if (repo === undefined) {
-      repo = { issueEvents: [], issues: [], comments: [], pulls: [], checkSuites: {}, reviews: {}, statuses: {} };
+      repo = {
+        issueEvents: [],
+        issues: [],
+        comments: [],
+        pulls: [],
+        checkSuites: {},
+        reviews: {},
+        statuses: {},
+        threads: {},
+        mergeRefusals: {},
+      };
       this.repos.set(name, repo);
     }
     return repo;
@@ -95,8 +114,69 @@ export class FakeGitHub implements GitHubClient {
       return schema.parse({ id });
     }
     if (/^\/issues\/\d+\/labels$/.test(rest)) return schema.parse([]);
-    // Anything else (a merge, a close, a ready-for-review) is a bug in the code under test.
+    // Anything else (a close, a REST ready-for-review) is a bug in the code under test.
     throw new Error(`fake GitHub: unexpected write to ${path}`);
+  }
+
+  /** Only the merge endpoint, modelled on GitHub's answers: 405 for a draft or a refusal, 409 for a moved head. */
+  async put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+    this.writes.push({ method: "PUT", path, body });
+    const request = { method: "PUT", path };
+    const [, name = "", rest = ""] = ROUTE.exec(path) ?? [];
+    const merge = /^\/pulls\/(\d+)\/merge$/.exec(rest);
+    if (merge === null) throw new Error(`fake GitHub: unexpected write to ${path}`);
+    if (this.failing.has(name)) throw new GitHubApiError("HTTP 500", request, 500);
+    const repo = this.repo(name);
+    const number = Number(merge[1]);
+    const pull = repo.pulls.find((p) => (p as FakePull).number === number) as FakePull | undefined;
+    if (pull === undefined) throw new GitHubApiError("HTTP 404 (Not Found)", request, 404);
+    const refusal = repo.mergeRefusals[number];
+    if (refusal !== undefined) throw new GitHubApiError(`HTTP ${refusal.status} (${refusal.message})`, request, refusal.status);
+    if (pull.state !== "open") throw new GitHubApiError("HTTP 405 (Pull Request is not mergeable)", request, 405);
+    if (pull.draft === true) throw new GitHubApiError("HTTP 405 (Pull Request is still a draft)", request, 405);
+    const wanted = typeof body === "object" && body !== null && "sha" in body ? body.sha : undefined;
+    if (wanted !== undefined && wanted !== pull.head.sha) {
+      throw new GitHubApiError("HTTP 409 (Head branch was modified. Review and try the merge again.)", request, 409);
+    }
+    pull.state = "closed";
+    pull.merged = true;
+    pull.merge_commit_sha = FAKE_MERGE_SHA;
+    return schema.parse({ sha: FAKE_MERGE_SHA, merged: true, message: "Pull Request successfully merged" });
+  }
+
+  /**
+   * The two GraphQL operations the tracker uses: reading a PR's review threads, and marking a draft ready. Mutations are
+   * recorded in `writes` under `/graphql`; queries are recorded in `calls`.
+   */
+  async graphql<T>(query: string, variables: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {
+    const owner = String(variables.owner ?? "");
+    const name = `${owner}/${String(variables.name ?? "")}`;
+    if (/^\s*mutation/.test(query)) {
+      this.writes.push({ path: "/graphql", body: { query, variables } });
+      if (!query.includes("markPullRequestReadyForReview")) throw new Error("fake GitHub: unexpected GraphQL mutation");
+      for (const repo of this.repos.values()) {
+        const pull = repo.pulls.find((p) => (p as FakePull).node_id === variables.id) as FakePull | undefined;
+        if (pull !== undefined) {
+          pull.draft = false;
+          return schema.parse({ markPullRequestReadyForReview: { pullRequest: { isDraft: false } } });
+        }
+      }
+      throw new GitHubApiError("HTTP 404", { method: "POST", path: "/graphql" }, 404);
+    }
+    this.calls.push(`graphql:${name}#${String(variables.number)}`);
+    if (!query.includes("reviewThreads")) throw new Error("fake GitHub: unexpected GraphQL query");
+    if (this.failing.has(name)) throw new GitHubApiError("HTTP 500", { method: "POST", path: "/graphql" }, 500);
+    const all = this.repo(name).threads[Number(variables.number)] ?? [];
+    const start = variables.after === null || variables.after === undefined ? 0 : Number(variables.after);
+    const nodes = all.slice(start, start + 100);
+    const next = start + nodes.length;
+    return schema.parse({
+      repository: {
+        pullRequest: {
+          reviewThreads: { nodes, pageInfo: { hasNextPage: next < all.length, endCursor: next < all.length ? String(next) : null } },
+        },
+      },
+    });
   }
 
   private body(repo: FakeRepo, rest: string, query: URLSearchParams): unknown {
@@ -146,6 +226,16 @@ export class FakeGitHub implements GitHubClient {
   }
 }
 
+interface FakePull {
+  number: number;
+  state: string;
+  draft?: boolean;
+  node_id?: string;
+  merged?: boolean;
+  merge_commit_sha?: string | null;
+  head: { sha: string };
+}
+
 function page(items: unknown[], query: URLSearchParams): unknown[] {
   const size = Number(query.get("per_page") ?? 30);
   const index = Number(query.get("page") ?? 1) - 1;
@@ -187,8 +277,17 @@ export function ghComment(
   };
 }
 
-export function ghPull(number: number, repo: string, ref: string, sha: string, authorId = 1): unknown {
-  return { number, state: "open", user: ghUser(authorId), head: { ref, sha, repo: { full_name: repo } } };
+export function ghPull(number: number, repo: string, ref: string, sha: string, authorId = 1, draft = false): unknown {
+  return {
+    number,
+    node_id: `PR_node${number}`,
+    state: "open",
+    draft,
+    merged: false,
+    merge_commit_sha: null,
+    user: ghUser(authorId),
+    head: { ref, sha, repo: { full_name: repo } },
+  };
 }
 
 export function ghSuite(id: number, appId: number, status: string, conclusion: string | null, updatedAt: string): unknown {

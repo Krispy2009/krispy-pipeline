@@ -53,6 +53,8 @@ export const projectSchema = z.strictObject({
   setup: z.array(z.string()).default([]),
   checks: z.array(z.string()).default([]),
   planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),
+  /** How the launcher's merge step merges an approved, green PR (ADR 0010). */
+  mergeMethod: z.enum(["squash", "merge", "rebase"]).default("squash"),
   limits: limitsSchema.prefault({}),
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
   path: ["reviewerBotUserId"],

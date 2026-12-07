@@ -12,11 +12,11 @@ import type { History, PrState, RunCommand, RunOutcome, RunRecord, TicketState }
  * which commit is the head, whether a verdict counts) runs against `state`, never the event's payload. Commands count
  * by numeric user ID, verdicts by the run ledger, and each command comment counts once (ADR 0003).
  *
- * `ready` means "request the human's review". Nothing here, and nothing a caller does with a `Decision`, marks a PR
- * ready or merges it yet. ADR 0010 makes the launcher merge an approved, green PR instead; #37 replaces `ready` with that.
+ * `merge` means "the launcher may merge this head" (ADR 0010). `mergeGate()` holds every condition, and the launcher
+ * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "ready" | "handback" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ignore";
 
 export interface Decision {
   action: Action;
@@ -25,14 +25,14 @@ export interface Decision {
   issue?: number;
   /** `build`: the plan the approval names. */
   planId?: string;
-  /** `review`, `fix` and `ready`: the PR and the head the step is for. */
+  /** `review`, `fix`, `merge` and a PR `handback`: the PR and the head the step is for. `merge` pins this head. */
   pr?: number;
   sha?: string;
   /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
   triggerCommentId?: number;
 }
 
-/** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `ready`. */
+/** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
 export interface RunFinished {
   type: "run-finished";
   repo: string;
@@ -194,6 +194,8 @@ function onComment(
   if (command === undefined) return ignore("the comment holds no command");
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
+  // Nothing to start: `stopped()` reads the /stop wherever a later step is decided (ADR 0010).
+  if (command.name === "stop") return ignore("/stop: no further step starts on this ticket");
   return ignore(`/${command.name} isn't handled yet`);
 }
 
@@ -244,6 +246,8 @@ function onHeadChanged(
   const pr = state.pr;
   if (pr === undefined || event.pr !== pr.number) return ignore("the event is for a PR this ticket doesn't have");
   if (!pr.open) return ignore("the PR is closed");
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
   // The head in `state` wins: a late event for an older commit still means "look at the PR as it is now".
   if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
     return ignore("the current head was already reviewed");
@@ -277,7 +281,11 @@ function onRunFinished(
   return onVerdict(state, runs, config, { allowFix: true });
 }
 
-/** `changes` → `fix`; `approve` with green checks → `ready`. Only the latest trusted verdict for the current head counts. */
+/**
+ * `changes` → `fix`; `approve` → `merge` when `mergeGate()` passes. Only the latest trusted verdict for the current head
+ * counts. An approved, green PR that fails a condition a person has to settle (a thread, the review cap, the plan) is
+ * handed back once per head, so it doesn't sit there silently.
+ */
 function onVerdict(
   state: TicketState,
   runs: readonly RunRecord[],
@@ -286,17 +294,118 @@ function onVerdict(
 ): Decision {
   const pr = state.pr;
   if (pr === undefined || !pr.open) return ignore("there's no open PR");
-  const latest = trustedVerdicts(pr, runs, config)
-    .filter((verdict) => verdict.sha === pr.headSha)
-    .at(-1);
+  const latest = latestVerdict(pr, runs, config);
   if (latest === undefined) return ignore("no trusted verdict for the current head");
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
   if (latest.value === "changes") {
     if (!options.allowFix) return ignore("the latest verdict asks for changes");
+    const halted = haltReason(state, runs, config);
+    if (halted !== undefined) return ignore(halted);
     if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha)) return ignore("this head was already fixed");
     return { action: "fix", reason: "the latest verdict for the current head asks for changes", ...target };
   }
-  if (pr.checks !== "green") return ignore(`approved, but the checks are ${pr.checks}`);
-  if (runs.some((run) => run.command === "ready" && run.headSha === pr.headSha)) return ignore("the human's review was already requested for this head");
-  return { action: "ready", reason: "approved for the current head and the checks are green; request the human's review", ...target };
+  const gate = mergeGate(state, runs, config);
+  if (gate.ok) return { action: "merge", reason: "every merge condition holds for the current head (ADR 0010)", ...target };
+  if (!gate.handback) return ignore(gate.reason);
+  if (runs.some((run) => run.command === "handback" && run.headSha === pr.headSha)) {
+    return ignore(`${gate.reason}; this head was already handed back`);
+  }
+  return {
+    action: "handback",
+    reason: `the PR is approved and its checks are green, but ${gate.reason}, so it won't be merged automatically`,
+    ...target,
+  };
+}
+
+// ---- The merge gate (ADR 0010) ----
+
+/** `handback` is true for a failure a person has to settle; false for one that may pass by itself or needs nothing said. */
+export type MergeGate = { ok: true } | { ok: false; reason: string; handback: boolean };
+
+/**
+ * Every ADR 0010 condition, for the PR's current head in `state`. The launcher calls this again on a fresh read just
+ * before it merges. Anything it can't establish is a failure, never a pass.
+ */
+export function checkMerge(repo: string, state: TicketState, history: History, config: DecideConfig): MergeGate {
+  return mergeGate(state, history.filter((run) => run.repo === repo && run.issue === state.issue), config);
+}
+
+function mergeGate(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): MergeGate {
+  const wait = (reason: string): MergeGate => ({ ok: false, reason, handback: false });
+  const back = (reason: string): MergeGate => ({ ok: false, reason, handback: true });
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return wait("there's no open PR");
+  // 1. The latest trusted verdict for this head approves.
+  const latest = latestVerdict(pr, runs, config);
+  if (latest?.value !== "approve") return wait("the latest trusted verdict for the current head isn't an approval");
+  // 2. The checks pass.
+  if (pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
+  // 5. Not stopped, and the trigger label is still on.
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return wait(halted);
+  if (runs.some((run) => run.command === "merge" && run.headSha === pr.headSha)) return wait("a merge of this head was already tried");
+  if (runs.some((run) => run.command === "ready" && run.headSha === pr.headSha)) {
+    return wait("this head was handed to the human for review before the launcher merged, so it stays with them");
+  }
+  // 3. No unresolved thread.
+  if (pr.unresolvedThreads === undefined) return back("its review threads couldn't all be read");
+  if (pr.unresolvedThreads > 0) {
+    return back(`${pr.unresolvedThreads} review thread${pr.unresolvedThreads === 1 ? " is" : "s are"} unresolved`);
+  }
+  // 4. Within the review budget; an approve from the last allowed review counts.
+  const rounds = trustedVerdicts(pr, runs, config).length;
+  if (rounds > config.limits.maxPrRounds) return back(`${rounds} agent reviews were used (limit ${config.limits.maxPrRounds})`);
+  // 6. The build followed the latest launcher plan, approved by a person, and the issue body hasn't changed since.
+  const plan = planProblem(state, runs, config);
+  if (plan !== undefined) return back(plan);
+  return { ok: true };
+}
+
+function latestVerdict(pr: PrState, runs: readonly RunRecord[], config: DecideConfig): Verdict | undefined {
+  return trustedVerdicts(pr, runs, config)
+    .filter((verdict) => verdict.sha === pr.headSha)
+    .at(-1);
+}
+
+function latestBuild(runs: readonly RunRecord[]): RunRecord | undefined {
+  return runs.filter((run) => run.command === "build" && run.outcome === "done").at(-1);
+}
+
+/**
+ * Why no further step may start (ADR 0010, Stopping), or `undefined`. The ticket is stopped by a person's `/stop` posted
+ * after the `/approve` the latest build ran on (with no build on record, by any `/stop`), or by its trigger label
+ * being gone.
+ */
+function haltReason(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): string | undefined {
+  const wanted = config.triggerLabel.toLowerCase();
+  if (!state.labels.some((label) => label.toLowerCase() === wanted)) return "the trigger label is no longer on the issue";
+  const launcher = postedByLauncher(runs);
+  const approval = latestBuild(runs)?.triggerCommentId;
+  const from = approval === undefined ? -1 : state.comments.findIndex((comment) => comment.id === approval);
+  const stop = state.comments
+    .slice(from + 1)
+    .some((comment) => isHumanCommand(comment, launcher, config) && parseCommand(comment.body)?.name === "stop");
+  return stop ? "the ticket was stopped with /stop" : undefined;
+}
+
+/** Condition 6, as the reason it fails, or `undefined` when it holds. */
+function planProblem(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): string | undefined {
+  const build = latestBuild(runs);
+  if (build === undefined) return "no launcher build is recorded for this ticket";
+  const plan = latestPlan(state, runs);
+  if (plan === undefined || build.planId !== plan.id) return "the build didn't follow the latest plan";
+  const approval = state.comments.find((comment) => comment.id === build.triggerCommentId);
+  const command = approval === undefined ? undefined : parseCommand(approval.body);
+  if (
+    approval === undefined ||
+    !isHumanCommand(approval, postedByLauncher(runs), config) ||
+    command?.name !== "approve" ||
+    (command.planId !== undefined && command.planId !== plan.id)
+  ) {
+    return "the approval the build ran on is gone or isn't a person's /approve";
+  }
+  const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === plan.id).at(-1);
+  if (pickup?.bodyHash === undefined) return "the issue body the plan was written from wasn't recorded";
+  if (pickup.bodyHash !== state.bodyHash) return "the issue body was edited after the plan was written";
+  return undefined;
 }

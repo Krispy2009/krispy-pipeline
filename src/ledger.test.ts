@@ -78,6 +78,31 @@ describe("ledger", () => {
     expect(await ledger.load()).toHaveLength(1);
   });
 
+  it("round-trips a pickup's body hash and a merge with its merge commit", async () => {
+    const ledger = createLedger(file);
+    const pickup = record({ bodyHash: "0123456789ab" });
+    const merge = record({ command: "merge", headSha: "a".repeat(40), mergeCommitSha: "e".repeat(40), commentIds: [] });
+    await ledger.append(pickup);
+    await ledger.append(merge);
+    expect(await createLedger(file).load()).toEqual([pickup, merge]);
+  });
+
+  it.each([
+    ["a body hash that isn't 12 hex characters", { bodyHash: "xyz" }],
+    ["a merge commit that isn't a SHA", { command: "merge" as const, mergeCommitSha: "main" }],
+  ])("refuses %s", async (_name, over) => {
+    await expect(createLedger(file).append(record(over))).rejects.toBeInstanceOf(LedgerError);
+  });
+
+  it("still loads a ledger written before #37, with its ready records", async () => {
+    const legacy = { repo: "acme/widgets", issue: 7, command: "ready", outcome: "done", commentIds: [7001], headSha: "a".repeat(40) };
+    await createLedger(file).append(record());
+    const text = JSON.parse(await readFile(file, "utf8")) as { version: 1; runs: unknown[] };
+    text.runs.push(legacy);
+    await writeFile(file, JSON.stringify(text));
+    expect((await createLedger(file).load()).map((r) => r.command)).toEqual(["pickup", "ready"]);
+  });
+
   it("puts runs.json in the state dir", () => {
     expect(ledgerPath({ XDG_STATE_HOME: "/state" })).toBe("/state/krispy-pipeline/runs.json");
   });

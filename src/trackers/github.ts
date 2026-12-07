@@ -1,12 +1,18 @@
 import { z } from "zod";
-import type { LauncherEvent } from "../events.js";
+import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
+import { GitHubApiError, GitHubGraphQLError, stripControl } from "../github/errors.js";
 import type { ChecksState, CommentState, PrState, ReviewState, TicketState } from "../state.js";
-import type { Tracker } from "../tracker.js";
+import type { MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** GitHub's REST pages hold at most 100. A ticket with more pages than this fails closed rather than reading half. */
 const PER_PAGE = 100;
 const MAX_PAGES = 30;
+/** Review threads are read 100 at a time; a PR with more than this many pages counts as unreadable (never as none). */
+const MAX_THREAD_PAGES = 10;
+/** GitHub's answers that mean "this merge won't happen as asked": no permission, not mergeable, head moved, invalid. */
+const REFUSED = new Set([403, 405, 409, 422]);
+const MAX_REASON_LENGTH = 200;
 
 const id = z.number().int().positive();
 const user = z.object({ id }).nullable();
@@ -14,13 +20,18 @@ const sha = z.string().regex(/^[0-9a-f]{40}$|^[0-9a-f]{64}$/);
 
 const issueSchema = z.object({
   number: id,
+  body: z.string().nullable().optional(),
   state: z.enum(["open", "closed"]),
   labels: z.array(z.union([z.string(), z.object({ name: z.string() })])),
 });
 const commentSchema = z.object({ id, body: z.string().nullable(), user });
 const pullSchema = z.object({
   number: id,
+  node_id: z.string().optional(),
   state: z.enum(["open", "closed"]),
+  draft: z.boolean().optional(),
+  merged: z.boolean().optional(),
+  merge_commit_sha: sha.nullable().optional(),
   head: z.object({ ref: z.string(), sha, repo: z.object({ full_name: z.string() }).nullable() }),
 });
 const reviewSchema = z.object({ id, user, commit_id: z.string().nullable(), body: z.string().nullable() });
@@ -39,6 +50,27 @@ const statusSchema = z.object({
   total_count: z.number().int().nonnegative().optional(),
 });
 const createdSchema = z.object({ id });
+const mergedSchema = z.object({ sha, merged: z.boolean() });
+const threadsSchema = z.object({
+  repository: z
+    .object({
+      pullRequest: z
+        .object({
+          reviewThreads: z.object({
+            nodes: z.array(z.object({ isResolved: z.boolean() }).nullable()),
+            pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
+          }),
+        })
+        .nullable(),
+    })
+    .nullable(),
+});
+const readySchema = z.object({ markPullRequestReadyForReview: z.unknown() });
+
+const THREADS_QUERY =
+  "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{isResolved}pageInfo{hasNextPage endCursor}}}}}";
+const READY_MUTATION =
+  "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
 
 type Pull = z.output<typeof pullSchema>;
 
@@ -81,9 +113,16 @@ export function combineChecks(
   return "green";
 }
 
+/** GitHub's refusal message, as plain one-line text for a comment. Never the raw body. */
+function reasonOf(error: unknown): string {
+  const text = error instanceof Error ? error.message : "unknown error";
+  return stripControl(text).replace(/\s+/g, " ").trim().slice(0, MAX_REASON_LENGTH);
+}
+
 /**
- * A `Tracker` on the GitHub REST client. Reads are GETs; its only writes are POSTing a comment and a label. It never
- * merges, closes or marks a PR ready.
+ * A `Tracker` on the GitHub REST client. Reads are GETs, plus one GraphQL query for review threads. Its writes are a
+ * comment, a label, and the launcher's merge step (ADR 0010): marking the PR ready and merging it, pinned to a SHA. It
+ * never closes an issue.
  */
 export class GitHubTracker implements Tracker {
   readonly #client: GitHubClient;
@@ -117,6 +156,7 @@ export class GitHubTracker implements Tracker {
     const state: TicketState = {
       issue: data.number,
       open: data.state === "open",
+      bodyHash: bodyHash(data.body),
       labels: data.labels.map((label) => (typeof label === "string" ? label : label.name)),
       // Oldest first, which is how GitHub lists them. A deleted user can leave `user: null`: no ID, so no authority.
       comments: comments.flatMap((comment): CommentState[] =>
@@ -136,6 +176,55 @@ export class GitHubTracker implements Tracker {
     await this.#client.post(`/repos/${repo}/issues/${number}/labels`, { labels: [label] }, z.unknown());
   }
 
+  /**
+   * Marks the PR ready if it is a draft (GitHub won't merge a draft), then merges it with `sha` pinned, so GitHub
+   * refuses if the head moved. Never retries. A refusal comes back as `merged: false`; an answer that got lost (a
+   * timeout, a 5xx) is settled by reading the PR again, never by sending the merge again.
+   */
+  async merge(repo: string, pr: number, options: MergeOptions): Promise<MergeResult> {
+    let pull: Pull;
+    try {
+      ({ data: pull } = await this.#client.get(`/repos/${repo}/pulls/${pr}`, pullSchema));
+    } catch (error) {
+      return { merged: false, reason: `couldn't read the PR before merging (${reasonOf(error)})` };
+    }
+    if (pull.state !== "open") return { merged: false, reason: "the PR isn't open" };
+    if (pull.head.sha !== options.sha) return { merged: false, reason: "the PR's head moved after the approval" };
+    if (pull.draft === true) {
+      if (pull.node_id === undefined) return { merged: false, reason: "the PR is a draft and GitHub gave no ID to mark it ready" };
+      try {
+        await this.#client.graphql(READY_MUTATION, { id: pull.node_id }, readySchema);
+      } catch (error) {
+        return { merged: false, reason: `couldn't mark the draft ready (${reasonOf(error)})` };
+      }
+    }
+    try {
+      const merged = await this.#client.put(
+        `/repos/${repo}/pulls/${pr}/merge`,
+        { sha: options.sha, merge_method: options.method },
+        mergedSchema,
+      );
+      if (merged.merged) return { merged: true, commitSha: merged.sha };
+      return { merged: false, reason: "GitHub answered without merging" };
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status !== undefined && REFUSED.has(error.status)) {
+        return { merged: false, reason: reasonOf(error) };
+      }
+      return this.#confirm(repo, pr, error);
+    }
+  }
+
+  /** After an unclear answer to a merge: merged only if GitHub now says so. Anything else is a refusal. */
+  async #confirm(repo: string, pr: number, cause: unknown): Promise<MergeResult> {
+    try {
+      const { data } = await this.#client.get(`/repos/${repo}/pulls/${pr}`, pullSchema);
+      if (data.merged === true && typeof data.merge_commit_sha === "string") return { merged: true, commitSha: data.merge_commit_sha };
+    } catch {
+      // Falls through: still unclear, so not merged.
+    }
+    return { merged: false, reason: `couldn't confirm the merge (${reasonOf(cause)})` };
+  }
+
   async #prState(repo: string, pull: Pull): Promise<PrState> {
     const reviews = await this.#all(`/repos/${repo}/pulls/${pull.number}/reviews`, reviewSchema);
     return {
@@ -144,12 +233,42 @@ export class GitHubTracker implements Tracker {
       headSha: pull.head.sha,
       headRef: pull.head.ref,
       checks: await this.#checks(repo, pull.head.sha),
+      unresolvedThreads: await this.#unresolvedThreads(repo, pull.number),
       reviews: reviews.flatMap((review): ReviewState[] =>
         review.user === null || review.commit_id === null
           ? []
           : [{ id: review.id, authorId: review.user.id, commitId: review.commit_id, body: review.body ?? "" }],
       ),
     };
+  }
+
+  /**
+   * How many review threads are unresolved, or `undefined` when GitHub answered with GraphQL errors or there are more
+   * than `MAX_THREAD_PAGES` pages. A transport failure throws, so the event is delivered again instead.
+   */
+  async #unresolvedThreads(repo: string, number: number): Promise<number | undefined> {
+    const [owner = "", name = ""] = repo.split("/");
+    let after: string | null = null;
+    let open = 0;
+    for (let page = 0; page < MAX_THREAD_PAGES; page++) {
+      let data: z.output<typeof threadsSchema>;
+      try {
+        data = await this.#client.graphql(THREADS_QUERY, { owner, name, number, after }, threadsSchema);
+      } catch (error) {
+        if (error instanceof GitHubGraphQLError) return undefined;
+        throw error;
+      }
+      const threads = data.repository?.pullRequest?.reviewThreads;
+      if (threads === undefined) return undefined;
+      for (const node of threads.nodes) {
+        if (node === null) return undefined;
+        if (!node.isResolved) open++;
+      }
+      if (!threads.pageInfo.hasNextPage) return open;
+      if (threads.pageInfo.endCursor === null) return undefined;
+      after = threads.pageInfo.endCursor;
+    }
+    return undefined;
   }
 
   async #checks(repo: string, headSha: string): Promise<ChecksState> {

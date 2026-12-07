@@ -6,20 +6,20 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { projectSchema, type Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import type { TokenProvider } from "./github/token.js";
-import { createLauncher, READY_LABEL, type Launcher } from "./launcher.js";
+import { createLauncher, type Launcher } from "./launcher.js";
 import { createLedger } from "./ledger.js";
 import { createLogger } from "./log.js";
 import type { Runner, RunRequest, RunResult } from "./runner.js";
 import { LocalRunner } from "./runners/local.js";
 import { removeWorktree } from "./runners/worktree.js";
 import type { RunRecord } from "./state.js";
-import { FakeGitHub, ghComment, ghIssue, ghPull, ghSuite, SHA_A } from "./testing/fake-github.js";
+import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghSuite, SHA_A } from "./testing/fake-github.js";
 import { FakeSource } from "./testing/launcher-fakes.js";
 import { makeRepoFixture, type RepoFixture } from "./testing/repo-fixture.js";
 import { GitHubTracker } from "./trackers/github.js";
 
 /**
- * One ticket from label to "ready for your review": a fake GitHub, the real tracker, launcher, queue, ledger and
+ * One ticket from label to a merged PR: a fake GitHub, the real tracker, launcher, queue, ledger and
  * `LocalRunner`, and a fake `claude` that plays back what each command would have done. The run's effects on GitHub (the
  * plan comment, the PR, the review) are added to the fake by a thin wrapper when the run reports them, standing in for
  * the `gh` calls a real run makes. Events are delivered by hand, shaped like the polling source's.
@@ -80,7 +80,8 @@ class ScriptedRunner implements Runner {
     if (request.command === "pickup") {
       repo.comments.push(ghComment(5001, REPO, 7, HUMAN, `## Plan ${PLAN}\n\n<!-- krispy:plan id=${PLAN} -->`, AT));
     } else if (request.command === "build") {
-      repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A, HUMAN));
+      // `/build` opens a draft (ADR 0010: the launcher's merge step marks it ready).
+      repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A, HUMAN, true));
     } else if (request.command === "review") {
       repo.reviews[30] = [
         { id: 6001, user: { id: HUMAN, login: "someone" }, commit_id: SHA_A, body: `Approved.\n\n<!-- krispy:verdict=approve sha=${SHA_A} -->` },
@@ -123,7 +124,7 @@ const labelled: LauncherEvent = {
 };
 
 describe("end to end", () => {
-  it("drives one ticket from label to ready", async () => {
+  it("drives one ticket from label to merged", async () => {
     const github = new FakeGitHub();
     github.repo(REPO).issues.push(ghIssue(7, "Add widgets"));
     const project: Project = projectSchema.parse({
@@ -199,15 +200,18 @@ describe("end to end", () => {
     const review = await done("review");
     expect(review).toMatchObject({ outcome: "done", commentIds: [6001], headSha: SHA_A });
 
-    // 4. The approved review on green checks asks the human to review. That is all it does.
-    const ready = await done("ready");
-    expect(ready).toMatchObject({ outcome: "done", headSha: SHA_A, commentIds: [9001] });
+    // 4. The approved review on green checks, with no open thread, merges the approved head. That is all it writes.
+    const merge = await done("merge");
+    expect(merge).toMatchObject({ outcome: "done", headSha: SHA_A, mergeCommitSha: FAKE_MERGE_SHA, commentIds: [] });
+    expect(pickup.bodyHash).toMatch(/^[0-9a-f]{12}$/);
     expect(github.writes).toEqual([
-      { path: `/repos/${REPO}/issues/30/comments`, body: { body: expect.stringContaining("Ready for your review") } },
-      { path: `/repos/${REPO}/issues/30/labels`, body: { labels: [READY_LABEL] } },
+      { path: "/graphql", body: { query: expect.stringContaining("markPullRequestReadyForReview"), variables: { id: "PR_node30" } } },
+      { method: "PUT", path: `/repos/${REPO}/pulls/30/merge`, body: { sha: SHA_A, merge_method: "squash" } },
     ]);
+    expect(github.repo(REPO).pulls[0]).toMatchObject({ state: "closed", merged: true, draft: false });
     expect(runner.requests.map((q) => q.command)).toEqual(["pickup", "build", "review"]);
-    expect((await ledger.load()).map((run) => run.command)).toEqual(["pickup", "build", "review", "ready"]);
+    expect((await ledger.load()).map((run) => run.command)).toEqual(["pickup", "build", "review", "merge"]);
+    expect(JSON.stringify(github.writes)).not.toContain("agent:ready");
     expect(logs.join("\n")).not.toContain(TOKEN);
   }, 60_000);
 });
