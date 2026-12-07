@@ -112,10 +112,25 @@ describe("runStats", () => {
     const blocks = text.split("== ").slice(1);
     expect(blocks).toHaveLength(3);
     for (const block of blocks) {
-      for (const label of ["tickets", "review rounds", "first-pass yield", "loop tax", "human touch rate", "human wait", "cost", "outcomes"]) {
+      for (const label of [
+        "tickets",
+        "review rounds",
+        "first-pass yield",
+        "loop tax",
+        "human touch rate",
+        "human wait",
+        "cost",
+        "merged tickets",
+        "lead time (pickup)",
+        "lead time (build)",
+        "merged cost",
+        "merged first-pass",
+        "outcomes",
+      ]) {
         expect(block, label).toContain(label);
       }
     }
+    expect(text).toContain("merges the launcher made");
     expect(text).toContain("nearest-rank");
     expect(text).toContain("queued behind other tickets");
     expect(text).toContain("count that pickup twice");
@@ -141,6 +156,20 @@ describe("runStats", () => {
     expect(stats.overall.reviewRounds.max).toBe(2);
     // 0.5 + 2 + 0.4 + 0.3 + 0.2 + 0.2 + 1: everything in the window that reported a cost.
     expect(stats.overall.cost.totalUsd).toBeCloseTo(4.6);
+    // Ticket 7 is the one merge: 3 days to pickup, 2.9 to build, a merge at 0.9 days ago.
+    const { merged } = stats.overall;
+    expect(merged.tickets).toBe(1);
+    expect(merged.leadTime.fromPickup).toMatchObject({ n: 1, missing: 0 });
+    expect(merged.leadTime.fromPickup.p50Hours).toBeCloseTo(2.1 * 24);
+    expect(merged.leadTime.fromBuild.p50Hours).toBeCloseTo(2 * 24);
+    // 0.5 + 2 + 0.4 + 0.3 up to the merge; the fix reported no cost.
+    expect(merged.cost.totalUsd).toBeCloseTo(3.2);
+    expect(merged.cost.unknownCostRuns).toBe(1);
+    // The fix came after the first review, so it didn't pass first time.
+    expect(merged.firstPassYield).toEqual({ reviewed: 1, clean: 0, unreviewed: 0, rate: 0 });
+    // The other repo merged nothing, and says so rather than leaving the rows out.
+    expect(stats.perRepo["acme/gadgets"]?.merged.tickets).toBe(0);
+    expect(text.out.join("")).toContain("p50 50.4h, p90 50.4h over 1 ticket");
   });
 
   it("--since narrows the window", async () => {
@@ -151,6 +180,10 @@ describe("runStats", () => {
     // Only the runs from the last two days: tickets 7 and 8.
     expect(stats.overall.tickets).toBe(2);
     expect(Object.keys(stats.perRepo)).toEqual(["acme/widgets"]);
+    // Ticket 7 was picked up 3 days ago, before this window, and merged 0.9 days ago, inside it: it counts, timed from
+    // that earlier pickup.
+    expect(stats.overall.merged.tickets).toBe(1);
+    expect(stats.overall.merged.leadTime.fromPickup.p50Hours).toBeCloseTo(2.1 * 24);
   });
 
   it("prints an empty report for a ledger that doesn't exist yet", async () => {
