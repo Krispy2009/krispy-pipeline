@@ -1,6 +1,6 @@
 # 0007 — A human merges, or explicitly asks for the merge
 
-**Status:** Accepted, 2026-11-20. Supersedes [0005](0005-human-merges.md). Amended by [0008](0008-pluggable-sources-and-runners.md): the "enforced by permissions" guarantee holds once a runner has a scoped token; see 0008 rule 4. Amended by [0009](0009-review-budget.md): the PR-round cap is 3 agent reviews.
+**Status:** Superseded by [0010](0010-launcher-merges.md), 2026-12-07. Was: Accepted, 2026-11-20. Supersedes [0005](0005-human-merges.md). Amended by [0008](0008-pluggable-sources-and-runners.md): the "enforced by permissions" guarantee holds once a runner has a scoped token; see 0008 rule 4. Amended by [0009](0009-review-budget.md): the PR-round cap is 3 agent reviews.
 
 ## Context
 

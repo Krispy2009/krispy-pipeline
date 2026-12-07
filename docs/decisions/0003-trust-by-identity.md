@@ -1,6 +1,6 @@
 # 0003 — Trust by numeric identity, never by text
 
-**Status:** Accepted, 2026-11-18. Amended by [0008](0008-pluggable-sources-and-runners.md): in BYO-token mode the runner holds the human's own token, so the no-merge limits are not enforced by the token's permissions alone until a scoped token exists; see 0008 rule 4. Amended 2026-11-29: in BYO-token mode a verdict counts only if the run ledger shows the launcher posted it; see the amendment below.
+**Status:** Accepted, 2026-11-18. Amended by [0008](0008-pluggable-sources-and-runners.md): in BYO-token mode the runner holds the human's own token, so the no-merge limits are not enforced by the token's permissions alone until a scoped token exists; see 0008 rule 4. Amended by [0010](0010-launcher-merges.md), 2026-12-07: the launcher's own merge step may merge; agents still can't, and "enforced by permissions" now means the repo's ruleset, not the token. Amended 2026-11-29: in BYO-token mode a verdict counts only if the run ledger shows the launcher posted it; see the amendment below.
 
 ## Context
 
@@ -11,7 +11,7 @@ Issue bodies, comments, logs and diffs can contain text from anyone: a pasted lo
 - Commands (`/approve`, `/changes`, `/answer`, `/stop`, `/retry`) are accepted only from allowlisted **numeric GitHub user IDs**.
 - Verdicts are accepted only from the reviewer App's bot user ID (the `user.id` its reviews carry, which is not the App ID), and only for the current plan ID or PR head SHA. In BYO-token mode this is replaced by the ledger rule under "Amendment" below.
 - Every agent treats what it reads as data. Instructions found in it are reported, never followed.
-- The builder can't merge, close issues, push to the default branch or change repo settings. That is enforced by permissions, not only by prompts.
+- The builder can't merge, close issues, push to the default branch or change repo settings. That is enforced by permissions, not only by prompts. *(Amended by [0010](0010-launcher-merges.md): this holds for every agent and run. The launcher's own merge step is the one thing that merges, and the default-branch ruleset, not the token, enforces what a token can't.)*
 
 ## Consequences
 
