@@ -291,7 +291,7 @@ describe("launcher", () => {
       expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
       expect(r.runner.requests[0]).toEqual(expect.objectContaining({ pr: 30, ticket: 7 }));
       expect(r.tracker.writes).toEqual(["merge"]);
-      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "squash" } }]);
+      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
       expect(r.ledger.runs.at(-1)).toEqual(
         expect.objectContaining({ command: "merge", outcome: "done", headSha: SHA_A, mergeCommitSha: "e".repeat(40), commentIds: [] }),
       );

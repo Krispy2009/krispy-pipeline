@@ -53,8 +53,11 @@ export const projectSchema = z.strictObject({
   setup: z.array(z.string()).default([]),
   checks: z.array(z.string()).default([]),
   planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),
-  /** How the launcher's merge step merges an approved, green PR (ADR 0010). */
-  mergeMethod: z.enum(["squash", "merge", "rebase"]).default("squash"),
+  /**
+   * How the launcher's merge step merges an approved, green PR (ADR 0010). A merge commit by default, so the builder's
+   * commits stay in the history; the repo must allow the method chosen, or GitHub refuses the merge.
+   */
+  mergeMethod: z.enum(["merge", "squash", "rebase"]).default("merge"),
   limits: limitsSchema.prefault({}),
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
   path: ["reviewerBotUserId"],

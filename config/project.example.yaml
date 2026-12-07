@@ -51,7 +51,8 @@ setup:
   - pnpm drizzle-kit migrate
 checks: [pnpm typecheck, pnpm lint, pnpm test]
 planApproval: human        # human | reviewer-then-human
-mergeMethod: squash        # squash | merge | rebase: how the launcher merges an approved, green PR (ADR 0010)
+mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
+                           # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
 limits:
   maxPlanRounds: 3
   maxPrRounds: 3

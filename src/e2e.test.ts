@@ -206,7 +206,7 @@ describe("end to end", () => {
     expect(pickup.bodyHash).toMatch(/^[0-9a-f]{12}$/);
     expect(github.writes).toEqual([
       { path: "/graphql", body: { query: expect.stringContaining("markPullRequestReadyForReview"), variables: { id: "PR_node30" } } },
-      { method: "PUT", path: `/repos/${REPO}/pulls/30/merge`, body: { sha: SHA_A, merge_method: "squash" } },
+      { method: "PUT", path: `/repos/${REPO}/pulls/30/merge`, body: { sha: SHA_A, merge_method: "merge" } },
     ]);
     expect(github.repo(REPO).pulls[0]).toMatchObject({ state: "closed", merged: true, draft: false });
     expect(runner.requests.map((q) => q.command)).toEqual(["pickup", "build", "review"]);

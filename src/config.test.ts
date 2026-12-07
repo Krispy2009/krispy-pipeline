@@ -49,7 +49,7 @@ describe("projectSchema", () => {
       setup: [],
       checks: [],
       planApproval: "human",
-      mergeMethod: "squash",
+      mergeMethod: "merge",
       triggerLabel: "agent:build",
       limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
@@ -158,7 +158,7 @@ describe("projectSchema", () => {
       workdir: join(homedir(), "krispy/widgets"),
       decisions: "docs/decisions/",
       planApproval: "human",
-      mergeMethod: "squash",
+      mergeMethod: "merge",
       checks: ["pnpm typecheck", "pnpm lint", "pnpm test"],
       limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
     });
