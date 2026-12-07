@@ -57,6 +57,14 @@ export interface TicketState {
 export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
+/** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */
+export interface RunTokens {
+  input?: number;
+  output?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
 /** One entry of the run ledger (`runs.json`, #14). */
 export interface RunRecord {
   /** Lowercased `owner/name`, as on events. */
@@ -81,6 +89,13 @@ export interface RunRecord {
   bodyHash?: string;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
+  /**
+   * What Claude Code reported at the end of the run (#39). Each is absent when the run reported nothing valid for it
+   * (a run that was stopped, timed out or crashed has none): absent means unknown, never zero or free.
+   */
+  costUsd?: number;
+  numTurns?: number;
+  tokens?: RunTokens;
   /** ISO times the launcher started and finished the run, for the log and for people reading `runs.json`. */
   startedAt?: string;
   finishedAt?: string;

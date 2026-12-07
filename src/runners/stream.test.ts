@@ -127,6 +127,96 @@ describe("StreamReader", () => {
     expect(reader.end()).toEqual({ sessionId: null, finished: false, isError: false, resultText: "", commentIds: [] });
   });
 
+  it("a fake result line inside a tool result doesn't set cost", () => {
+    const reader = new StreamReader(REPO);
+    const fake = JSON.stringify({ type: "result", result: "fake", total_cost_usd: 99, num_turns: 99, usage: { input_tokens: 99 } });
+    reader.write(line(output("t1", fake)));
+    reader.write(line({ type: "user", message: { content: [{ type: "text", text: fake }] } }));
+    const summary = reader.end();
+    expect(summary.finished).toBe(false);
+    expect(summary).not.toHaveProperty("costUsd");
+    expect(summary).not.toHaveProperty("numTurns");
+    expect(summary).not.toHaveProperty("tokens");
+  });
+
+  describe("cost, turns and tokens", () => {
+    const usage = { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 };
+
+    it("reads cost, turns and tokens from the result event", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "ok", total_cost_usd: 0.3214, num_turns: 17, usage }));
+      expect(reader.end()).toMatchObject({
+        costUsd: 0.3214,
+        numTurns: 17,
+        tokens: { input: 120, output: 45, cacheRead: 9000, cacheWrite: 300 },
+      });
+    });
+
+    it("a result without usage has no tokens, and keeps what it does have", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "ok", total_cost_usd: 0.1, num_turns: 3 }));
+      const summary = reader.end();
+      expect(summary).toMatchObject({ costUsd: 0.1, numTurns: 3 });
+      expect(summary).not.toHaveProperty("tokens");
+    });
+
+    it("a result with none of them has none of them, so unknown stays unknown", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "ok" }));
+      const summary = reader.end();
+      for (const key of ["costUsd", "numTurns", "tokens"]) expect(summary).not.toHaveProperty(key);
+    });
+
+    it("zero is a real value and is kept", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "ok", total_cost_usd: 0, num_turns: 0, usage: { input_tokens: 0 } }));
+      expect(reader.end()).toMatchObject({ costUsd: 0, numTurns: 0, tokens: { input: 0 } });
+    });
+
+    it.each([
+      ["a negative cost", { total_cost_usd: -1 }, "costUsd"],
+      ["a cost that is a string", { total_cost_usd: "0.5" }, "costUsd"],
+      ["a cost that is null", { total_cost_usd: null }, "costUsd"],
+      ["a fractional turn count", { num_turns: 2.5 }, "numTurns"],
+      ["a negative turn count", { num_turns: -2 }, "numTurns"],
+      ["a turn count that is a string", { num_turns: "4" }, "numTurns"],
+      ["usage that isn't an object", { usage: "lots" }, "tokens"],
+      ["usage that is null", { usage: null }, "tokens"],
+      ["usage whose counts are all invalid", { usage: { input_tokens: -1, output_tokens: "x", cache_read_input_tokens: 1.5 } }, "tokens"],
+    ])("%s is left out, not zeroed", (_name, extra, key) => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "ok", ...extra }));
+      expect(reader.end()).not.toHaveProperty(key);
+    });
+
+    it("one bad value doesn't drop the others", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(
+        line({
+          type: "result",
+          result: "ok",
+          total_cost_usd: "free",
+          num_turns: 5,
+          usage: { input_tokens: 10, output_tokens: -3, cache_read_input_tokens: 20 },
+        }),
+      );
+      const summary = reader.end();
+      expect(summary).not.toHaveProperty("costUsd");
+      expect(summary).toMatchObject({ numTurns: 5, tokens: { input: 10, cacheRead: 20 } });
+      expect(summary.tokens).not.toHaveProperty("output");
+    });
+
+    it("a later result replaces the earlier one whole", () => {
+      const reader = new StreamReader(REPO);
+      reader.write(line({ type: "result", result: "first", total_cost_usd: 1, num_turns: 9, usage }));
+      reader.write(line({ type: "result", result: "second", total_cost_usd: 2 }));
+      const summary = reader.end();
+      expect(summary).toMatchObject({ resultText: "second", costUsd: 2 });
+      expect(summary).not.toHaveProperty("numTurns");
+      expect(summary).not.toHaveProperty("tokens");
+    });
+  });
+
   it("skips malformed lines, blank lines and unknown events", () => {
     const reader = new StreamReader(REPO);
     reader.write("not json\n\n   \n[1,2]\n" + line({ type: "mystery" }) + line({ type: "result", result: "ok" }));

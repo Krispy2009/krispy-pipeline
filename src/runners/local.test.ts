@@ -162,6 +162,32 @@ describe("LocalRunner", () => {
     expect(ran.argv).toEqual(expect.arrayContaining(["--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk"]));
   });
 
+  it("passes the run's cost through", async () => {
+    const usage = { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 };
+    scenario({ events: [init, result(planText, { total_cost_usd: 0.42, num_turns: 11, usage })] });
+    const outcome = await runner().run(pickup(), never);
+    expect(outcome).toMatchObject({
+      outcome: "done",
+      costUsd: 0.42,
+      numTurns: 11,
+      tokens: { input: 120, output: 45, cacheRead: 9000, cacheWrite: 300 },
+    });
+  });
+
+  it("a run that reported no cost has none: unknown, not zero", async () => {
+    scenario({ events: [init, result(planText)] });
+    const outcome = await runner().run(pickup(), never);
+    expect(outcome.outcome).toBe("done");
+    for (const key of ["costUsd", "numTurns", "tokens"]) expect(outcome).not.toHaveProperty(key);
+  });
+
+  it("a run that timed out before a result has no cost", async () => {
+    scenario({ events: [init], hang: true });
+    const outcome = await runner({ timeoutMs: 400 }).run(pickup(), never);
+    expect(outcome.outcome).toBe("timeout");
+    for (const key of ["costUsd", "numTurns", "tokens"]) expect(outcome).not.toHaveProperty(key);
+  });
+
   it("starts a pickup on a fresh branch from the default branch", async () => {
     scenario({ events: [init, result(planText)] });
     await runner().run(pickup(), never);

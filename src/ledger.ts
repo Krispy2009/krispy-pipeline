@@ -23,6 +23,7 @@ export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 const id = z.number().int().positive();
+const count = z.number().int().nonnegative();
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 
 const runRecordSchema = z.strictObject({
@@ -38,6 +39,16 @@ const runRecordSchema = z.strictObject({
   headSha: sha.optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   mergeCommitSha: sha.optional(),
+  costUsd: z.number().finite().nonnegative().optional(),
+  numTurns: z.number().int().nonnegative().optional(),
+  tokens: z
+    .strictObject({
+      input: count.optional(),
+      output: count.optional(),
+      cacheRead: count.optional(),
+      cacheWrite: count.optional(),
+    })
+    .optional(),
   startedAt: z.iso.datetime().optional(),
   finishedAt: z.iso.datetime().optional(),
 });

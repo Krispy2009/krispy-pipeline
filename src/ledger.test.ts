@@ -103,6 +103,43 @@ describe("ledger", () => {
     expect((await createLedger(file).load()).map((r) => r.command)).toEqual(["pickup", "ready"]);
   });
 
+  it("round-trips a record with cost fields", async () => {
+    const ledger = createLedger(file);
+    const costed = record({ costUsd: 0.4231, numTurns: 12, tokens: { input: 100, output: 50, cacheRead: 9000, cacheWrite: 7 } });
+    const partial = record({ command: "review", costUsd: 0, tokens: { output: 3 } });
+    await ledger.append(costed);
+    await ledger.append(partial);
+    expect(await createLedger(file).load()).toEqual([costed, partial]);
+  });
+
+  it("loads a ledger written before cost fields existed", async () => {
+    // As #37 left it: a pickup with a body hash, a merge with its commit, and a legacy ready, none with a cost.
+    const sha = "a".repeat(40);
+    const before = {
+      version: 1,
+      runs: [
+        { repo: "acme/widgets", issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: "p7-202612041906", bodyHash: "0123456789ab" },
+        { repo: "acme/widgets", issue: 7, command: "merge", outcome: "done", commentIds: [], headSha: sha, mergeCommitSha: "e".repeat(40) },
+        { repo: "acme/widgets", issue: 7, command: "ready", outcome: "done", commentIds: [7001], headSha: sha },
+      ],
+    };
+    await createLedger(file).append(record());
+    await writeFile(file, JSON.stringify(before));
+    const runs = await createLedger(file).load();
+    expect(runs.map((run) => run.command)).toEqual(["pickup", "merge", "ready"]);
+    for (const run of runs) expect(run).not.toHaveProperty("costUsd");
+  });
+
+  it.each([
+    ["a tokens object with an unknown key", { tokens: { input: 1, total: 2 } }],
+    ["a negative cost", { costUsd: -0.01 }],
+    ["a fractional turn count", { numTurns: 1.5 }],
+    ["a negative token count", { tokens: { input: -1 } }],
+    ["a non-finite cost", { costUsd: Number.POSITIVE_INFINITY }],
+  ])("refuses %s", async (_name, over) => {
+    await expect(createLedger(file).append(record(over as Partial<RunRecord>))).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it("puts runs.json in the state dir", () => {
     expect(ledgerPath({ XDG_STATE_HOME: "/state" })).toBe("/state/krispy-pipeline/runs.json");
   });
