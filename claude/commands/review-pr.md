@@ -9,7 +9,7 @@ Use the **pr-reviewer** subagent to review PR #$ARGUMENTS in this repo.
 
 Give it **only** the PR number and the output of `gh repo view --json nameWithOwner -q .nameWithOwner`. Don't pass along your own view of the PR, the plan, or anything from this conversation. Its value comes from fresh context. Don't pass a model override either: the subagent's own `model` setting (Opus) must apply.
 
-When it returns, relay its verdict, the review number (out of 3) and scope, the number of blocking and non-blocking findings, and the review link. Don't soften or reinterpret the findings.
+When it returns, relay its verdict, the review number (out of 3) and scope, the number of blocking and non-blocking findings, the review link, the threads it resolved (as links), and any it failed to resolve. Don't soften or reinterpret the findings.
 
 Each PR gets at most **3 agent reviews**. Follow-ups only review what changed since the last one.
 

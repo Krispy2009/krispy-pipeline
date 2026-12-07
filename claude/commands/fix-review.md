@@ -71,7 +71,7 @@ Body findings have no thread to reply to. Answer all of them in one PR comment. 
 gh pr comment $ARGUMENTS --body-file <file>
 ```
 
-Leave threads unresolved. The next review pass decides whether they're done.
+Never resolve a thread, even one you fixed. The reviewer resolves the ones it confirms on its next pass, and the run's deny list blocks it here.
 
 ## 6. Report
 
