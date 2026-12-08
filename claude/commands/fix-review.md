@@ -76,6 +76,8 @@ Write that comment with `Write` to `.krispy/answers-$ARGUMENTS.md` in the workin
 gh pr comment $ARGUMENTS --body-file .krispy/answers-$ARGUMENTS.md
 ```
 
+Run the reply and comment commands in this step **exactly as shown and add nothing**: no `--jq`, `-q`, `--template`, `--silent`, no redirection. The launcher records the ID of every comment a run posts from GitHub's full reply, and uses those IDs to tell its own comments from a person's commands (ADR 0003). A reshaped reply isn't recorded, and a filter can print any ID, so the launcher can't accept one.
+
 Never resolve a thread, even one you fixed. The reviewer resolves the ones it confirms on its next pass, and the run's deny list blocks it here.
 
 ## 6. Report

@@ -55,6 +55,24 @@ export function commandsIn(markdown: string): string[] {
   return found.map(fill);
 }
 
+/**
+ * True for a command that creates a comment, review or PR: the launcher records the ID from GitHub's full reply, so
+ * these must not reshape it (#53). Reads such as `gh api user --jq .id` are not posting and keep their filters.
+ */
+function isPosting(command: string): boolean {
+  if (/^gh\s+(?:issue|pr)\s+comment\s/.test(command) || /^gh\s+pr\s+create\s/.test(command)) return true;
+  if (!/^gh\s+api\s/.test(command) || /^gh\s+api\s+graphql\s/.test(command)) return false;
+  return /\s(?:-f|-F|--field|--raw-field|--input)(?=[\s=])/.test(command) || /\s(?:-X|--method)(?:\s+|=)POST\b/i.test(command);
+}
+
+/** Flags that reshape or hide what a command prints, and redirection. */
+const REPLY_RESHAPERS = /\s(?:--jq|-q|--template|--silent)(?=[\s=]|$)|[<>]/;
+
+/** Drops quoted text, so a `>` or `-q` inside a comment body isn't taken for a flag. */
+const unquoted = (command: string): string => command.replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, "''");
+
+const reshaped = (command: string): boolean => isPosting(command) && REPLY_RESHAPERS.test(unquoted(command));
+
 const exampleTools = ((): string[] => {
   const text = readFileSync(join(root, "config/project.example.yaml"), "utf8");
   const tools = (parse(text) as { allowedTools?: string[] }).allowedTools;
@@ -89,6 +107,44 @@ describe("the commands in claude/", () => {
       // An odd number of quotes means the command carries on to the next line.
       expect((command.match(/'/g) ?? []).length % 2, `spans lines: ${command}`).toBe(0);
     }
+  });
+
+  describe("posting commands keep GitHub's full reply (#53)", () => {
+    it("pins the reviewer's review POST to exactly the command shown", () => {
+      const posts = files
+        .filter((f) => f.file === "agents/pr-reviewer.md")
+        .flatMap((f) => f.commands)
+        .filter((command) => /\/pulls\/x\/reviews(?:\s|$)/.test(command) && isPosting(command));
+      expect(posts).toEqual(["gh api repos/x/x/pulls/x/reviews --input .krispy/review-x.json"]);
+    });
+
+    it("has no posting command in claude/ that reshapes, silences or redirects its reply", () => {
+      const posting = files.flatMap((f) => f.commands.filter(isPosting).map((command) => ({ file: f.file, command })));
+      // A broken collector or classifier can't pass by finding nothing.
+      expect(posting.length).toBeGreaterThan(4);
+      for (const { file, command } of posting) expect(reshaped(command), `${file}: ${command}`).toBe(false);
+    });
+
+    it("tells the reviewer and the fixer to add nothing to those commands, and why", () => {
+      for (const file of ["agents/pr-reviewer.md", "commands/fix-review.md"]) {
+        const text = readFileSync(join(root, "claude", file), "utf8");
+        expect(text, file).toMatch(/exactly as shown and add nothing/);
+        expect(text, file).toMatch(/no `--jq`, `-q`, `--template`, `--silent`, no redirection/);
+        expect(text, file).toMatch(/full (?:JSON )?reply/);
+      }
+    });
+
+    it("catches a filter added to a posting command, and leaves reads alone", () => {
+      const post = "gh api repos/acme/widgets/pulls/42/reviews --input f.json";
+      for (const extra of ["--jq .id", '--jq "{id: .id}"', "-q .id", "--template x", "--silent", "> out.json"]) {
+        expect(reshaped(`${post} ${extra}`), extra).toBe(true);
+      }
+      expect(reshaped("gh pr comment 42 --body-file f.md --jq .url")).toBe(true);
+      expect(reshaped(post)).toBe(false);
+      expect(reshaped("gh api repos/acme/widgets/pulls/42/comments/7/replies -f body='a > b'")).toBe(false);
+      expect(reshaped("gh api user --jq .id")).toBe(false);
+      expect(reshaped("gh pr view 42 --json headRefOid -q .headRefOid")).toBe(false);
+    });
   });
 
   it("says to run one command per call in every file", () => {
