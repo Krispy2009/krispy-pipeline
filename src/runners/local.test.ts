@@ -526,6 +526,8 @@ describe("LocalRunner", () => {
       ["a flag", ["--dangerously-skip-permissions"]],
       ["a denied step", ["Bash(gh pr merge:*)"]],
       ["a review-only step", ["Bash(gh api *resolveReviewThread*)"]],
+      ["adding a reaction", ["Bash(gh api *reactions*)"]],
+      ["adding a reaction through GraphQL", ["Bash(gh api *addReaction*)"]],
       ["a blank rule", ["Read", "  "]],
     ])("refuses to start with %s, before anything is created", async (_name, allowedTools) => {
       await expect(runner().run(pickup({ project: project({ allowedTools }) }), never)).rejects.toThrow(RunnerConfigError);
@@ -590,6 +592,12 @@ describe("LocalRunner", () => {
       "gh api -X patch repos/acme/widgets/pulls/32 -f state=open",
       "gh api repos/acme/widgets/pulls/32 -f state=closed",
       "gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {}) { clientMutationId } }'",
+      // A 👍 on the plan approves it (#50), so no run may add a reaction.
+      "gh api repos/acme/widgets/issues/comments/9/reactions -f content=+1",
+      "gh api -X POST repos/acme/widgets/issues/comments/9/reactions -f content=+1",
+      "gh api repos/acme/widgets/issues/comments/9/reactions --method POST --field content=+1",
+      "gh api repos/acme/widgets/issues/9/reactions -f content=+1",
+      "gh api graphql -f query='mutation { addReaction(input: {subjectId: \"IC_x\", content: THUMBS_UP}) { clientMutationId } }'",
       "git push --force origin x",
       "git push origin x --force-with-lease",
       "git push -f origin x",
@@ -623,6 +631,20 @@ describe("LocalRunner", () => {
       return line.trim();
     };
     const inlineResolve = "gh api graphql -f query='mutation { resolveReviewThread(input: {threadId: \"PRRT_x\"}) { clientMutationId } }'";
+
+    const addThumb = [
+      "gh api repos/acme/widgets/issues/comments/9/reactions -f content=+1",
+      "gh api graphql -f query='mutation { addReaction(input: {subjectId: \"IC_x\", content: THUMBS_UP}) { clientMutationId } }'",
+    ];
+
+    it.each(["pickup", "build", "review", "fix"] as const)("denies adding a reaction to a %s run, through deniedToolsFor", (command) => {
+      for (const attempt of addThumb) expect(denies(attempt, deniedToolsFor(command)), attempt).toBe(true);
+    });
+
+    it("doesn't let the reviewer's own commands be caught by the reaction rules", () => {
+      expect(denies("gh api repos/acme/widgets/pulls/32/comments/9/replies -f body=Fixed", deniedToolsFor("review"))).toBe(false);
+      expect(denies(reviewerResolve(), deniedToolsFor("review"))).toBe(false);
+    });
 
     it.each(["pickup", "build", "fix"] as const)("denies resolving a thread to a %s run", (command) => {
       for (const attempt of [reviewerResolve(), inlineResolve]) expect(denies(attempt, deniedToolsFor(command)), attempt).toBe(true);
