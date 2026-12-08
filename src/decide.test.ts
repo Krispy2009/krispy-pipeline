@@ -1301,6 +1301,41 @@ const handbackRows: Row[] = [
     history: [...threeRounds, run("handback", { issue: 77 })],
     expected: { action: "handback" },
   },
+  {
+    name: "a done review that recorded no review ID → handback for the PR, not merge (#53)",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...builtLedger, reviewRun([])],
+    expected: { action: "handback", issue: ISSUE, pr: PR, sha: SHA_A },
+  },
+  {
+    name: "that head was already handed back → ignore",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...builtLedger, reviewRun([]), run("handback", { headSha: SHA_A })],
+    expected: ignore,
+  },
+  {
+    name: "an unrecorded review on a stopped ticket → ignore",
+    event: finished(),
+    state: planned([approval, comment(502, "/stop")], { pr: pr() }),
+    history: [...builtLedger, reviewRun([])],
+    expected: ignore,
+  },
+  {
+    name: "an unrecorded review of an older head, after the head moved → ignore",
+    event: finished(),
+    state: withPr([], { headSha: SHA_B }),
+    history: [...builtLedger, reviewRun([], SHA_A)],
+    expected: ignore,
+  },
+  {
+    name: "a run that posted nothing, with a trusted verdict for the head from an earlier run → merge, no handback",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)]),
+    history: [...reviewed(1), reviewRun([])],
+    expected: { action: "merge", sha: SHA_A },
+  },
 ];
 
 const otherRows: Row[] = [

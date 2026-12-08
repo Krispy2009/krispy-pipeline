@@ -337,7 +337,34 @@ function onRunFinished(
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
-  return onVerdict(state, runs, config, { allowFix: true });
+  return unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
+}
+
+/**
+ * A `review` run that ended `done` for the current head, recorded no review ID, and left no trusted verdict for that head
+ * gave the launcher nothing it can trust (the reviewer reshaped GitHub's reply, say, #53). That fails closed, and a
+ * person is told once per head, so the PR doesn't sit idle. `undefined` means this isn't that case and the usual verdict
+ * logic applies, as it does when the run recorded an ID or the head moved during the run.
+ */
+function unrecordedReview(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return undefined;
+  if (latestVerdict(pr, runs, config) !== undefined) return undefined;
+  const review = runs.filter((run) => run.command === "review" && run.outcome === "done" && run.headSha === pr.headSha).at(-1);
+  if (review === undefined || review.commentIds.length > 0) return undefined;
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  if (runs.some((run) => run.command === "handback" && run.headSha === pr.headSha)) {
+    return ignore("the review of this head couldn't be recorded; this head was already handed back");
+  }
+  return {
+    action: "handback",
+    reason:
+      "the review run for this head finished, but no review it posted could be recorded, so its verdict can't be trusted (ADR 0003)",
+    issue: state.issue,
+    pr: pr.number,
+    sha: pr.headSha,
+  };
 }
 
 /**
