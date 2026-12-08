@@ -3,7 +3,8 @@ import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import { createLauncher, type Launcher } from "./launcher.js";
 import { createLogger } from "./log.js";
-import type { PrState, TicketState } from "./state.js";
+import type { RunnerCommand } from "./runner.js";
+import type { PrState, RunRecord, TicketState } from "./state.js";
 import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
 
 const REPO = "acme/widgets";
@@ -387,7 +388,193 @@ describe("launcher", () => {
     r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));
     await r.sources[0]?.emit(labelled());
     await settle(r.launcher);
-    expect(r.ledger.runs).toEqual([expect.objectContaining({ command: "pickup", outcome: "failed", commentIds: [] })]);
+    expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", outcome: "failed", commentIds: [] }));
+    // The failure is handed back to the person, which is the only other record (#54).
+    expect(r.ledger.runs.map((run) => run.command)).toEqual(["pickup", "handback"]);
+  });
+
+  describe("a failed run (#54)", () => {
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const reviewLedger = (): RunRecord[] => [
+      { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+      { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+    ];
+    /** An open PR with an approved plan, as a review or a fix finds it. */
+    const withPr = async (verdict: "approve" | "changes" = "changes"): Promise<Rig> => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ reviews: [verdictReview(6001, verdict)] }) }));
+      r.ledger.runs.push(...reviewLedger());
+      return r;
+    };
+    /** A plan waiting for approval, and a `/approve` that starts its build. */
+    const approvedPlan = async (): Promise<Rig> => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.comments.length = 0;
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      return r;
+    };
+
+    it.each(["failed", "timeout"] as const)("a %s pickup is handed back on the issue, naming the step and how to restart", async (outcome) => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the plan run timed out" : "the plan run failed");
+      expect(r.tracker.comments[0]?.body).toContain("remove and re-add the `agent:build` label");
+      const handback = r.ledger.runs.at(-1);
+      expect(handback).toEqual(expect.objectContaining({ command: "handback", outcome: "done", commentIds: [7001] }));
+      expect(handback?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:pickup:/);
+      expect(handback).not.toHaveProperty("headSha");
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+    });
+
+    it.each(["failed", "timeout"] as const)("a %s build is handed back on the issue with both ways to restart it", async (outcome) => {
+      const r = await approvedPlan();
+      r.runner.replies.set("build", { outcome });
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the build run timed out" : "the build run failed");
+      expect(r.tracker.comments[0]?.body).toContain("remove and re-add your 👍 on the plan, or comment `/approve`");
+    });
+
+    it("a failed build doesn't count as built: a new /approve on the same plan starts another", async () => {
+      const r = await approvedPlan();
+      r.runner.replies.set("build", { outcome: "failed" });
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      const again = { id: 5003, authorId: HUMAN, body: `/approve ${PLAN}` };
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, again] }));
+      r.runner.replies.set("build", { outcome: "done", marker: { kind: "result", value: "pr", pr: 30 } });
+      await r.sources[0]?.emit(commentEvent(5003, again.body));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "build", "build"]);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it.each(["review", "fix"] as const)("a failed %s is handed back on the PR, not the issue, with a push as the way to restart", async (command) => {
+      const r = await withPr(command === "fix" ? "changes" : "approve");
+      r.runner.replies.set(command, { outcome: "failed" });
+      if (command === "fix") r.runner.replies.set("review", { commentIds: [6001] });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(30);
+      expect(r.tracker.comments[0]?.body).toContain(`the ${command} run failed`);
+      expect(r.tracker.comments[0]?.body).toContain("push a commit to the PR");
+      expect(r.tracker.comments[0]?.body).not.toContain("/retry");
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", commentIds: [7001] }));
+      expect(r.ledger.runs.at(-1)).not.toHaveProperty("headSha");
+      // Nothing else starts: no merge, no second review.
+      expect(r.tracker.writes).toEqual(["comment"]);
+    });
+
+    it("a failed review leaves the later hand-backs for this PR to fire as before", async () => {
+      const r = await withPr("approve");
+      r.tracker.states.set(
+        7,
+        ticket({
+          comments: [planComment, approve],
+          pr: prState({ reviews: [verdictReview(6001, "approve")], unresolvedThreads: 2 }),
+        }),
+      );
+      r.runner.replies.set("review", { outcome: "failed" });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.ledger.runs.filter((run) => run.command === "handback")).toHaveLength(1);
+      // A later check run on the same, now-reviewed head still finds the approval blocked by a thread and says so once.
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A });
+      await r.sources[0]?.emit({
+        type: "checks-completed",
+        repo: REPO,
+        id: `checks-completed:${SHA_A}:1:${AT}`,
+        sha: SHA_A,
+        checkSuiteId: 1,
+        appId: 15368,
+        conclusion: "success",
+        updatedAt: AT,
+      });
+      await settle(r.launcher);
+      expect(r.ledger.runs.filter((run) => run.command === "handback")).toHaveLength(2);
+      expect(r.ledger.runs.filter((run) => run.command === "handback").at(-1)).toHaveProperty("headSha", SHA_A);
+    });
+
+    it("a failed review with no open PR is handed back on the issue", async () => {
+      const r = await withPr("approve");
+      r.runner.replies.set("review", async () => {
+        r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ open: false }) }));
+        return { outcome: "failed", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+      });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+    });
+
+    const cancelled: [string, () => Promise<Rig>, (r: Rig) => LauncherEvent][] = [
+      ["pickup", () => rig(), () => labelled()],
+      ["build", approvedPlan, () => commentEvent(5002, approve.body)],
+      ["review", () => withPr("approve"), () => headEvent()],
+      [
+        "fix",
+        async () => {
+          const r = await withPr("changes");
+          r.runner.replies.set("review", { commentIds: [6001] });
+          return r;
+        },
+        () => headEvent(),
+      ],
+    ];
+    it.each(cancelled)("a cancelled %s posts nothing", async (command, setup, event) => {
+      const r = await setup();
+      r.runner.replies.set(command as RunnerCommand, { outcome: "cancelled" });
+      await r.sources[0]?.emit(event(r));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toContain(command);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs.some((run) => run.command === "handback")).toBe(false);
+    });
+
+    it("says in fixed words that a usage limit was hit, and copies none of the run's text", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed", usageLimit: true });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.body).toBe(
+        "Handing this back to you: the plan run failed. Claude Code hit its usage limit, so wait for it to reset before restarting. " +
+          "To start it again, remove and re-add the `agent:build` label.",
+      );
+    });
+
+    it("a failure that isn't a usage limit gets no usage-limit sentence", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.tracker.comments[0]?.body).not.toContain("usage limit");
+    });
+
+    it("a stopped launcher posts nothing for the run it cut short", async () => {
+      const r = await rig();
+      const started = gate();
+      r.runner.replies.set("pickup", (_request, signal) => {
+        started.open();
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => resolve({ outcome: "cancelled", marker: null, sessionId: null, commentIds: [], durationMs: 1 })),
+        );
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      await r.launcher.stop();
+      expect(r.tracker.comments).toEqual([]);
+    });
   });
 
   describe("after a review", () => {

@@ -3,7 +3,7 @@ import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
 import { promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
-import { StreamReader, type StreamSummary } from "./stream.js";
+import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import { createWorktree, originMatches, originUrl, removeWorktree, WorktreeError } from "./worktree.js";
 
 /**
@@ -188,6 +188,8 @@ export class LocalRunner implements Runner {
         sessionId: summary?.sessionId ?? null,
         commentIds: summary?.commentIds ?? [],
         durationMs: Math.max(0, Math.round(now() - started)),
+        // A flag for the handback wording (#54), set only for a failed run. The message itself goes no further.
+        ...(outcome === "failed" && summary !== undefined && usageLimitHit(summary.resultText) ? { usageLimit: true } : {}),
         // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
         ...(summary?.costUsd === undefined ? {} : { costUsd: summary.costUsd }),
         ...(summary?.numTurns === undefined ? {} : { numTurns: summary.numTurns }),

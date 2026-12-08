@@ -672,11 +672,11 @@ const verdictRows: Row[] = [
   { name: "no PR in state → ignore", event: finished(), state: planned(), history: planLedger, expected: ignore },
   { name: "closed PR → ignore", event: finished(), state: withPr([review(1, "approve", SHA_A)], { open: false }), history: reviewed(1), expected: ignore },
   {
-    name: "a finished review that failed → ignore",
+    name: "a finished review that failed → handback, never a fix or a merge",
     event: finished({ outcome: "failed" }),
     state: withPr([review(1, "changes", SHA_A)]),
     history: reviewed(1),
-    expected: ignore,
+    expected: { action: "handback", pr: PR, failedRunId: "run:1" },
   },
   {
     name: "a finished run that isn't a review → ignore",
@@ -1338,6 +1338,146 @@ const handbackRows: Row[] = [
   },
 ];
 
+// ---- A run that ended failed or timeout (#54) ----
+
+/** The ledger entry for the hand-back that answered the `run-finished` event `id`. */
+const failureHandback = (id = "run:1", over: Partial<RunRecord> = {}): RunRecord => run("handback", { commentIds: [800], failedRunId: id, ...over });
+
+const failedRunRows: Row[] = [
+  ...(["failed", "timeout"] as const).flatMap((outcome): Row[] => [
+    {
+      name: `a ${outcome} pickup → handback on the issue, naming the step and the label`,
+      event: finished({ command: "pickup", outcome }),
+      state: ticket(),
+      expected: {
+        action: "handback",
+        issue: ISSUE,
+        failedRunId: "run:1",
+        reason: expect.stringContaining(`the plan run ${outcome === "timeout" ? "timed out" : "failed"}. To start it again, remove and re-add the \`agent:build\` label`),
+      },
+    },
+    {
+      name: `a ${outcome} build → handback on the issue, naming the 👍 and /approve`,
+      event: finished({ command: "build", outcome }),
+      state: planned([approval]),
+      history: planLedger,
+      expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining("remove and re-add your 👍 on the plan, or comment `/approve`") },
+    },
+    {
+      name: `a ${outcome} review → handback on the PR, naming a push and no /retry`,
+      event: finished({ command: "review", outcome }),
+      state: withPr([]),
+      history: builtLedger,
+      expected: { action: "handback", pr: PR, reason: expect.stringContaining("push a commit to the PR") },
+    },
+    {
+      name: `a ${outcome} fix → handback on the PR`,
+      event: finished({ command: "fix", outcome }),
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: reviewed(1),
+      expected: { action: "handback", pr: PR, reason: expect.stringContaining("the fix run") },
+    },
+  ]),
+  {
+    name: "a failed review with no open PR → handback on the issue",
+    event: finished({ command: "review", outcome: "failed" }),
+    state: withPr([], { open: false }),
+    history: builtLedger,
+    expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining("the review run failed") },
+  },
+  {
+    name: "a failed fix with no PR in state → handback on the issue",
+    event: finished({ command: "fix", outcome: "failed" }),
+    state: planned([approval]),
+    history: builtLedger,
+    expected: { action: "handback", issue: ISSUE },
+  },
+  {
+    name: "the same failed run reported again → ignore, so no second comment",
+    event: finished({ command: "build", outcome: "failed" }),
+    state: planned([approval]),
+    history: [...planLedger, failureHandback()],
+    expected: { action: "ignore", reason: expect.stringContaining("already handed back") },
+  },
+  {
+    name: "a different failed run of the same step gets its own comment → handback",
+    event: finished({ id: "run:2", command: "build", outcome: "failed" }),
+    state: planned([approval]),
+    history: [...planLedger, failureHandback("run:1")],
+    expected: { action: "handback", failedRunId: "run:2" },
+  },
+  {
+    name: "a cancelled run → ignore, whatever the step",
+    event: finished({ command: "build", outcome: "cancelled" }),
+    state: planned([approval]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a run that asked a question → ignore",
+    event: finished({ command: "pickup", outcome: "question" }),
+    state: ticket(),
+    expected: ignore,
+  },
+  {
+    name: "a failed run for another ticket → ignore",
+    event: finished({ command: "pickup", outcome: "failed", issue: 99 }),
+    state: ticket(),
+    expected: ignore,
+  },
+  {
+    name: "a ticket that was /stopped still hears that its run failed → handback",
+    event: finished({ command: "build", outcome: "failed" }),
+    state: planned([approval, comment(600, "/stop")]),
+    history: planLedger,
+    expected: { action: "handback", failedRunId: "run:1" },
+  },
+  {
+    name: "a usage limit adds the fixed sentence",
+    event: finished({ command: "build", outcome: "failed", usageLimit: true }),
+    state: planned([approval]),
+    history: planLedger,
+    expected: { action: "handback", reason: expect.stringContaining("Claude Code hit its usage limit, so wait for it to reset before restarting") },
+  },
+  // After a failed build, a new approval of the same plan still starts a build: the hand-back changes nothing the approvals read.
+  {
+    name: "a new /approve after a failed build and its hand-back → build",
+    event: commentEvent(600),
+    state: planned([approval, comment(600, "/approve")]),
+    history: [...planLedger, run("build", { planId: PLAN1, triggerCommentId: 501, outcome: "failed" }), failureHandback()],
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 600 },
+  },
+  {
+    name: "a new 👍 after a failed build and its hand-back → build",
+    event: reactionEvent(500, THUMB + 1),
+    state: thumbed([thumb(THUMB + 1)]),
+    history: [...planLedger, thumbBuild({ outcome: "failed" }), failureHandback()],
+    expected: { action: "build", planId: PLAN1, triggerReactionId: THUMB + 1 },
+  },
+  // The failure hand-back isn't one of the "ran out" hand-overs other decisions look for.
+  {
+    name: "a failed-pickup hand-back doesn't count as the plan rounds having run out → handback when they do",
+    event: labelled(),
+    state: ticket(),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), planRun(3, PLAN1), failureHandback()],
+    expected: { action: "handback", reason: expect.stringContaining("plan rounds are used") },
+  },
+  {
+    name: "a failed-pickup hand-back doesn't stop a relabel from starting a new plan → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [run("pickup", { outcome: "failed" }), failureHandback()],
+    expected: pickup,
+  },
+  {
+    name: "a failed review's hand-back doesn't hide an approved PR's unresolved thread → handback",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1 }),
+    history: [...reviewed(1), failureHandback()],
+    expected: { action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") },
+  },
+];
+
 const otherRows: Row[] = [
   {
     name: "an issue edit doesn't start work → ignore",
@@ -1368,6 +1508,7 @@ describe("decide", () => {
     ["/stop and the label", stopRows],
     ["comments posted by the launcher", launcherRows],
     ["handbacks", handbackRows],
+    ["a run that failed or timed out (#54)", failedRunRows],
     ["other events", otherRows],
   ];
   for (const [title, rows] of groups) {

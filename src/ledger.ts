@@ -38,6 +38,7 @@ const runRecordSchema = z.strictObject({
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),
   headSha: sha.optional(),
+  failedRunId: z.string().min(1).optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   mergeCommitSha: sha.optional(),
   costUsd: z.number().finite().nonnegative().optional(),
