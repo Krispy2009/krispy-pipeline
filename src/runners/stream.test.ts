@@ -67,6 +67,14 @@ describe("postedCommentId", () => {
   ])("doesn't count %s", (_name, command, output) => {
     expect(postedCommentId(command, output, REPO)).toBeUndefined();
   });
+
+  it("refuses a review reply reshaped by --jq, though the same post unfiltered counts (#53)", () => {
+    const post = "gh api repos/acme/widgets/pulls/52/reviews --input .krispy/review-52.json";
+    const at = "https://github.com/acme/widgets/pull/52#pullrequestreview-6237621420";
+    const reshaped = JSON.stringify({ id: 6237621420, url: at });
+    expect(postedCommentId(`${post} --jq "{id: .id, url: .html_url}"`, reshaped, REPO)).toBeUndefined();
+    expect(postedCommentId(post, JSON.stringify({ id: 6237621420, html_url: at }), REPO)).toBe(6237621420);
+  });
 });
 
 const line = (value: unknown): string => `${JSON.stringify(value)}\n`;

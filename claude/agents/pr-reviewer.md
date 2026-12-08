@@ -88,6 +88,8 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --input .krispy/review-<n>.json
 
 Post only this way. Never post with an inline `-f body=…` or any command that has a newline in it, and never write the payload anywhere else.
 
+Run the command **exactly as shown and add nothing**: no `--jq`, `-q`, `--template`, `--silent`, no redirection. The launcher reads the new review's ID from GitHub's full JSON reply. A reshaped reply isn't recorded, and a review the launcher didn't record doesn't count as your verdict (ADR 0003), so the PR stalls until a person steps in. The launcher can't accept a filtered reply, because a filter can print any ID. The full reply has the `id` you need in steps 2 and 6.
+
 ```json
 {
   "commit_id": "<headRefOid>",

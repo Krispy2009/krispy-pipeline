@@ -584,6 +584,25 @@ describe("launcher", () => {
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", headSha: SHA_A }));
     });
 
+    it("a review run that recorded no review ID hands the PR back once for that head, and doesn't merge (#53)", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, approved());
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+      );
+      // The PR shows an approval, but the run didn't record its ID.
+      r.runner.replies.set("review", { commentIds: [] });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.tracker.writes).toEqual(["comment"]);
+      expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("no review it posted could be recorded") }]);
+      expect(r.tracker.merges).toEqual([]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", headSha: SHA_A }));
+    });
+
     it("an approval waits for the checks, then a completed suite merges", async () => {
       const r = await reviewed("approve", { checks: "pending" });
       expect(r.tracker.writes).toEqual([]);
@@ -606,7 +625,10 @@ describe("launcher", () => {
       r.runner.replies.set("review", { commentIds: [] });
       await r.sources[0]?.emit(headEvent());
       await settle(r.launcher);
-      expect(r.tracker.writes).toEqual([]);
+      // No merge and no fix: the only write is the handback that says the review couldn't be recorded (#53).
+      expect(r.tracker.merges).toEqual([]);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
+      expect(r.tracker.writes).toEqual(["comment"]);
     });
   });
 
