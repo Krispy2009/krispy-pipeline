@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { awaitingApproval } from "./awaiting.js";
 import { configDir, loadProjects, type Project } from "./config.js";
 import type { EventSource } from "./events.js";
 import { createGitHubClient } from "./github/client.js";
@@ -37,6 +38,8 @@ export interface BuildContext {
   log: Logger;
   /** Hand this to each source as its error callback, so an abandoned event is logged loudly. */
   onSourceError: (repo: string, error: unknown) => void;
+  /** The run ledger, so a source can tell which plans are still waiting for approval (#50). */
+  ledger: Ledger;
 }
 
 export interface MainDeps {
@@ -65,6 +68,7 @@ export function buildConcrete(context: BuildContext): Parts {
           repos: projects.map((project) => project.repo),
           ...(triggerLabel === undefined ? {} : { triggerLabel }),
           cursorFile: cursorPath(env),
+          awaitingApproval: async (repo) => awaitingApproval(await context.ledger.load(), repo),
           onError: context.onSourceError,
         });
     }
@@ -91,14 +95,16 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
 
   // The sources need a callback into the launcher they feed, and the launcher needs the sources.
   const late: { launcher?: Launcher } = {};
+  const ledger = deps.ledger ?? createLedger(ledgerPath(env));
   const { tracker, runner, sources } = (deps.build ?? buildConcrete)({
     projects,
     config,
     env,
     log,
     onSourceError: (repo, error) => late.launcher?.reportSourceError(repo, error),
+    ledger,
   });
-  const launcher = createLauncher({ sources, tracker, runner, ledger: deps.ledger ?? createLedger(ledgerPath(env)), projects, log });
+  const launcher = createLauncher({ sources, tracker, runner, ledger, projects, log });
   late.launcher = launcher;
 
   // Registered before `start()`: it waits for the first full poll, and runs can begin during it. A signal in that

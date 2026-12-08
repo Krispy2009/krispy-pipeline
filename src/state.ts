@@ -11,6 +11,19 @@ export interface CommentState {
   id: number;
   authorId: number;
   body: string;
+  /**
+   * The 👍 (`+1`) reactions on the comment, read only for comments that carry a plan marker (#50). Absent means they
+   * weren't read, which never counts as "none was added" for a decision that needs one.
+   */
+  reactions?: ReactionState[];
+}
+
+/** One reaction on a comment. Its ID is new every time a person adds it, so a removed and re-added 👍 is a different one. */
+export interface ReactionState {
+  id: number;
+  userId: number;
+  /** GitHub's name for it: `+1` is 👍. */
+  content: string;
 }
 
 /** A PR review. `commitId` is the commit it was left on. */
@@ -74,6 +87,11 @@ export interface RunRecord {
   outcome: RunOutcome;
   /** The command comment the run was started from. A comment listed here has been acted on and never counts again. */
   triggerCommentId?: number;
+  /**
+   * The 👍 reaction a `build` was approved by, in place of a `/approve` comment (#50). Like `triggerCommentId`, a
+   * reaction listed here has been acted on and never starts another build.
+   */
+  triggerReactionId?: number;
   /** Comments and reviews the run created. A verdict is trusted only if its ID is listed here (ADR 0003). */
   commentIds: number[];
   /** The Claude session the run used, so a later run can resume it (see `sessionToResume`). */

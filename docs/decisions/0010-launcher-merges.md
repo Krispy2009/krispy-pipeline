@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The 3-review cap from [0009](0009-review-budget.md) stands.
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The 3-review cap from [0009](0009-review-budget.md) stands. Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below.
 
 ## Context
 
@@ -20,7 +20,7 @@ Two facts about GitHub shape the answer:
   3. no review thread is unresolved;
   4. no more than 3 agent reviews have been used on the PR (0009), and an `approve` from the third counts. A PR that needs a fourth goes back to a human, as before;
   5. the ticket has not been stopped (see below) and its trigger label is still on it;
-  6. the plan the build followed was posted by a launcher `pickup` run and approved by an allowlisted numeric ID, and the issue body has not been edited since (a new plan and a new approval are needed first).
+  6. the plan the build followed was posted by a launcher `pickup` run and approved by an allowlisted numeric ID (a `/approve` comment that still stands, or a 👍 the ledger recorded, see the amendment below), and the issue body has not been edited since (a new plan and a new approval are needed first).
 - **The merge is pinned to the approved head.** It names the head SHA, so a push that lands between the check and the merge makes GitHub refuse it instead of merging code nobody reviewed.
 - **Drafts.** `/build` opens PRs as drafts, and GitHub won't merge a draft. So the merge step marks the PR ready and then merges. This is the launcher's step; an agent still never marks a PR ready.
 - **A refused merge fails closed.** A conflict, a ruleset, a moved head or any other refusal posts one comment saying why, is recorded in the ledger, and returns the PR to a human. No retry. A failed check about the conditions is "not passed", never "passed".
@@ -41,3 +41,13 @@ Two facts about GitHub shape the answer:
 - The ticket body is the main place a bad instruction can get in: anyone who can edit it, or start a run, is effectively writing code that merges. That is why the allowlist, the plan approval and the "edited since approval" rule matter more than before.
 - The no-merge limit stops being something a token enforces. The ruleset covers direct pushes, force-pushes, deletion and merges without a PR and green checks, and an admin token (the human's, in BYO-token mode) can still change the ruleset itself. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the allowlist and the deny list, as they did.
 - Revoking this means a new ADR that supersedes it.
+
+## Amendment, 2026-12-08: condition 6 and a 👍 approval
+
+[0003](0003-trust-by-identity.md) (amended the same day) lets a 👍 on the latest launcher plan, from an allowlisted numeric ID, approve the plan as `/approve` does. Condition 6 checks that the approval the build ran on is still there, so it has to say what that means for a 👍:
+
+- **A build started by a `/approve` is checked as before.** The comment must still exist, still say `/approve` (naming the plan, if it names one), be from an allowlisted ID, and not be one a launcher run posted. Deleting or editing it fails the condition.
+- **A build started by a 👍 stands on what the ledger recorded** (`triggerReactionId` on the `build` record). Removing the 👍 after the build started does **not** fail the condition. The launcher checked the reaction (a `+1` from an allowlisted ID on the latest launcher plan) before it started the build, nothing records reactions to check them again, and a reaction can't be edited. The rest of condition 6 still holds for it: the build followed the latest plan, and the issue body has not been edited since the plan was written. A `/stop` posted after that plan stops the merge, as one after the `/approve` does for the other kind.
+- A build record with neither a `triggerCommentId` nor a `triggerReactionId` fails the condition, as it did.
+
+The asymmetry is deliberate. A comment is something a person can retract by deleting it, and the merge then waits for them. A 👍 that was given and seen carries no more than the build already did; a later removal is a change of mind that `/stop` or removing the trigger label expresses better.

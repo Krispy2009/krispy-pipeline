@@ -25,6 +25,8 @@ export function objectKey(event: LauncherEvent): string {
       return `head:${event.repo}:${event.pr}`;
     case "checks-completed":
       return `checks-completed:${event.repo}:${event.sha}:${event.checkSuiteId}`;
+    case "reaction":
+      return `reaction:${event.repo}:${event.reactionId}`;
   }
 }
 

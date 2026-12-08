@@ -277,6 +277,111 @@ describe("launcher", () => {
     expect(r.ledger.runs.find((run) => run.command === "build")?.triggerCommentId).toBe(5002);
   });
 
+  describe("a 👍 on the plan (#50)", () => {
+    const reactionEvent = (reactionId: number): LauncherEvent => ({
+      type: "reaction",
+      repo: REPO,
+      id: `reaction:5001:${reactionId}`,
+      issue: 7,
+      commentId: 5001,
+      reactionId,
+      userId: HUMAN,
+      content: "+1",
+      createdAt: AT,
+    });
+    const thumbed = (...reactionIds: number[]): TicketState =>
+      ticket({ comments: [{ ...planComment, reactions: reactionIds.map((id) => ({ id, userId: HUMAN, content: "+1" })) }] });
+    /** A ticket whose plan was posted by a launcher `pickup` run and is waiting for approval. */
+    async function waiting(): Promise<Rig> {
+      const r = await rig();
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY });
+      r.tracker.states.set(7, thumbed(4001));
+      return r;
+    }
+    /** A launcher started again over the same tracker, runner and ledger: it has no dedupe memory, only the ledger. */
+    async function restarted(r: Rig): Promise<Rig> {
+      await r.launcher.stop();
+      const sources = [new FakeSource()];
+      const launcher = createLauncher({
+        sources,
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        projects: [project()],
+        log: createLogger({ write: () => undefined }),
+      });
+      await launcher.start();
+      return { ...r, sources, launcher };
+    }
+
+    it("starts the build for that plan and records the reaction, not a comment", async () => {
+      const r = await waiting();
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      const build = r.ledger.runs.find((run) => run.command === "build");
+      expect(build).toEqual(expect.objectContaining({ outcome: "done", planId: PLAN, triggerReactionId: 4001 }));
+      expect(build).not.toHaveProperty("triggerCommentId");
+    });
+
+    it("one reaction starts one build, even when the build failed and the event comes again", async () => {
+      const r = await waiting();
+      r.runner.replies.set("build", { outcome: "failed" });
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await settle(r.launcher);
+      // The same reaction in a later poll after a restart: the dedupe memory is gone, the ledger isn't.
+      const again = await restarted(r);
+      await again.sources[0]?.emit(reactionEvent(4001));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+    });
+
+    it("a 👍 removed and added again after the build was done starts no second build", async () => {
+      const r = await waiting();
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await settle(r.launcher);
+      r.tracker.states.set(7, thumbed(4002));
+      await r.sources[0]?.emit(reactionEvent(4002));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+    });
+
+    it("a build the launcher cut short doesn't use up the 👍, so it can start again", async () => {
+      const r = await waiting();
+      const started = gate();
+      r.runner.replies.set("build", (_request, signal) => {
+        started.open();
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => resolve({ outcome: "cancelled", marker: null, sessionId: null, commentIds: [], durationMs: 1 })),
+        );
+      });
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await started.promise;
+      await r.launcher.stop();
+      const build = r.ledger.runs.find((run) => run.command === "build");
+      expect(build).toEqual(expect.objectContaining({ outcome: "cancelled" }));
+      expect(build?.triggerReactionId).toBeUndefined();
+    });
+
+    it("a runner that throws before starting doesn't use up the 👍", async () => {
+      const r = await waiting();
+      r.runner.replies.set("build", async () => Promise.reject(new Error("could not get a GitHub token")));
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await settle(r.launcher);
+      const failed = r.ledger.runs.find((run) => run.command === "build");
+      expect(failed).toEqual(expect.objectContaining({ outcome: "failed" }));
+      expect(failed?.triggerReactionId).toBeUndefined();
+    });
+
+    it("a payload for a 👍 that is gone by the time the launcher looks starts nothing", async () => {
+      const r = await waiting();
+      r.tracker.states.set(7, thumbed());
+      await r.sources[0]?.emit(reactionEvent(4001));
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+    });
+  });
+
   it("records a runner that throws as a failed run", async () => {
     const r = await rig();
     r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));

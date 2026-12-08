@@ -61,6 +61,10 @@ export function checksCompletedEventId(sha: string, checkSuiteId: number, update
   return `checks-completed:${sha}:${checkSuiteId}:${updatedAt}`;
 }
 
+export function reactionEventId(commentId: number, reactionId: number): string {
+  return `reaction:${commentId}:${reactionId}`;
+}
+
 // ---- Schemas ----
 
 /** Lowercased `owner/name`. GitHub names are case-insensitive, so sources lowercase them to agree on IDs. */
@@ -126,6 +130,24 @@ const checksCompleted = z.strictObject({
   updatedAt: timestamp,
 });
 
+/**
+ * A reaction on an issue comment. Adding one changes neither the comment's `updated_at` nor the issue's events, so a
+ * source has to look for it. Only a doorbell: `decide()` reads the reactions in the ticket's state, never this payload.
+ */
+const reaction = z.strictObject({
+  type: z.literal("reaction"),
+  repo,
+  id: z.string(),
+  issue: number,
+  commentId: number,
+  reactionId: number,
+  /** Who reacted. */
+  userId: numericId,
+  /** GitHub's name for the reaction: `+1` is 👍. */
+  content: z.string().min(1),
+  createdAt: timestamp,
+});
+
 /** The ID an event must carry, derived from its own fields. */
 function expectedId(event: z.output<typeof union>): string {
   switch (event.type) {
@@ -139,10 +161,12 @@ function expectedId(event: z.output<typeof union>): string {
       return headEventId(event.pr, event.sha);
     case "checks-completed":
       return checksCompletedEventId(event.sha, event.checkSuiteId, event.updatedAt);
+    case "reaction":
+      return reactionEventId(event.commentId, event.reactionId);
   }
 }
 
-const union = z.discriminatedUnion("type", [labelled, comment, issueEdited, prHeadChanged, checksCompleted]);
+const union = z.discriminatedUnion("type", [labelled, comment, issueEdited, prHeadChanged, checksCompleted, reaction]);
 
 /**
  * Every event a source can emit. Adding a type is an additive change (ADR 0008). An event whose `id` isn't the one

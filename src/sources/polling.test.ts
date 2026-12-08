@@ -9,6 +9,7 @@ import {
   ghComment,
   ghIssue,
   ghPull,
+  ghReaction,
   ghSuite,
   labeledEvent,
   SHA_A,
@@ -514,5 +515,178 @@ describe("PollingSource", () => {
     await tick();
     expect(events[0]?.repo).toBe(WIDGETS);
     expect(Object.keys(JSON.parse(await readFile(join(dir, "cursor.json"), "utf8")).repos)).toEqual([WIDGETS]);
+  });
+});
+
+describe("PollingSource: 👍 on a plan waiting for approval (#50)", () => {
+  const PLAN = 500;
+  const reactionsPath = (commentId: number): string => `/repos/${WIDGETS}/issues/comments/${commentId}/reactions?content=%2B1&per_page=100`;
+  const waiting = (): ((repo: string) => Promise<{ issue: number; commentId: number }[]>) => async () => [{ issue: 7, commentId: PLAN }];
+  /** The plan comment is old, so the comment poll never reports it. */
+  const planned = (): ReturnType<FakeGitHub["repo"]> => {
+    const w = github.repo(WIDGETS);
+    w.comments.push(ghComment(PLAN, WIDGETS, 7, 1001, "## Plan p7-1", at(-3600)));
+    return w;
+  };
+
+  it("emits a reaction event for a new 👍, with the reacting user's numeric ID", async () => {
+    const w = planned();
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    await tick();
+    expect(events).toEqual([
+      {
+        type: "reaction",
+        repo: WIDGETS,
+        id: "reaction:500:4001",
+        issue: 7,
+        commentId: PLAN,
+        reactionId: 4001,
+        userId: 1001,
+        content: "+1",
+        createdAt: at(20),
+      },
+    ]);
+    expect(LauncherEventSchema.safeParse(events[0]).success).toBe(true);
+  });
+
+  it("emits a 👍 from any user: the allowlist is decide()'s check, not the source's", async () => {
+    const w = planned();
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 999, "+1", at(20))];
+    await tick();
+    expect(events).toMatchObject([{ type: "reaction", userId: 999 }]);
+  });
+
+  it("reports each reaction once, however many polls see it", async () => {
+    const w = planned();
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    await tick();
+    await tick();
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4001"]);
+  });
+
+  it("reports a 👍 that was removed and added again, because the new one has a new ID", async () => {
+    const w = planned();
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    await tick();
+    w.reactions[PLAN] = [];
+    await tick();
+    w.reactions[PLAN] = [ghReaction(4002, 1001, "+1", at(100))];
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4001", "reaction:500:4002"]);
+  });
+
+  it("asks only for 👍: another reaction, or one from a deleted user, emits nothing", async () => {
+    const w = planned();
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "heart", at(20)), { id: 4002, user: null, content: "+1", created_at: at(21) }];
+    await tick();
+    expect(events).toEqual([]);
+    expect(github.calls).toContain(reactionsPath(PLAN));
+  });
+
+  it("reads nothing for a comment that isn't waiting for approval", async () => {
+    const w = planned();
+    w.comments.push(ghComment(600, WIDGETS, 7, 1001, "some other comment", at(-3600)));
+    w.reactions[600] = [ghReaction(4001, 1001, "+1", at(20))];
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    await tick();
+    expect(events).toEqual([]);
+    expect(github.calls.filter((call) => call.includes("/reactions"))).toEqual([reactionsPath(PLAN), reactionsPath(PLAN)]);
+  });
+
+  it("reads no reactions at all when nothing is waiting, or no source of waiting plans was given", async () => {
+    const w = planned();
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    const nothing = await run({ awaitingApproval: async () => [] });
+    await nothing.tick();
+    expect(nothing.events).toEqual([]);
+    await nothing.source.stop();
+    const unset = await run();
+    await unset.tick();
+    expect(unset.events).toEqual([]);
+    expect(github.calls.filter((call) => call.includes("/reactions"))).toEqual([]);
+  });
+
+  it("stays silent about reactions that were there on the repo's first poll", async () => {
+    const w = planned();
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(-20))];
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    await tick();
+    expect(events).toEqual([]);
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(-20)), ghReaction(4002, 1001, "+1", at(30))];
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4002"]);
+  });
+
+  it("reports a 👍 on a plan that only started waiting after the first poll", async () => {
+    const w = planned();
+    let awaiting: { issue: number; commentId: number }[] = [];
+    const { events, tick } = await run({ awaitingApproval: async () => awaiting });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    await tick();
+    expect(events).toEqual([]);
+    awaiting = [{ issue: 7, commentId: PLAN }];
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4001"]);
+  });
+
+  it("skips a plan comment that was deleted and still reads the others", async () => {
+    const w = github.repo(WIDGETS);
+    w.comments.push(ghComment(501, WIDGETS, 8, 1001, "## Plan p8-1", at(-3600)));
+    w.reactions[501] = [];
+    const { events, errors, tick } = await run({
+      awaitingApproval: async () => [
+        { issue: 7, commentId: PLAN },
+        { issue: 8, commentId: 501 },
+      ],
+    });
+    w.reactions[501] = [ghReaction(4003, 1001, "+1", at(20))];
+    await tick();
+    expect(errors).toEqual([]);
+    expect(ids(events)).toEqual(["reaction:501:4003"]);
+  });
+
+  it("a failed poll doesn't mark a 👍 as reported, so the next poll still reports it", async () => {
+    const w = planned();
+    const { events, errors, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    github.failing.add(WIDGETS);
+    await tick();
+    expect(events).toEqual([]);
+    expect(errors).toHaveLength(1);
+    github.failing.delete(WIDGETS);
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4001"]);
+  });
+
+  it("reports a failure of the waiting-plans lookup against the repo, and carries on", async () => {
+    const { errors, tick } = await run({
+      awaitingApproval: async () => {
+        throw new Error("ledger unreadable");
+      },
+    });
+    await tick();
+    // One for the poll `start()` runs and one for the tick: the source kept polling after the first failure.
+    expect(errors).toHaveLength(2);
+    expect(errors.every((e) => e.repo === WIDGETS)).toBe(true);
+  });
+
+  it("keeps the 👍 it has reported in the cursor, and reads a cursor written before reactions existed", async () => {
+    const w = planned();
+    const old = {
+      version: 1,
+      repos: { [WIDGETS]: { lastIssueEventId: 0, commentsSince: at(-10), commentsAtSince: [], bodyHashes: {}, heads: {}, checkSuites: {} } },
+    };
+    await writeFile(join(dir, "cursor.json"), JSON.stringify(old));
+    const { events, tick } = await run({ awaitingApproval: waiting() });
+    w.reactions[PLAN] = [ghReaction(4001, 1001, "+1", at(20))];
+    await tick();
+    expect(ids(events)).toEqual(["reaction:500:4001"]);
+    expect(JSON.parse(await readFile(join(dir, "cursor.json"), "utf8")).repos[WIDGETS].reactions).toEqual({ "500": [4001] });
   });
 });

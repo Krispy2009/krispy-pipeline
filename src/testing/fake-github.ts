@@ -17,6 +17,8 @@ export interface FakeRepo {
   threads: Record<number, { isResolved: boolean }[]>;
   /** PR number to the refusal its next merge gets, as GitHub would send it. */
   mergeRefusals: Record<number, { status: number; message: string }>;
+  /** Comment ID to its reactions, as `GET /issues/comments/{id}/reactions` lists them. A comment not in `comments` is a 404. */
+  reactions: Record<number, unknown[]>;
 }
 
 /** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
@@ -67,6 +69,7 @@ export class FakeGitHub implements GitHubClient {
         statuses: {},
         threads: {},
         mergeRefusals: {},
+        reactions: {},
       };
       this.repos.set(name, repo);
     }
@@ -208,6 +211,14 @@ export class FakeGitHub implements GitHubClient {
       if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
       return found;
     }
+    const reactions = /^\/issues\/comments\/(\d+)\/reactions$/.exec(rest);
+    if (reactions !== null) {
+      const commentId = Number(reactions[1]);
+      if (!repo.comments.some((c) => c.id === commentId)) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
+      const content = query.get("content");
+      const all = (repo.reactions[commentId] ?? []).filter((r) => content === null || (r as { content?: string }).content === content);
+      return page(all, query);
+    }
     const issueComments = /^\/issues\/(\d+)\/comments$/.exec(rest);
     if (issueComments !== null) {
       const mine = repo.comments
@@ -275,6 +286,11 @@ export function ghComment(
     created_at: updatedAt,
     updated_at: updatedAt,
   };
+}
+
+/** A reaction on a comment. `content` is GitHub's name for it: `+1` is 👍, `heart` is ❤️. */
+export function ghReaction(id: number, userId: number, content: string, createdAt: string): unknown {
+  return { id, user: ghUser(userId), content, created_at: createdAt };
 }
 
 export function ghPull(number: number, repo: string, ref: string, sha: string, authorId = 1, draft = false): unknown {

@@ -33,6 +33,11 @@ const repoCursorSchema = z.strictObject({
   heads: z.record(z.string().regex(/^\d+$/), sha),
   /** Completed check suites already reported per head SHA, as `<suiteId>:<updatedAt>`. */
   checkSuites: z.record(sha, z.array(z.string())),
+  /**
+   * 👍 reaction IDs already reported, per plan comment ID, for the comments waiting for approval (#50). Optional so a
+   * cursor file written before reactions were read still loads.
+   */
+  reactions: z.record(z.string().regex(/^\d+$/), z.array(positive)).optional(),
 });
 
 export type RepoCursor = z.output<typeof repoCursorSchema>;

@@ -2,7 +2,8 @@ import { z } from "zod";
 import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
 import { GitHubApiError, GitHubGraphQLError, stripControl } from "../github/errors.js";
-import type { ChecksState, CommentState, PrState, ReviewState, TicketState } from "../state.js";
+import { lastMarker } from "../markers.js";
+import type { ChecksState, CommentState, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
 import type { MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** GitHub's REST pages hold at most 100. A ticket with more pages than this fails closed rather than reading half. */
@@ -24,7 +25,14 @@ const issueSchema = z.object({
   state: z.enum(["open", "closed"]),
   labels: z.array(z.union([z.string(), z.object({ name: z.string() })])),
 });
-const commentSchema = z.object({ id, body: z.string().nullable(), user });
+const commentSchema = z.object({
+  id,
+  body: z.string().nullable(),
+  user,
+  // The rollup GitHub puts on a comment. Only its `+1` count is used, to skip a request for a plan nobody 👍'd.
+  reactions: z.object({ "+1": z.number().int().nonnegative().optional() }).optional(),
+});
+const reactionSchema = z.object({ id, user, content: z.string() });
 const pullSchema = z.object({
   number: id,
   node_id: z.string().optional(),
@@ -136,6 +144,7 @@ export class GitHubTracker implements Tracker {
       case "labelled":
       case "comment":
       case "issue-edited":
+      case "reaction":
         return event.issue;
       case "pr-head-changed": {
         const { data } = await this.#client.get(`/repos/${repo}/pulls/${event.pr}`, pullSchema);
@@ -159,11 +168,27 @@ export class GitHubTracker implements Tracker {
       bodyHash: bodyHash(data.body),
       labels: data.labels.map((label) => (typeof label === "string" ? label : label.name)),
       // Oldest first, which is how GitHub lists them. A deleted user can leave `user: null`: no ID, so no authority.
-      comments: comments.flatMap((comment): CommentState[] =>
-        comment.user === null ? [] : [{ id: comment.id, authorId: comment.user.id, body: comment.body ?? "" }],
+      comments: await Promise.all(
+        comments.flatMap((comment) => (comment.user === null ? [] : [this.#commentState(repo, comment, comment.user.id)])),
       ),
     };
     if (pull !== undefined) state.pr = await this.#prState(repo, pull);
+    return state;
+  }
+
+  /**
+   * A comment as `decide()` sees it. A comment holding a plan marker that has a 👍 also gets those reactions (a plan is
+   * what a 👍 approves, #50), so every other comment costs no extra request. A reaction whose user is gone has no ID and
+   * so no authority: it is left out.
+   */
+  async #commentState(repo: string, comment: z.output<typeof commentSchema>, authorId: number): Promise<CommentState> {
+    const body = comment.body ?? "";
+    const state: CommentState = { id: comment.id, authorId, body };
+    if ((comment.reactions?.["+1"] ?? 0) === 0 || lastMarker(body, "plan") === undefined) return state;
+    const reactions = await this.#all(`/repos/${repo}/issues/comments/${comment.id}/reactions?content=%2B1`, reactionSchema);
+    state.reactions = reactions.flatMap((reaction): ReactionState[] =>
+      reaction.user === null ? [] : [{ id: reaction.id, userId: reaction.user.id, content: reaction.content }],
+    );
     return state;
   }
 

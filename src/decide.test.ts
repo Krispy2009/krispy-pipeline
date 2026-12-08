@@ -7,9 +7,10 @@ import {
   headEventId,
   issueEditedEventId,
   labelledEventId,
+  reactionEventId,
   type LauncherEvent,
 } from "./events.js";
-import type { CommentState, History, PrState, ReviewState, RunRecord, TicketState } from "./state.js";
+import type { CommentState, History, PrState, ReactionState, ReviewState, RunRecord, TicketState } from "./state.js";
 
 const REPO = "acme/widgets";
 const ISSUE = 12;
@@ -912,6 +913,202 @@ const mergeRows: Row[] = [
   },
 ];
 
+// ---- 👍 approval (#50, ADR 0003 amended 2026-12-08) ----
+
+const THUMB = 4001;
+const reactionEvent = (commentId: number, reactionId: number, over: Partial<Extract<LauncherEvent, { type: "reaction" }>> = {}): DecideEvent => ({
+  type: "reaction",
+  repo: REPO,
+  id: reactionEventId(commentId, reactionId),
+  issue: ISSUE,
+  commentId,
+  reactionId,
+  userId: HUMAN,
+  content: "+1",
+  createdAt: T2,
+  ...over,
+});
+const thumb = (id = THUMB, userId = HUMAN, content = "+1"): ReactionState => ({ id, userId, content });
+const withReactions = (base: CommentState, ...reactions: ReactionState[]): CommentState => ({ ...base, reactions });
+/** Plan 1 as comment 500, carrying `reactions`, then `extra` comments. */
+const thumbed = (reactions: ReactionState[], extra: CommentState[] = [], over: Partial<TicketState> = {}): TicketState =>
+  ticket({ comments: [withReactions(planComment(500, PLAN1), ...reactions), ...extra], ...over });
+const thumbBuild = (over: Partial<RunRecord> = {}): RunRecord => run("build", { planId: PLAN1, triggerReactionId: THUMB, ...over });
+const thumbExpected: Row["expected"] = { action: "build", planId: PLAN1, triggerReactionId: THUMB, issue: ISSUE };
+
+const reactionRows: Row[] = [
+  { name: "a 👍 from an allowlisted ID on the latest launcher plan → build", event: reactionEvent(500, THUMB), state: thumbed([thumb()]), history: planLedger, expected: thumbExpected },
+  { name: "the same in byo-token mode → build", event: reactionEvent(500, THUMB), state: thumbed([thumb()]), history: planLedger, config: byoToken, expected: thumbExpected },
+  {
+    name: "a 👍 on the new latest plan → build for that plan",
+    event: reactionEvent(550, THUMB),
+    state: ticket({ comments: [planComment(500, PLAN1), withReactions(planComment(550, PLAN2), thumb())] }),
+    history: [planRun(500, PLAN1), planRun(550, PLAN2)],
+    expected: { action: "build", planId: PLAN2, triggerReactionId: THUMB },
+  },
+  { name: "a 👍 from an ID that isn't allowlisted → ignore", event: reactionEvent(500, THUMB, { userId: STRANGER }), state: thumbed([thumb(THUMB, STRANGER)]), history: planLedger, expected: ignore },
+  { name: "a payload claiming an allowlisted user doesn't beat state → ignore", event: reactionEvent(500, THUMB, { userId: HUMAN }), state: thumbed([thumb(THUMB, STRANGER)]), history: planLedger, expected: ignore },
+  { name: "another reaction (❤️) → ignore", event: reactionEvent(500, THUMB, { content: "heart" }), state: thumbed([thumb(THUMB, HUMAN, "heart")]), history: planLedger, expected: ignore },
+  { name: "a payload saying +1 doesn't beat a state that says heart → ignore", event: reactionEvent(500, THUMB), state: thumbed([thumb(THUMB, HUMAN, "heart")]), history: planLedger, expected: ignore },
+  { name: "a 👎 → ignore", event: reactionEvent(500, THUMB, { content: "-1" }), state: thumbed([thumb(THUMB, HUMAN, "-1")]), history: planLedger, expected: ignore },
+  {
+    name: "a 👍 on an older plan → ignore",
+    event: reactionEvent(500, THUMB),
+    state: ticket({ comments: [withReactions(planComment(500, PLAN1), thumb()), planComment(550, PLAN2)] }),
+    history: [planRun(500, PLAN1), planRun(550, PLAN2)],
+    expected: ignore,
+  },
+  {
+    name: "a 👍 on any other comment → ignore",
+    event: reactionEvent(600, THUMB),
+    state: planned([withReactions(comment(600, "looks good"), thumb())]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a 👍 on a comment that quotes a plan marker no launcher run posted → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()]),
+    history: [],
+    expected: ignore,
+  },
+  { name: "a 👍 that is no longer on the plan (removed since the event) → ignore", event: reactionEvent(500, THUMB), state: thumbed([]), history: planLedger, expected: ignore },
+  { name: "a plan whose reactions weren't read → ignore", event: reactionEvent(500, THUMB), state: planned(), history: planLedger, expected: ignore },
+  { name: "a deleted plan comment → ignore", event: reactionEvent(500, THUMB), state: ticket(), history: planLedger, expected: ignore },
+  { name: "a 👍 on another ticket → ignore", event: reactionEvent(500, THUMB, { issue: 99 }), state: thumbed([thumb()]), history: planLedger, expected: ignore },
+  { name: "a closed issue → ignore", event: reactionEvent(500, THUMB), state: thumbed([thumb()], [], { open: false }), history: planLedger, expected: ignore },
+  { name: "the trigger label was removed → ignore", event: reactionEvent(500, THUMB), state: thumbed([thumb()], [], { labels: [] }), history: planLedger, expected: { action: "ignore", reason: expect.stringContaining("label") } },
+  // Once only.
+  {
+    name: "a reaction a build was already started from → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()]),
+    history: [...planLedger, thumbBuild({ outcome: "question" })],
+    expected: { action: "ignore", reason: expect.stringContaining("already acted on") },
+  },
+  {
+    name: "the same event again after the build finished → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()]),
+    history: [...planLedger, thumbBuild()],
+    expected: ignore,
+  },
+  {
+    name: "a 👍 removed and added again (a new ID) on a plan that was built → ignore",
+    event: reactionEvent(500, THUMB + 1),
+    state: thumbed([thumb(THUMB + 1)]),
+    history: [...planLedger, thumbBuild()],
+    expected: { action: "ignore", reason: expect.stringContaining("already built") },
+  },
+  {
+    name: "a 👍 on a plan a /approve already built → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()], [approval]),
+    history: builtLedger,
+    expected: ignore,
+  },
+  {
+    name: "a 👍 on a plan whose build failed → build again, as /approve would",
+    event: reactionEvent(500, THUMB + 1),
+    state: thumbed([thumb(THUMB + 1)]),
+    history: [...planLedger, thumbBuild({ outcome: "failed" })],
+    expected: { action: "build", planId: PLAN1, triggerReactionId: THUMB + 1 },
+  },
+  { name: "a 👍 while a PR is open → ignore", event: reactionEvent(500, THUMB), state: thumbed([thumb()], [], { pr: pr() }), history: planLedger, expected: ignore },
+  // Order against /stop and /changes: a person's /stop or /changes anywhere after the plan blocks the 👍, as it does a /approve.
+  {
+    name: "a /stop after the plan blocks a 👍 given before it → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()], [comment(600, "/stop")]),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "a /stop after the plan blocks a 👍 given after it, because only position counts → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()], [comment(600, "/stop"), comment(601, "later comment")]),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  { name: "a /stop before the plan doesn't block a 👍 (a relabel restarts the ticket) → build", event: reactionEvent(500, THUMB), state: ticket({ comments: [comment(499, "/stop"), withReactions(planComment(500, PLAN1), thumb())] }), history: planLedger, expected: thumbExpected },
+  { name: "a /stop from an ID that isn't allowlisted doesn't block a 👍 → build", event: reactionEvent(500, THUMB), state: thumbed([thumb()], [comment(600, "/stop", STRANGER)]), history: planLedger, expected: thumbExpected },
+  {
+    name: "a /stop a launcher run posted doesn't block a 👍 → build",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()], [comment(600, "/stop")]),
+    history: [...planLedger, run("handback", { commentIds: [600] })],
+    config: byoToken,
+    expected: thumbExpected,
+  },
+  {
+    name: "a /changes after the plan blocks the 👍 → ignore",
+    event: reactionEvent(500, THUMB),
+    state: thumbed([thumb()], [comment(600, "/changes shorter please")]),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("changes") },
+  },
+];
+
+/** Condition 6 for a build a 👍 started: the approval stands as the ledger recorded it, even once the 👍 is gone. */
+const thumbBuilt: History = [...planLedger, thumbBuild()];
+const thumbReviewed: History = [...thumbBuilt, reviewRun([1])];
+/** The plan and the PR, with no 👍 left on the plan and no /approve comment anywhere. */
+const thumbPr = (ticketOver: Partial<TicketState> = {}, over: Partial<PrState> = {}): TicketState =>
+  planned([], { pr: pr({ reviews: [review(1, "approve", SHA_A)], ...over }), ...ticketOver });
+
+const reactionMergeRows: Row[] = [
+  { name: "6: a 👍-started build merges once the 👍 was removed → merge", event: finished(), state: thumbPr(), history: thumbReviewed, expected: mergeDecision },
+  {
+    name: "6: it merges with the 👍 still on the plan → merge",
+    event: finished(),
+    state: thumbPr({ comments: [withReactions(planComment(500, PLAN1), thumb())] }),
+    history: thumbReviewed,
+    expected: mergeDecision,
+  },
+  {
+    name: "6: the issue body was edited after the plan → handback, whatever approved it",
+    event: finished(),
+    state: thumbPr({ bodyHash: "fedcba987654" }),
+    history: thumbReviewed,
+    expected: { ...prHandback, reason: expect.stringContaining("edited after the plan") },
+  },
+  {
+    name: "6: a newer plan was posted after the build → handback",
+    event: finished(),
+    state: thumbPr({ comments: [planComment(500, PLAN1), planComment(503, PLAN2)] }),
+    history: [...thumbReviewed, planRun(503, PLAN2)],
+    expected: { ...prHandback, reason: expect.stringContaining("latest plan") },
+  },
+  {
+    name: "6: a build with neither a /approve nor a 👍 on record → handback",
+    event: finished(),
+    state: thumbPr(),
+    history: [...planLedger, run("build", { planId: PLAN1 }), reviewRun([1])],
+    expected: { ...prHandback, reason: expect.stringContaining("approval") },
+  },
+  {
+    name: "5: a person's /stop after the plan stops the merge of a 👍-started build → no merge",
+    event: finished(),
+    state: thumbPr({ comments: [planComment(500, PLAN1), comment(502, "/stop")] }),
+    history: thumbReviewed,
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "5: a /stop before the plan doesn't stop it → merge",
+    event: finished(),
+    state: thumbPr({ comments: [comment(499, "/stop"), planComment(500, PLAN1)] }),
+    history: thumbReviewed,
+    expected: mergeDecision,
+  },
+  {
+    name: "5: a /stop from an ID that isn't allowlisted doesn't stop it → merge",
+    event: finished(),
+    state: thumbPr({ comments: [planComment(500, PLAN1), comment(502, "/stop", STRANGER)] }),
+    history: thumbReviewed,
+    expected: mergeDecision,
+  },
+];
+
 /** ADR 0010: a /stop or a removed label stops any further step, not only the merge. */
 const stopRows: Row[] = [
   {
@@ -1131,6 +1328,8 @@ describe("decide", () => {
     ["verdicts", verdictRows],
     ["checks completed", checksRows],
     ["merge gate (ADR 0010)", mergeRows],
+    ["👍 approval", reactionRows],
+    ["merge gate for a 👍-started build", reactionMergeRows],
     ["/stop and the label", stopRows],
     ["comments posted by the launcher", launcherRows],
     ["handbacks", handbackRows],

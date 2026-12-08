@@ -56,6 +56,10 @@ export const DENIED_TOOLS: readonly string[] = [
   "Bash(gh api *merge*)",
   "Bash(gh api *markPullRequestReadyForReview*)",
   "Bash(gh api *state=closed*)",
+  // No run adds a reaction (#50): a 👍 on the plan approves it (ADR 0003, amended 2026-12-08), and in BYO-token mode a
+  // run acts as the human. The REST path and the GraphQL mutation. Best effort, like the rest of this list.
+  "Bash(gh api *reactions*)",
+  "Bash(gh api *addReaction*)",
   ...API_WRITES,
   "Bash(git push --force:*)",
   "Bash(git push -f:*)",
