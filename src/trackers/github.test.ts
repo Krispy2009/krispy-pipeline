@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { GitHubApiError, GitHubGraphQLError } from "../github/errors.js";
 import type { LauncherEvent } from "../events.js";
 import { bodyHash } from "../events.js";
-import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghSuite, SHA_A, SHA_B } from "../testing/fake-github.js";
+import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, SHA_A, SHA_B } from "../testing/fake-github.js";
 import { combineChecks, GitHubTracker } from "./github.js";
 
 const REPO = "acme/widgets";
@@ -59,6 +59,57 @@ describe("GitHubTracker.read", () => {
     ghost.user = null;
     github.repo(REPO).comments.push(ghost);
     expect((await tracker.read(REPO, 7)).comments).toEqual([]);
+  });
+
+  describe("👍 on a plan (#50)", () => {
+    const plan = (id: number, plusOnes: number): ReturnType<typeof ghComment> => ({
+      ...ghComment(id, REPO, 7, HUMAN, `## Plan p7-202612041906\n\n<!-- krispy:plan id=p7-202612041906 -->`, AT),
+      reactions: { "+1": plusOnes, heart: 1 },
+    });
+    const reactionCalls = (github: FakeGitHub): string[] => github.calls.filter((call) => call.includes("/reactions"));
+
+    it("reads the 👍 on a plan comment, by the reacting user's numeric ID", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.comments.push(plan(10, 2));
+      repo.reactions[10] = [ghReaction(4001, HUMAN, "+1", AT), ghReaction(4002, 2002, "+1", AT), ghReaction(4003, HUMAN, "heart", AT)];
+      const state = await tracker.read(REPO, 7);
+      // Only `+1` is asked for, so the heart isn't in the answer.
+      expect(state.comments[0]?.reactions).toEqual([
+        { id: 4001, userId: HUMAN, content: "+1" },
+        { id: 4002, userId: 2002, content: "+1" },
+      ]);
+      expect(reactionCalls(github)).toEqual(["/repos/acme/widgets/issues/comments/10/reactions?content=%2B1&per_page=100&page=1"]);
+    });
+
+    it("takes the user from the numeric ID, never the login, and drops a reaction whose user was deleted", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.comments.push(plan(10, 2));
+      const spoof = ghReaction(4001, 999, "+1", AT) as { user: { id: number; login: string } };
+      spoof.user = { id: 999, login: "user1001" };
+      repo.reactions[10] = [spoof, { id: 4002, user: null, content: "+1", created_at: AT }];
+      expect((await tracker.read(REPO, 7)).comments[0]?.reactions).toEqual([{ id: 4001, userId: 999, content: "+1" }]);
+    });
+
+    it("costs no request for a plan with no 👍, or for a comment that isn't a plan", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.comments.push(plan(10, 0));
+      repo.comments.push({ ...ghComment(11, REPO, 7, HUMAN, "looks good", AT), reactions: { "+1": 3 } });
+      repo.comments.push(ghComment(12, REPO, 7, HUMAN, "no rollup at all", AT));
+      const state = await tracker.read(REPO, 7);
+      expect(reactionCalls(github)).toEqual([]);
+      for (const comment of state.comments) expect(comment).not.toHaveProperty("reactions");
+    });
+
+    it("a plan whose 👍 were removed since the rollup was read has an empty list, not a missing one", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.comments.push(plan(10, 1));
+      repo.reactions[10] = [];
+      expect((await tracker.read(REPO, 7)).comments[0]?.reactions).toEqual([]);
+    });
   });
 
   it("reads more than one page of comments", async () => {
@@ -202,6 +253,22 @@ describe("GitHubTracker.ticketFor", () => {
       label: "agent:build",
       actorId: HUMAN,
       labelledAt: AT,
+    };
+    expect(await tracker.ticketFor(REPO, event)).toBe(7);
+  });
+
+  it("takes the issue straight from a reaction event", async () => {
+    const { tracker } = setup();
+    const event: LauncherEvent = {
+      type: "reaction",
+      repo: REPO,
+      id: "reaction:10:4001",
+      issue: 7,
+      commentId: 10,
+      reactionId: 4001,
+      userId: HUMAN,
+      content: "+1",
+      createdAt: AT,
     };
     expect(await tracker.ticketFor(REPO, event)).toBe(7);
   });

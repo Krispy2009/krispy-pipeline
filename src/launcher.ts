@@ -159,6 +159,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerCommentId === undefined || outcome === "cancelled" || result === undefined
         ? {}
         : { triggerCommentId: decision.triggerCommentId }),
+      // The same rule for a 👍: a build that never got going leaves the reaction free to start it again.
+      ...(decision.triggerReactionId === undefined || outcome === "cancelled" || result === undefined
+        ? {}
+        : { triggerReactionId: decision.triggerReactionId }),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),

@@ -11,6 +11,7 @@ import {
   issueEditedEventId,
   LauncherEvent,
   labelledEventId,
+  reactionEventId,
 } from "./events.js";
 import { createPollingSource } from "./sources/polling.js";
 import { describeEventSourceContract } from "./testing/event-source-contract.js";
@@ -67,6 +68,17 @@ const valid = {
     conclusion: "success",
     updatedAt: T1,
   },
+  reaction: {
+    type: "reaction",
+    repo: REPO,
+    id: reactionEventId(900, 4001),
+    issue: 7,
+    commentId: 900,
+    reactionId: 4001,
+    userId: 101,
+    content: "+1",
+    createdAt: T1,
+  },
 } satisfies { [K in LauncherEvent["type"]]: Extract<LauncherEvent, { type: K }> };
 
 describe("LauncherEvent", () => {
@@ -113,6 +125,17 @@ describe("event IDs", () => {
     expect(labelledEventId(7, "agent:build", T1)).toBe(`labelled:7:agent:build:${T1}`);
     expect(issueEditedEventId(7, "0123456789ab")).toBe("issue-edited:7:0123456789ab");
     expect(checksCompletedEventId(SHA_A, 55, T1)).toBe(`checks-completed:${SHA_A}:55:${T1}`);
+    expect(reactionEventId(900, 4001)).toBe("reaction:900:4001");
+  });
+
+  it("gives a removed and re-added 👍 a new reaction ID, so it is a different event", () => {
+    expect(reactionEventId(900, 4002)).not.toBe(reactionEventId(900, 4001));
+  });
+
+  it("rejects a reaction event with a login, a zero user ID or an ID not derived from its fields", () => {
+    expect(LauncherEvent.safeParse({ ...valid.reaction, login: "octocat" }).success).toBe(false);
+    expect(LauncherEvent.safeParse({ ...valid.reaction, userId: 0 }).success).toBe(false);
+    expect(LauncherEvent.safeParse({ ...valid.reaction, id: reactionEventId(900, 4002) }).success).toBe(false);
   });
 
   it("gives an edited comment a new id, and an unchanged one the same id", () => {

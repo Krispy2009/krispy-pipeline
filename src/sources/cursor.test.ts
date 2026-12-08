@@ -52,6 +52,28 @@ describe("loadCursor / saveCursor", () => {
     await expect(loadCursor(file)).resolves.toEqual(sample);
   });
 
+  it("round-trips the 👍 reaction IDs already reported, per plan comment", async () => {
+    const withReactions: Cursor = {
+      version: 1,
+      repos: { "acme/widgets": { ...sample.repos["acme/widgets"]!, reactions: { "5001": [4001, 4002] } } },
+    };
+    await saveCursor(file, withReactions);
+    await expect(loadCursor(file)).resolves.toEqual(withReactions);
+  });
+
+  it("still loads a cursor written before reactions were read", async () => {
+    await saveCursor(file, sample);
+    const loaded = await loadCursor(file);
+    expect(loaded.repos["acme/widgets"]?.reactions).toBeUndefined();
+  });
+
+  it("throws on a reactions entry that isn't a list of positive IDs", async () => {
+    const bad = { version: 1, repos: { "acme/widgets": { ...sample.repos["acme/widgets"], reactions: { "5001": ["x"] } } } };
+    await saveCursor(file, sample);
+    await writeFile(file, JSON.stringify(bad));
+    await expect(loadCursor(file)).rejects.toBeInstanceOf(CursorError);
+  });
+
   it("is readable by its owner only", async () => {
     await saveCursor(file, sample);
     expect((await stat(file)).mode & 0o777).toBe(0o600);

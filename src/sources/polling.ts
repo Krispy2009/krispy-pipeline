@@ -8,10 +8,11 @@ import {
   issueEditedEventId,
   LauncherEvent,
   labelledEventId,
+  reactionEventId,
   type EventSource,
 } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
-import { RateLimitedError } from "../github/errors.js";
+import { GitHubApiError, RateLimitedError } from "../github/errors.js";
 import { cursorPath, loadCursor, saveCursor, type Cursor, type RepoCursor } from "./cursor.js";
 
 // Lives in events.ts so every source and the launcher share one class; re-exported for existing importers.
@@ -58,6 +59,13 @@ export interface PollingSourceOptions {
    * memory, so after a restart only events still under the cap are retried. Default 5.
    */
   maxDeliveryAttempts?: number;
+  /**
+   * The plan comments waiting for approval in `repo`: one per ticket whose latest launcher plan has no build yet (#50).
+   * A reaction doesn't touch a comment's `updated_at` and isn't an issue event, so the only way to see a 👍 is to look
+   * at these comments, one extra request each per poll. Without it no reaction is read. The source learns nothing
+   * from the answer except where to look: `decide()` checks every reaction it is told about.
+   */
+  awaitingApproval?: (repo: string) => Promise<readonly AwaitingPlan[]>;
   /** Where the cursor lives. Defaults to `$XDG_STATE_HOME/krispy-pipeline/cursor.json`. */
   cursorFile?: string;
   /** Called when one repo's poll fails; the other repos carry on. Defaults to a line on stderr. */
@@ -66,6 +74,12 @@ export interface PollingSourceOptions {
   onPollEnd?: () => void;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
+}
+
+/** A launcher plan comment no build has followed yet. */
+export interface AwaitingPlan {
+  issue: number;
+  commentId: number;
 }
 
 // ---- GitHub response shapes: only the fields used. Everything else is ignored. ----
@@ -103,6 +117,15 @@ const commentsSchema = z.array(
     body: z.string().nullable().optional(),
     user: user.nullable(),
     updated_at: timestamp,
+  }),
+);
+
+const reactionsSchema = z.array(
+  z.object({
+    id: z.number().int().positive(),
+    user: user.nullable(),
+    content: z.string(),
+    created_at: timestamp,
   }),
 );
 
@@ -365,8 +388,42 @@ export function createPollingSource(options: PollingSourceOptions): EventSource 
       checkSuites[head] = keys;
     }
 
+    // 6. 👍 on the plan comments waiting for approval. Only a `+1` from a known user is reported, and each reaction ID
+    // once: removing and re-adding a 👍 gives a new ID, so it is reported again and `decide()` judges it.
+    const reactions: Record<string, number[]> = {};
+    for (const waiting of (await options.awaitingApproval?.(repo)) ?? []) {
+      const key = String(waiting.commentId);
+      let list: z.output<typeof reactionsSchema>;
+      try {
+        list = (await client.get(`${base}/issues/comments/${waiting.commentId}/reactions?content=%2B1&per_page=${PER_PAGE}`, reactionsSchema)).data;
+      } catch (err) {
+        // A deleted comment has no reactions. Anything else fails the poll, so the cursor stays and the next poll retries.
+        if (err instanceof GitHubApiError && err.status === 404) continue;
+        throw err;
+      }
+      const seen = new Set(previous?.reactions?.[key] ?? []);
+      const ids: number[] = [];
+      for (const reaction of list) {
+        if (reaction.user === null || reaction.content !== "+1") continue;
+        ids.push(reaction.id);
+        if (seen.has(reaction.id)) continue;
+        events.push({
+          type: "reaction",
+          repo,
+          id: reactionEventId(waiting.commentId, reaction.id),
+          issue: waiting.issue,
+          commentId: waiting.commentId,
+          reactionId: reaction.id,
+          userId: reaction.user.id,
+          content: reaction.content,
+          createdAt: reaction.created_at,
+        });
+      }
+      reactions[key] = ids;
+    }
+
     return {
-      next: { lastIssueEventId, commentsSince, commentsAtSince, bodyHashes, heads, checkSuites },
+      next: { lastIssueEventId, commentsSince, commentsAtSince, bodyHashes, heads, checkSuites, reactions },
       events,
     };
   }

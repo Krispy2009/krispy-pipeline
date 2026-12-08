@@ -221,6 +221,7 @@ describe("main", () => {
       env,
       log: createLogger({ write: () => undefined }),
       onSourceError: () => undefined,
+      ledger: createLedger(join(dir, "state", "unused-runs.json")),
     });
     expect(parts.sources).toHaveLength(1);
     expect(parts.runner).toBeDefined();

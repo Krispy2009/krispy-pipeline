@@ -33,6 +33,7 @@ const runRecordSchema = z.strictObject({
   command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
+  triggerReactionId: id.optional(),
   commentIds: z.array(id),
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),

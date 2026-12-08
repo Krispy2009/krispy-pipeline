@@ -30,6 +30,8 @@ export interface Decision {
   sha?: string;
   /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
   triggerCommentId?: number;
+  /** `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. */
+  triggerReactionId?: number;
 }
 
 /** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
@@ -70,6 +72,8 @@ export function decide(
       return onVerdict(state, runs, config, { allowFix: false });
     case "run-finished":
       return onRunFinished(event, state, runs, config);
+    case "reaction":
+      return onReaction(event, state, runs, config);
   }
 }
 
@@ -114,6 +118,16 @@ function latestPlan(state: TicketState, runs: readonly RunRecord[]): { id: strin
     if (plan !== undefined) return { id: plan.id, index };
   }
   return undefined;
+}
+
+/** Where the launcher's comment for plan `planId` sits in the comments, or -1 when it is gone. */
+function planIndexOf(state: TicketState, runs: readonly RunRecord[], planId: string): number {
+  const posted = new Set(runs.filter((run) => run.command === "pickup").flatMap((run) => run.commentIds));
+  for (let index = state.comments.length - 1; index >= 0; index--) {
+    const comment = state.comments[index];
+    if (comment !== undefined && posted.has(comment.id) && lastMarker(comment.body, "plan")?.id === planId) return index;
+  }
+  return -1;
 }
 
 function isAllowlisted(config: DecideConfig, userId: number): boolean {
@@ -211,6 +225,47 @@ function onApprove(
   if (plan === undefined) return ignore("there's no plan from a launcher run to approve");
   if (index < plan.index) return ignore("the approval was posted before the latest plan");
   if (planId !== undefined && planId !== plan.id) return ignore(`the approval names plan ${planId}, but the latest is ${plan.id}`);
+  return approveLatestPlan(plan, state, runs, config, { triggerCommentId: comment.id });
+}
+
+/**
+ * A 👍 on the latest launcher plan counts as `/approve` of it (ADR 0003, amended 2026-12-08), when it is a `+1` from an
+ * allowlisted numeric user ID and a person's reaction the ledger hasn't acted on. Every fact is read from `state`: the
+ * event only says where to look, so a forged event, or one for a reaction that was removed meanwhile, starts nothing.
+ */
+function onReaction(
+  event: Extract<LauncherEvent, { type: "reaction" }>,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  if (event.issue !== state.issue) return ignore("the reaction is on another ticket");
+  if (!state.open) return ignore("the issue is closed");
+  if (runs.some((run) => run.triggerReactionId === event.reactionId)) return ignore("this reaction was already acted on");
+  const plan = latestPlan(state, runs);
+  if (plan === undefined) return ignore("there's no plan from a launcher run to approve");
+  const planComment = state.comments[plan.index];
+  if (planComment === undefined || planComment.id !== event.commentId) return ignore("the reaction isn't on the latest launcher plan");
+  const reaction = planComment.reactions?.find((candidate) => candidate.id === event.reactionId);
+  if (reaction === undefined) return ignore("the reaction is no longer on the plan");
+  if (reaction.content !== "+1") return ignore("only a 👍 approves a plan");
+  if (!isAllowlisted(config, reaction.userId)) return ignore("the reaction's author isn't allowlisted");
+  return approveLatestPlan(plan, state, runs, config, { triggerReactionId: reaction.id });
+}
+
+/**
+ * What `/approve` and a 👍 share once the approval itself is trusted: nothing may have asked for changes to the latest
+ * plan, the ticket must not be stopped, and the plan must not already be built or have a PR. A `/stop` posted anywhere
+ * after the plan blocks a 👍, before or after it by time: a reaction has no position among the comments, so the rule
+ * is the one `/approve` already follows and needs no reaction timestamp.
+ */
+function approveLatestPlan(
+  plan: { id: string; index: number },
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  trigger: { triggerCommentId: number } | { triggerReactionId: number },
+): Decision {
   const launcher = postedByLauncher(runs);
   const revising = state.comments
     .slice(plan.index + 1)
@@ -222,7 +277,7 @@ function onApprove(
   if (runs.some((run) => run.command === "build" && run.planId === plan.id && run.outcome === "done")) {
     return ignore(`plan ${plan.id} was already built`);
   }
-  return { action: "build", reason: `plan ${plan.id} was approved`, issue: state.issue, planId: plan.id, triggerCommentId: comment.id };
+  return { action: "build", reason: `plan ${plan.id} was approved`, issue: state.issue, planId: plan.id, ...trigger };
 }
 
 function onChanges(
@@ -397,9 +452,17 @@ function haltReason(
   return stop ? "the ticket was stopped with /stop" : undefined;
 }
 
-/** Where the `/approve` the latest build ran on sits in the comments, or -1 when there's no build or it's gone. */
+/**
+ * Where the approval the latest build ran on sits in the comments, or -1 when there's no build or it's gone (so any
+ * `/stop` counts). For a `/approve` that is the comment itself. A 👍 has no place among the comments, so it is the plan
+ * comment it was given on: a `/stop` after that plan stops the ticket, as for a build started by a `/approve`.
+ */
 function approvalIndex(state: TicketState, runs: readonly RunRecord[]): number {
-  const approval = latestBuild(runs)?.triggerCommentId;
+  const build = latestBuild(runs);
+  if (build?.triggerReactionId !== undefined) {
+    return build.planId === undefined ? -1 : planIndexOf(state, runs, build.planId);
+  }
+  const approval = build?.triggerCommentId;
   return approval === undefined ? -1 : state.comments.findIndex((comment) => comment.id === approval);
 }
 
@@ -409,15 +472,20 @@ function planProblem(state: TicketState, runs: readonly RunRecord[], config: Dec
   if (build === undefined) return "no launcher build is recorded for this ticket";
   const plan = latestPlan(state, runs);
   if (plan === undefined || build.planId !== plan.id) return "the build didn't follow the latest plan";
-  const approval = state.comments.find((comment) => comment.id === build.triggerCommentId);
-  const command = approval === undefined ? undefined : parseCommand(approval.body);
-  if (
-    approval === undefined ||
-    !isHumanCommand(approval, postedByLauncher(runs), config) ||
-    command?.name !== "approve" ||
-    (command.planId !== undefined && command.planId !== plan.id)
-  ) {
-    return "the approval the build ran on is gone or isn't a person's /approve";
+  // A build a 👍 approved stands on what the ledger recorded: the launcher checked the reaction (a `+1` from an
+  // allowlisted ID on this plan) before it started the build, and removing it afterwards takes nothing back (ADR 0010
+  // condition 6, amended 2026-12-08). A `/approve` is read again, so deleting or editing it still stops the merge.
+  if (build.triggerReactionId === undefined) {
+    const approval = state.comments.find((comment) => comment.id === build.triggerCommentId);
+    const command = approval === undefined ? undefined : parseCommand(approval.body);
+    if (
+      approval === undefined ||
+      !isHumanCommand(approval, postedByLauncher(runs), config) ||
+      command?.name !== "approve" ||
+      (command.planId !== undefined && command.planId !== plan.id)
+    ) {
+      return "the approval the build ran on is gone or isn't a person's /approve";
+    }
   }
   const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === plan.id).at(-1);
   if (pickup?.bodyHash === undefined) return "the issue body the plan was written from wasn't recorded";

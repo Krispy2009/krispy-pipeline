@@ -7,6 +7,7 @@ import {
   headEventId,
   issueEditedEventId,
   labelledEventId,
+  reactionEventId,
   type LauncherEvent,
 } from "./events.js";
 
@@ -58,6 +59,18 @@ const checks = (updatedAt: string): LauncherEvent => ({
   updatedAt,
 });
 
+const reaction = (reactionId: number, commentId = 500, repo = REPO): LauncherEvent => ({
+  type: "reaction",
+  repo,
+  id: reactionEventId(commentId, reactionId),
+  issue: 7,
+  commentId,
+  reactionId,
+  userId: 1001,
+  content: "+1",
+  createdAt: T1,
+});
+
 /** Feeds events the way the main loop will: check, handle, then record. Returns what was handled. */
 function run(events: LauncherEvent[]): string[] {
   const dedupe = createDeduper();
@@ -107,6 +120,15 @@ describe("createDeduper", () => {
 
   it("keeps a re-run of the same check suite and drops a repeat of it", () => {
     expect(run([checks(T1), checks(T1), checks(T2)])).toHaveLength(2);
+  });
+
+  it("drops a repeat of a reaction and keeps a 👍 that was removed and added again (a new reaction ID)", () => {
+    expect(run([reaction(4001), reaction(4001), reaction(4002)])).toEqual([reactionEventId(500, 4001), reactionEventId(500, 4002)]);
+  });
+
+  it("keeps a reaction apart from a comment, and the same reaction ID in two repos", () => {
+    expect(objectKey(reaction(4001))).toBe(`reaction:${REPO}:4001`);
+    expect(run([reaction(4001), reaction(4001, 500, "acme/gadgets"), comment(T1)])).toHaveLength(3);
   });
 
   it("keeps different objects apart, including the same PR number in two repos", () => {
