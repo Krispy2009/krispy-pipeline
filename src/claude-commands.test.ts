@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
+import { projectSchema } from "./config.js";
 import type { RunnerCommand } from "./runner.js";
 import { deniedToolsFor } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
@@ -94,6 +95,64 @@ describe("the commands in claude/", () => {
     for (const { file } of files) {
       expect(readFileSync(join(root, "claude", file), "utf8"), file).toMatch(/one command per Bash call/);
     }
+  });
+
+  describe("fix-review (#29)", () => {
+    const fixReview = readFileSync(join(root, "claude/commands/fix-review.md"), "utf8");
+    /** The text of one numbered section, from its heading to the next. */
+    const section = (n: number): string => {
+      const start = fixReview.indexOf(`## ${n}. `);
+      const end = fixReview.indexOf(`## ${n + 1}. `);
+      expect(start, `section ${n}`).toBeGreaterThan(-1);
+      return fixReview.slice(start, end === -1 ? undefined : end);
+    };
+
+    it("reads which review each thread belongs to, and keeps resolved threads as a matching set", () => {
+      expect(section(2)).toContain("pullRequestReview{databaseId}");
+      expect(section(2)).toMatch(/\*\*Matching set:\*\*[^\n]*resolved or not, whoever wrote it/);
+      // Only unresolved threads from a trusted author are worked.
+      expect(section(2)).toMatch(/\*\*Thread work:\*\*[^\n]*`isResolved` is false[^\n]*trusted/);
+      expect(section(2)).toContain("Work only the unresolved threads whose first comment's author `databaseId` is a trusted ID");
+      // A body finding is matched against the whole set, so a resolved or untrusted thread still counts as raised.
+      expect(section(2)).toMatch(/Match against the whole matching set, resolved or not and whoever wrote the thread/);
+    });
+
+    it("says to stop and ask about a blocker that can be neither fixed nor argued, and ends it with the question marker", () => {
+      expect(section(3)).toMatch(/\[blocking\]` finding you can neither fix in this PR nor fairly push back on/);
+      expect(section(3)).toMatch(/Put a blocker you can neither fix nor push back on on the same list/);
+      expect(section(3)).toContain("**stop and ask me**");
+      expect(section(6)).toMatch(/a blocker you can neither fix nor push back on, end that message with `<!-- krispy:result=question -->`/);
+    });
+
+    it("names the config key it trusts, which the project schema and the example config both have", () => {
+      expect(section(2)).toContain("`reviewerBotUserId`");
+      expect(readFileSync(join(root, "claude/agents/pr-reviewer.md"), "utf8")).toContain("`reviewerBotUserId`");
+      expect(Object.keys(projectSchema.shape)).toContain("reviewerBotUserId");
+      expect(Object.keys(parse(readFileSync(join(root, "config/project.example.yaml"), "utf8")) as object)).toContain("reviewerBotUserId");
+      // Its fallback is the authenticated user, never a guess at another key.
+      expect(section(2)).toMatch(/the authenticated user's ID is the only trusted ID/);
+      expect(section(2)).toContain("never the App ID");
+    });
+  });
+
+  it("keeps every marker the commands and the reviewer use, and adds none", () => {
+    const markers = new Set<string>();
+    for (const { file } of files) {
+      const text = readFileSync(join(root, "claude", file), "utf8");
+      for (const m of text.matchAll(/<!-- krispy:.*?-->/g)) markers.add(m[0]);
+    }
+    expect([...markers].sort()).toEqual([
+      "<!-- krispy:answers review=<review id> -->",
+      "<!-- krispy:approve plan=<id> -->",
+      "<!-- krispy:plan id=<id> -->",
+      "<!-- krispy:result=blocked -->",
+      "<!-- krispy:result=pr pr=<number> -->",
+      "<!-- krispy:result=question -->",
+      "<!-- krispy:verdict=<verdict> sha=<head> -->",
+      "<!-- krispy:verdict=approve sha=<sha> -->",
+      "<!-- krispy:verdict=approve|changes sha=<headRefOid> -->",
+      "<!-- krispy:verdict=changes sha=<sha> -->",
+    ]);
   });
 
   it("fails a command the example config doesn't allow", () => {

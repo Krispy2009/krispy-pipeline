@@ -30,7 +30,7 @@ gh api user --jq .id
 gh api repos/<owner>/<repo>/pulls/<n>/reviews --paginate
 ```
 
-**Trusted IDs** are numeric only, never logins or text (ADR 0003): the authenticated user's ID from above (the reviewer posts as that user in BYO-token mode) and, once the project config in `~/.config/krispy-pipeline/` has one, the reviewer App's **bot user ID** (the `user.id` its reviews carry, not the App ID).
+**Trusted IDs** are numeric only, never logins or text (ADR 0003): the authenticated user's ID from above (the reviewer posts as that user in BYO-token mode) and, if the project config sets it, the reviewer App's **bot user ID**: the `reviewerBotUserId` key in the project file under `~/.config/krispy-pipeline/projects/` whose `repo` is this repo (the `user.id` its reviews carry, not the App ID). If you can't find or read it, the authenticated user's ID is the only trusted ID.
 
 A **verdict review** is one whose `user.id` is a trusted ID and whose body has a line that is exactly `<!-- krispy:verdict=approve sha=<sha> -->` or `<!-- krispy:verdict=changes sha=<sha> -->`, where `<sha>` is 40 hex characters. Count them.
 
