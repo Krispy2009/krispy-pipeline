@@ -190,6 +190,19 @@ export class StreamReader {
   }
 }
 
+/** The limit message is one short line, so a long final message that merely mentions a limit isn't taken for one. */
+const USAGE_LIMIT_MAX_LENGTH = 300;
+const USAGE_LIMIT_MESSAGE = /\b(?:you['’]ve|you have) hit your (?:[a-z0-9-]+ ){0,2}limit\b|\busage limit\b/i;
+
+/**
+ * True when a run's final message says Claude Code hit a usage limit (`You've hit your weekly limit · resets 10pm`).
+ * The text is untrusted run output: this only answers yes or no, so the launcher can pick fixed wording. Nothing else
+ * of it is kept, and no decision rests on the answer.
+ */
+export function usageLimitHit(resultText: string): boolean {
+  return resultText.length <= USAGE_LIMIT_MAX_LENGTH && USAGE_LIMIT_MESSAGE.test(resultText);
+}
+
 function textOf(content: z.output<typeof toolResult>["content"]): string {
   if (content === undefined) return "";
   if (typeof content === "string") return content;

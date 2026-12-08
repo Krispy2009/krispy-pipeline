@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSingleCommand, MAX_LINE_LENGTH, postedCommentId, StreamReader } from "./stream.js";
+import { isSingleCommand, MAX_LINE_LENGTH, postedCommentId, StreamReader, usageLimitHit } from "./stream.js";
 
 const REPO = "acme/widgets";
 const url = (id: number, kind = "issues", n = 12, repo = REPO): string => `https://github.com/${repo}/${kind}/${n}#issuecomment-${id}`;
@@ -85,6 +85,28 @@ const bash = (id: string, command: string): unknown => ({
 const output = (id: string, content: unknown, extra: object = {}): unknown => ({
   type: "user",
   message: { content: [{ type: "tool_result", tool_use_id: id, content, ...extra }] },
+});
+
+describe("usageLimitHit (#54)", () => {
+  it.each([
+    "You've hit your weekly limit · resets 10pm",
+    "You’ve hit your session limit · resets 3am",
+    "You have hit your usage limit",
+    "Claude AI usage limit reached|1760000000",
+  ])("matches %j", (text) => {
+    expect(usageLimitHit(text)).toBe(true);
+  });
+
+  it.each([
+    "",
+    "API Error: 500 Internal server error",
+    "Not ready.\n<!-- krispy:result=blocked -->",
+    "I hit a rate of limit on the retries",
+    // A long final message that merely talks about limits is a run's own prose, not Claude Code's message.
+    `The tests cover the usage limit message. ${"x".repeat(400)}`,
+  ])("doesn't match %j", (text) => {
+    expect(usageLimitHit(text)).toBe(false);
+  });
 });
 
 describe("StreamReader", () => {

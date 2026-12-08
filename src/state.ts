@@ -101,6 +101,12 @@ export interface RunRecord {
   /** The PR head a `review`, `fix`, `merge` or PR `handback` was for. A `merge` names the approved head it merged. */
   headSha?: string;
   /**
+   * On a `handback` that told a person a run failed or timed out (#54): the ID of the `run-finished` event for that run.
+   * It makes the comment once per run, and marks the handback as not one of the "rounds ran out" or "reviews ran out"
+   * hand-overs that other decisions look for.
+   */
+  failedRunId?: string;
+  /**
    * On a `pickup`: `bodyHash()` of the issue body the plan was written from. Set only when the body was the same before
    * and after the run, so a plan written while the body changed never counts as written from it.
    */

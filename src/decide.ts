@@ -32,6 +32,8 @@ export interface Decision {
   triggerCommentId?: number;
   /** `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. */
   triggerReactionId?: number;
+  /** A `handback` about a failed run: the `run-finished` event it answers. The ledger records it so the comment is posted once. */
+  failedRunId?: string;
 }
 
 /** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
@@ -42,6 +44,8 @@ export interface RunFinished {
   issue: number;
   command: RunCommand;
   outcome: RunOutcome;
+  /** The run failed because Claude Code hit a usage limit. A flag only: the run's own text never gets here (#54). */
+  usageLimit?: boolean;
 }
 
 export type DecideEvent = LauncherEvent | RunFinished;
@@ -172,7 +176,7 @@ function pickupOrHandback(
   const max = config.limits.maxPlanRounds;
   if (rounds >= max) {
     // Once per ticket: a relabel or a new `/changes` comment shouldn't post the same handback again.
-    if (runs.some((run) => run.command === "handback" && run.headSha === undefined)) {
+    if (runs.some((run) => run.command === "handback" && run.headSha === undefined && run.failedRunId === undefined)) {
       return ignore("the ticket was already handed back after the plan rounds ran out");
     }
     return {
@@ -336,8 +340,51 @@ function onRunFinished(
   config: DecideConfig,
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
+  if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
   return unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
+}
+
+/** How to start each step again by hand. There is no `/retry` yet, so a review or fix restarts with a push. */
+function restartHint(command: RunCommand, config: DecideConfig): string | undefined {
+  switch (command) {
+    case "pickup":
+      return `remove and re-add the \`${config.triggerLabel}\` label`;
+    case "build":
+      return "remove and re-add your 👍 on the plan, or comment `/approve`";
+    case "review":
+    case "fix":
+      return "push a commit to the PR, which starts a new review";
+    default:
+      return undefined;
+  }
+}
+
+const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: "build", review: "review", fix: "fix" };
+
+/**
+ * A `pickup`, `build`, `review` or `fix` run ended `failed` or `timeout` (#54): tell a person once, so the ticket doesn't
+ * look like it is still working. The comment goes on the PR for a review or fix when there is an open one, else on the
+ * issue. It is built only from the command, the outcome and fixed sentences; the run's own text is untrusted and never
+ * reaches here, only the `usageLimit` flag that picks one extra sentence. It starts no step, so `/stop` doesn't matter.
+ * `cancelled` isn't handled here: that is a person stopping the launcher.
+ */
+function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  const hint = restartHint(event.command, config);
+  const step = STEP_NAME[event.command];
+  if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
+  if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
+    return ignore("this failed run was already handed back");
+  }
+  const onPr = (event.command === "review" || event.command === "fix") && state.pr?.open === true;
+  const limit = event.usageLimit === true ? ". Claude Code hit its usage limit, so wait for it to reset before restarting" : "";
+  return {
+    action: "handback",
+    reason: `the ${step} run ${event.outcome === "timeout" ? "timed out" : "failed"}${limit}. To start it again, ${hint}`,
+    issue: state.issue,
+    failedRunId: event.id,
+    ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+  };
 }
 
 /**

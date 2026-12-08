@@ -44,6 +44,11 @@ export const RunResult = z.strictObject({
   commentIds: z.array(z.number().int().positive()),
   durationMs: z.number().int().nonnegative(),
   /**
+   * Set only on a `failed` run whose final message said Claude Code hit a usage limit (#54). A flag, never the message:
+   * that text is untrusted, and the launcher only uses this to pick fixed wording for the handback comment.
+   */
+  usageLimit: z.literal(true).optional(),
+  /**
    * What the run reported about its own cost (#39). Each is present only when the run reported a valid value; absent
    * means unknown, never zero. A run that was stopped or crashed before its final result has none.
    */

@@ -316,6 +316,34 @@ describe("LocalRunner", () => {
       expect((await runner().run(make(), never)).outcome).toBe("failed");
     });
 
+    describe("a usage limit (#54)", () => {
+      const limitMessage = "You've hit your weekly limit · resets 10pm";
+
+      it("flags a failed run whose final message is the limit message from #53, and passes on only the flag", async () => {
+        scenario({ events: [init, result(limitMessage, { is_error: true })], exitCode: 1 });
+        const outcome = await runner().run(build(), never);
+        expect(outcome).toMatchObject({ outcome: "failed", usageLimit: true });
+        expect(JSON.stringify(outcome)).not.toContain("weekly");
+        expect(JSON.stringify(outcome)).not.toContain("10pm");
+      });
+
+      it("doesn't flag a run that failed for another reason", async () => {
+        scenario({ events: [init, result("API Error: 500 Internal server error", { is_error: true })], exitCode: 1 });
+        expect(await runner().run(build(), never)).not.toHaveProperty("usageLimit");
+      });
+
+      it("doesn't flag a run with no final message", async () => {
+        scenario({ events: [init], exitCode: 1 });
+        expect(await runner().run(build(), never)).not.toHaveProperty("usageLimit");
+      });
+
+      it("doesn't flag a run that finished, even if its message says so", async () => {
+        scenario({ events: [init, result(`${limitMessage}\n${planText}`)] });
+        expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "done" });
+        expect(await runner().run(pickup(), never)).not.toHaveProperty("usageLimit");
+      });
+    });
+
     it("a review that posts no verdict (capped, unchanged) is done, with no marker", async () => {
       scenario({ events: [init, result("capped: 3 of 3 used")] });
       expect(await runner().run(review(), never)).toMatchObject({ outcome: "done", marker: null });

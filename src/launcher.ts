@@ -183,6 +183,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       issue,
       command,
       outcome,
+      ...(result?.usageLimit === true ? { usageLimit: true } : {}),
     };
     try {
       const after = await tracker.read(repo, issue);
@@ -209,6 +210,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       finishedAt: iso(),
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+      ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
     });
   }
 

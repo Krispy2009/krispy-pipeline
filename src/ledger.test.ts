@@ -87,7 +87,23 @@ describe("ledger", () => {
     expect(await createLedger(file).load()).toEqual([pickup, merge]);
   });
 
+  it("round-trips a hand-back about a failed run, and still loads one written without that field (#54)", async () => {
+    const ledger = createLedger(file);
+    const failure = record({
+      command: "handback",
+      commentIds: [7001],
+      failedRunId: "run-finished:acme/widgets:7:build:2026-12-04T10:01:00.000Z",
+    });
+    const older = record({ command: "handback", commentIds: [7002] });
+    await ledger.append(failure);
+    await ledger.append(older);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([failure, older]);
+    expect(loaded[1]).not.toHaveProperty("failedRunId");
+  });
+
   it.each([
+    ["a failed run ID that is empty", { failedRunId: "" }],
     ["a body hash that isn't 12 hex characters", { bodyHash: "xyz" }],
     ["a merge commit that isn't a SHA", { command: "merge" as const, mergeCommitSha: "main" }],
   ])("refuses %s", async (_name, over) => {
