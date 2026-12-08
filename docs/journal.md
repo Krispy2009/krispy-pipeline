@@ -2,6 +2,10 @@
 
 Surprises and failures from building this pipeline, newest first, written down before they fade.
 
+## 2026-12-08 — One `--jq` and the launcher sat silent
+
+The reviewer added `--jq` to its review POST, so the run recorded no review ID and the launcher, rightly, didn't trust the `approve`, but sat over 30 minutes without saying why. The prompts now say to add nothing to posting commands, a test guards them, and a review that leaves nothing to trust is handed back. The ID parser stays strict (#53).
+
 ## 2026-12-07 — A config key that already existed, and threads the fixer never saw
 
 Ticket #29 said the project config had no reviewer bot user ID key, but `reviewerBotUserId` was already in `src/config.ts` and the example YAML. The prompts now name it, and a test checks the name against the config schema so a rename can't leave them stale (#48). Separately, the reviewer resolves its own non-blocking threads when it approves, so `/fix-review 47` found nothing to work. Changing that is left to a follow-up.
