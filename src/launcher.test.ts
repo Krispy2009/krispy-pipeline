@@ -491,6 +491,49 @@ describe("launcher", () => {
       expect(r.ledger.runs.map((run) => run.command)).toEqual(["pickup"]);
     });
 
+    it("a pickup whose record can't be written drops its held plan comment and posts nothing", async () => {
+      const r = await rig();
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      r.ledger.append = async () => {
+        throw new Error("disk full");
+      };
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      r.tracker.states.set(7, ticket({ comments: [planComment] }));
+      await r.sources[0]?.emit(commentEvent(5001, planComment.body));
+      finish.open();
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs).toEqual([]);
+      expect(r.logs.some((line) => line.includes("the plan run isn't recorded") && line.includes("comment:5001"))).toBe(true);
+    });
+
+    it("a pickup that fails before its record leaves the ticket free for a later reminder", async () => {
+      const r = await rig();
+      const load = r.ledger.load.bind(r.ledger);
+      let loads = 0;
+      // The first load is the decision to pick up; the second is the job's own, which fails before the run starts.
+      r.ledger.load = async () => {
+        if (++loads === 2) throw new Error("ledger unreadable");
+        return load();
+      };
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      r.tracker.states.set(7, ticket({ comments: [handPlan()] }));
+      await r.sources[0]?.emit(commentEvent(5101, handBody, LATER));
+      await settle(r.launcher);
+      expect(r.logs.some((line) => line.includes("holding the reminder"))).toBe(false);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.ledger.runs.map((run) => run.command)).toEqual(["remind"]);
+    });
+
     it("a plan written by hand while a pickup runs gets its reminder once that run is recorded", async () => {
       const r = await rig();
       const started = gate();

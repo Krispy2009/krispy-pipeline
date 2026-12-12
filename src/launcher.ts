@@ -125,7 +125,16 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         const command = decision.action;
         const issue = decision.issue ?? state.issue;
         const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? ""].join(":");
-        if (!queue.add({ key, run: () => runJob(project, command, decision, state) })) {
+        const run = async (): Promise<void> => {
+          try {
+            await runJob(project, command, decision, state);
+          } finally {
+            // Whichever way the job ended, the ticket is no longer being picked. A success has replayed its held events
+            // already; after a failure the ticket is cleared and what is still held is dropped, not decided again.
+            if (command === "pickup") dropHeld(project, issue);
+          }
+        };
+        if (!queue.add({ key, run })) {
           log.info("already queued or running, or the launcher is stopping", { key });
         } else if (command === "pickup") {
           picking.add(`${project.repo.toLowerCase()}:${issue}`);
@@ -195,11 +204,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.numTurns === undefined ? {} : { numTurns: result.numTurns }),
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
-    try {
-      await ledger.append(record);
-    } finally {
-      if (command === "pickup") releaseHeld(project, issue);
-    }
+    await ledger.append(record);
+    // Only a recorded run can tell its own plan comment from a stranger's. If the record can't be written, the held
+    // events are dropped by the caller instead: deciding them without it would remind about the launcher's own plan.
+    if (command === "pickup") releaseHeld(project, issue);
     log.info(`run finished: ${command} ${outcome}`, { repo, issue, comments: record.commentIds.length, ms: result?.durationMs });
     if (stopping !== undefined) return;
 
@@ -289,6 +297,21 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const events = held.get(key) ?? [];
     held.delete(key);
     for (const entry of events) replay(entry.project, entry.event, issue);
+  }
+
+  /** A `pickup` on the ticket ended without its record: the ticket is free again, and what was held for it is dropped. */
+  function dropHeld(project: Project, issue: number): void {
+    const key = `${project.repo.toLowerCase()}:${issue}`;
+    picking.delete(key);
+    const events = held.get(key) ?? [];
+    held.delete(key);
+    if (events.length > 0) {
+      log.error("the plan run isn't recorded, so the reminders held for it are dropped", {
+        repo: project.repo.toLowerCase(),
+        issue,
+        events: events.map((entry) => entry.event.id),
+      });
+    }
   }
 
   /**
