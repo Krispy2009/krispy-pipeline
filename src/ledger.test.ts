@@ -102,6 +102,25 @@ describe("ledger", () => {
     expect(loaded[1]).not.toHaveProperty("failedRunId");
   });
 
+  it("round-trips a reminder about a plan the launcher didn't post (#57), and it is a command of its own", async () => {
+    const ledger = createLedger(file);
+    const reminder: RunRecord = {
+      repo: "acme/widgets",
+      issue: 7,
+      command: "remind",
+      outcome: "done",
+      commentIds: [7001],
+      triggerCommentId: 5001,
+      startedAt: "2026-12-04T10:00:00.000Z",
+      finishedAt: "2026-12-04T10:00:01.000Z",
+    };
+    await ledger.append(reminder);
+    const [loaded] = await createLedger(file).load();
+    expect(loaded).toEqual(reminder);
+    expect(loaded?.command).toBe("remind");
+    expect(loaded).not.toHaveProperty("failedRunId");
+  });
+
   it.each([
     ["a failed run ID that is empty", { failedRunId: "" }],
     ["a body hash that isn't 12 hex characters", { bodyHash: "xyz" }],

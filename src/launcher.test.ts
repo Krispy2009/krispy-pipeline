@@ -383,6 +383,224 @@ describe("launcher", () => {
     });
   });
 
+  describe("a plan no launcher run posted (#57)", () => {
+    const HAND_PLAN = "p7-202612121000";
+    const handBody = `## Plan ${HAND_PLAN}\n\n<!-- krispy:plan id=${HAND_PLAN} -->`;
+    const handPlan = (id = 5101, plan = HAND_PLAN): TicketState["comments"][number] => ({
+      id,
+      authorId: HUMAN,
+      body: `## Plan ${plan}\n\n<!-- krispy:plan id=${plan} -->`,
+    });
+    const LATER = "2026-12-04T11:00:00Z";
+    /** A ticket with a plan comment from the person, and nothing from the launcher. */
+    async function handPosted(options: { project?: Project; over?: Partial<TicketState> } = {}): Promise<Rig> {
+      const r = await rig(options.project === undefined ? {} : { project: options.project });
+      r.tracker.states.set(7, ticket({ comments: [handPlan()], ...options.over }));
+      return r;
+    }
+    /** A launcher started again over the same tracker, runner and ledger: it has no dedupe memory, only the ledger. */
+    async function restart(r: Rig): Promise<Rig> {
+      await r.launcher.stop();
+      const sources = [new FakeSource()];
+      const launcher = createLauncher({
+        sources,
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        projects: [project()],
+        log: createLogger({ write: () => undefined }),
+      });
+      await launcher.start();
+      return { ...r, sources, launcher };
+    }
+
+    it("gets one reminder on the issue, saying why and how to go on, and it is recorded", async () => {
+      const r = await handPosted();
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([
+        {
+          number: 7,
+          body:
+            "I have no record of posting this plan, so a 👍 or `/approve` on it won't start a build. " +
+            "To have the launcher post its own plan, remove and re-add the `agent:build` label (adding it is what starts a plan, and it is on already). " +
+            "To use this plan instead, run `/build 7` by hand.",
+        },
+      ]);
+      expect(r.ledger.runs).toEqual([
+        expect.objectContaining({ command: "remind", outcome: "done", commentIds: [7001], triggerCommentId: 5101, issue: 7 }),
+      ]);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("names the label to add when it isn't on the issue", async () => {
+      const r = await handPosted({ over: { labels: [] } });
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments[0]?.body).toContain("add the `agent:build` label.");
+      expect(r.tracker.comments[0]?.body).not.toContain("remove and re-add");
+    });
+
+    it("names the project's own trigger label", async () => {
+      const r = await handPosted({ project: project({ triggerLabel: "ready-for-agent" }), over: { labels: ["ready-for-agent"] } });
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments[0]?.body).toContain("remove and re-add the `ready-for-agent` label");
+      expect(r.tracker.comments[0]?.body).not.toContain("agent:build");
+    });
+
+    it("an edit to the plan comment, a restart and a second hand-posted plan post no second reminder", async () => {
+      const r = await handPosted();
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      // The same comment, edited: a new event ID.
+      await r.sources[0]?.emit(commentEvent(5101, `${handBody}\nedited`, LATER));
+      await settle(r.launcher);
+      // A launcher with no dedupe memory sees the same comment again.
+      const again = await restart(r);
+      await again.sources[0]?.emit(commentEvent(5101, `${handBody}\nedited`, "2026-12-04T12:00:00Z"));
+      await settle(again.launcher);
+      // Another plan by hand, later.
+      r.tracker.states.set(7, ticket({ comments: [handPlan(), handPlan(5102, "p7-202612121100")] }));
+      await again.sources[0]?.emit(commentEvent(5102, "x", "2026-12-04T13:00:00Z"));
+      await settle(again.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.ledger.runs.filter((run) => run.command === "remind")).toHaveLength(1);
+    });
+
+    it("a launcher pickup's own plan gets none, even when it is polled before the run is in the ledger", async () => {
+      const r = await rig();
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      // The run has posted its plan, but its ledger record isn't written yet.
+      r.tracker.states.set(7, ticket({ comments: [planComment] }));
+      await r.sources[0]?.emit(commentEvent(5001, planComment.body));
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.logs.some((line) => line.includes("holding the reminder"))).toBe(true);
+      finish.open();
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs.map((run) => run.command)).toEqual(["pickup"]);
+    });
+
+    it("a plan written by hand while a pickup runs gets its reminder once that run is recorded", async () => {
+      const r = await rig();
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      r.tracker.states.set(7, ticket({ comments: [planComment, handPlan()] }));
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      expect(r.tracker.comments).toEqual([]);
+      finish.open();
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.ledger.runs.map((run) => run.command)).toEqual(["pickup", "remind"]);
+    });
+
+    it("a pickup that finished after the first read is seen before posting", async () => {
+      const r = await handPosted();
+      // The first decision says remind. Before the post, the launcher reads again (the second read), and by then a
+      // launcher pickup has put this plan in the ledger.
+      const read = r.tracker.read.bind(r.tracker);
+      let reads = 0;
+      r.tracker.read = async (repo, issue) => {
+        const state = await read(repo, issue);
+        if (++reads === 2) r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5101], planId: HAND_PLAN });
+        return state;
+      };
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs.some((run) => run.command === "remind")).toBe(false);
+      expect(r.logs.some((line) => line.includes("not reminding"))).toBe(true);
+    });
+
+    it.each([
+      ["from an ID that isn't allowlisted", ticket({ comments: [{ ...handPlan(), authorId: 999 }] })],
+      ["on a closed issue", ticket({ open: false, comments: [handPlan()] })],
+      ["on a ticket with an open PR", ticket({ comments: [handPlan()], pr: prState() })],
+    ])("a plan marker %s posts nothing", async (_name, state) => {
+      const r = await rig();
+      r.tracker.states.set(7, state);
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs).toEqual([]);
+    });
+
+    it("doesn't hide the handback for used-up plan rounds", async () => {
+      const r = await rig({ project: project({ limits: { maxPlanRounds: 1 } }) });
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN });
+      r.tracker.states.set(7, ticket({ comments: [planComment, handPlan()] }));
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      await r.sources[0]?.emit(labelled(7, LATER));
+      await settle(r.launcher);
+      expect(r.ledger.runs.map((run) => run.command)).toEqual(["pickup", "remind", "handback"]);
+      expect(r.tracker.comments[1]?.body).toContain("Handing this back to you");
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("a /approve or a 👍 on it still starts no build", async () => {
+      const r = await handPosted();
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      r.tracker.states.set(
+        7,
+        ticket({
+          comments: [
+            { ...handPlan(), reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] },
+            { id: 5102, authorId: HUMAN, body: "/approve" },
+            { id: 5103, authorId: HUMAN, body: `/approve ${HAND_PLAN}` },
+          ],
+        }),
+      );
+      await r.sources[0]?.emit(commentEvent(5102, "/approve"));
+      await r.sources[0]?.emit(commentEvent(5103, `/approve ${HAND_PLAN}`));
+      await r.sources[0]?.emit({
+        type: "reaction",
+        repo: REPO,
+        id: "reaction:5101:4001",
+        issue: 7,
+        commentId: 5101,
+        reactionId: 4001,
+        userId: HUMAN,
+        content: "+1",
+        createdAt: AT,
+      });
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.ledger.runs.map((run) => run.command)).toEqual(["remind"]);
+    });
+
+    it("a comment that couldn't be posted is recorded nowhere and is posted when the event comes again", async () => {
+      const r = await handPosted();
+      const post = r.tracker.comment.bind(r.tracker);
+      r.tracker.comment = async () => Promise.reject(new Error("GitHub is down"));
+      await expect(r.sources[0]?.emit(commentEvent(5101, handBody))).rejects.toThrow("GitHub is down");
+      expect(r.ledger.runs).toEqual([]);
+      r.tracker.comment = post;
+      await r.sources[0]?.emit(commentEvent(5101, handBody));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+  });
+
   it("records a runner that throws as a failed run", async () => {
     const r = await rig();
     r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));

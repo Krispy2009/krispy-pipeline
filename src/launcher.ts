@@ -1,5 +1,5 @@
 import type { Project } from "./config.js";
-import { checkMerge, decide, type Decision, type RunFinished } from "./decide.js";
+import { checkMerge, decide, type DecideEvent, type Decision, type RunFinished } from "./decide.js";
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import type { Ledger } from "./ledger.js";
@@ -51,6 +51,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }));
   // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
   const merging = new Set<string>();
+  // Tickets (repo:issue) with a `pickup` queued or running. Its own plan comment can be polled before its ledger record
+  // is written, so a plan comment seen meanwhile is held here and decided again once the record is in (#57).
+  const picking = new Set<string>();
+  const held = new Map<string, { project: Project; event: LauncherEvent }[]>();
   let stopping: Promise<void> | undefined;
   // Events are handled one at a time, so the same event from two sources is seen as a duplicate, not raced.
   let chain: Promise<void> = Promise.resolve();
@@ -80,21 +84,38 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       deduper.record(event);
       return;
     }
-    // The doorbell rang; what is true now comes from the tracker and the ledger, never from the event.
+    await decideAndAct(project, event, issue);
+    deduper.record(event);
+  }
+
+  /** The doorbell rang; what is true now comes from the tracker and the ledger, never from the event. */
+  async function decideAndAct(project: Project, event: LauncherEvent, issue: number): Promise<void> {
     const state = await tracker.read(event.repo, issue);
     const history = await ledger.load();
     const decision = decide(event, state, history, project);
     log.info(`${decision.action}: ${decision.reason}`, { repo: event.repo, issue, event: event.id });
-    await act(project, decision, state);
-    deduper.record(event);
+    await act(project, decision, state, event);
   }
 
-  async function act(project: Project, decision: Decision, state: TicketState): Promise<void> {
+  /** Decides a held event again, on the event chain so it is handled one at a time like any other. Dedupe is skipped. */
+  function replay(project: Project, event: LauncherEvent, issue: number): void {
+    const work = chain.then(async () => {
+      if (stopping !== undefined) return;
+      await decideAndAct(project, event, issue);
+    });
+    chain = work.catch((error: unknown) => {
+      log.error("couldn't decide a held event again after the plan run; it is dropped", { repo: event.repo, issue, event: event.id, error });
+    });
+  }
+
+  async function act(project: Project, decision: Decision, state: TicketState, event?: DecideEvent): Promise<void> {
     switch (decision.action) {
       case "ignore":
         return;
       case "handback":
         return handback(project, decision, state);
+      case "remind":
+        return remind(project, decision, state, event);
       case "merge":
         return merge(project, decision);
       case "pickup":
@@ -106,6 +127,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? ""].join(":");
         if (!queue.add({ key, run: () => runJob(project, command, decision, state) })) {
           log.info("already queued or running, or the launcher is stopping", { key });
+        } else if (command === "pickup") {
+          picking.add(`${project.repo.toLowerCase()}:${issue}`);
         }
         return;
       }
@@ -172,7 +195,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.numTurns === undefined ? {} : { numTurns: result.numTurns }),
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
-    await ledger.append(record);
+    try {
+      await ledger.append(record);
+    } finally {
+      if (command === "pickup") releaseHeld(project, issue);
+    }
     log.info(`run finished: ${command} ${outcome}`, { repo, issue, comments: record.commentIds.length, ms: result?.durationMs });
     if (stopping !== undefined) return;
 
@@ -212,6 +239,56 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
       ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
     });
+  }
+
+  /**
+   * The one-time reminder (#57) that a plan wasn't posted by a launcher run. While a `pickup` is queued or running on
+   * the ticket the decision is held, because the plan comment may be that run's own. Otherwise the ticket and the ledger
+   * are read again and decided again just before posting, so a run that finished since the first read is seen. The
+   * comment is posted first and recorded after, so a failure can't lose the reminder; the cost is a second one if the
+   * record can't be written. A failed post rejects the event, so the source delivers it again.
+   */
+  async function remind(project: Project, decision: Decision, state: TicketState, event: DecideEvent | undefined): Promise<void> {
+    const repo = project.repo.toLowerCase();
+    const issue = decision.issue ?? state.issue;
+    if (event === undefined || event.type === "run-finished") {
+      log.warn("a reminder needs the event it answers; none was given", { repo, issue });
+      return;
+    }
+    if (picking.has(`${repo}:${issue}`)) {
+      const list = held.get(`${repo}:${issue}`) ?? [];
+      list.push({ project, event });
+      held.set(`${repo}:${issue}`, list);
+      log.info("holding the reminder until the plan run is recorded", { repo, issue, event: event.id });
+      return;
+    }
+    const fresh = await tracker.read(repo, issue);
+    const again = decide(event, fresh, await ledger.load(), project);
+    if (again.action !== "remind") {
+      log.info(`not reminding: ${again.reason}`, { repo, issue, event: event.id });
+      return;
+    }
+    const startedAt = iso();
+    const id = await tracker.comment(repo, issue, again.reason);
+    await ledger.append({
+      repo,
+      issue,
+      command: "remind",
+      outcome: "done",
+      commentIds: [id],
+      startedAt,
+      finishedAt: iso(),
+      ...(again.triggerCommentId === undefined ? {} : { triggerCommentId: again.triggerCommentId }),
+    });
+  }
+
+  /** A `pickup` on the ticket is recorded: decide again the events held for it. */
+  function releaseHeld(project: Project, issue: number): void {
+    const key = `${project.repo.toLowerCase()}:${issue}`;
+    picking.delete(key);
+    const events = held.get(key) ?? [];
+    held.delete(key);
+    for (const entry of events) replay(entry.project, entry.event, issue);
   }
 
   /**
