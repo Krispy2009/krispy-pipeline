@@ -27,7 +27,7 @@ Run `gh issue view $ARGUMENTS --json title,body,comments`. Take the **latest** c
 Post this comment on the issue:
 
 ```
-Approved interactively: plan <id>
+✅ Approved interactively: plan <id>
 <!-- krispy:approve plan=<id> -->
 ```
 
@@ -59,15 +59,15 @@ Write the body with `Write` to `.krispy/pr-body-$ARGUMENTS.md` in the working di
 ```
 Closes #$ARGUMENTS · Plan <id>
 
-## Acceptance
+## ✅ Acceptance
 - [x] <item> — evidence: <file:line / test name / check>
 (every item from the issue, in order; unticked items say why)
 
-## Deviations from plan
-## How to test
+## 🔀 Deviations from plan
+## 🧪 How to test
 ```
 
-Comment on the issue with the PR link, ending with `<!-- krispy:result=pr pr=<number> -->`.
+Comment on the issue with `🚀 **Draft PR ready:** <PR link>`, ending with `<!-- krispy:result=pr pr=<number> -->`.
 
 In chat, give me the PR link and suggest `/review-pr <number>`.
 

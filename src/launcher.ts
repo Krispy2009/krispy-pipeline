@@ -71,12 +71,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       return;
     }
     if (deduper.isDuplicate(event)) {
-      log.info("duplicate event dropped", { repo: event.repo, event: event.id });
+      log.info("duplicate event dropped", { mark: "ignore", repo: event.repo, event: event.id });
       return;
     }
     const issue = await tracker.ticketFor(event.repo, event);
     if (issue === undefined) {
-      log.info("event isn't about a pipeline ticket", { repo: event.repo, event: event.id });
+      log.info("event isn't about a pipeline ticket", { mark: "ignore", repo: event.repo, event: event.id });
       deduper.record(event);
       return;
     }
@@ -84,7 +84,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const state = await tracker.read(event.repo, issue);
     const history = await ledger.load();
     const decision = decide(event, state, history, project);
-    log.info(`${decision.action}: ${decision.reason}`, { repo: event.repo, issue, event: event.id });
+    log.info(`${decision.action}: ${decision.reason}`, { mark: decision.action, repo: event.repo, issue, event: event.id });
     await act(project, decision, state);
     deduper.record(event);
   }
@@ -105,7 +105,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         const issue = decision.issue ?? state.issue;
         const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? ""].join(":");
         if (!queue.add({ key, run: () => runJob(project, command, decision, state) })) {
-          log.info("already queued or running, or the launcher is stopping", { key });
+          log.info("already queued or running, or the launcher is stopping", { mark: "ignore", key });
         }
         return;
       }
@@ -136,7 +136,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     };
 
     const startedAt = iso();
-    log.info(`run started: ${command}`, { repo, issue, pr: decision.pr });
+    log.info(`run started: ${command}`, { mark: command, repo, issue, pr: decision.pr });
     let result: RunResult | undefined;
     try {
       result = await runner.run(request, abort.signal);
@@ -173,7 +173,13 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
     await ledger.append(record);
-    log.info(`run finished: ${command} ${outcome}`, { repo, issue, comments: record.commentIds.length, ms: result?.durationMs });
+    log.info(`run finished: ${command} ${outcome}`, {
+      mark: outcome,
+      repo,
+      issue,
+      comments: record.commentIds.length,
+      ms: result?.durationMs,
+    });
     if (stopping !== undefined) return;
 
     const finished: RunFinished = {
@@ -188,7 +194,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     try {
       const after = await tracker.read(repo, issue);
       const next = decide(finished, after, await ledger.load(), project);
-      log.info(`${next.action}: ${next.reason}`, { repo, issue, event: finished.id });
+      log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
       await act(project, next, after);
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
@@ -199,7 +205,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
     const startedAt = iso();
-    const id = await tracker.comment(repo, decision.pr ?? issue, `Handing this back to you: ${decision.reason}.`);
+    const id = await tracker.comment(repo, decision.pr ?? issue, `🙋 **Handing this back to you:** ${decision.reason}.`);
     await ledger.append({
       repo,
       issue,
@@ -243,19 +249,19 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     if (issue === undefined || pr === undefined || sha === undefined) throw new Error("a merge decision needs an issue, a PR and a head");
     const key = `${repo}:${issue}:${sha}`;
     if (merging.has(key)) {
-      log.info("a merge of this head is already in progress", { repo, issue, pr });
+      log.info("a merge of this head is already in progress", { mark: "ignore", repo, issue, pr });
       return;
     }
     merging.add(key);
     try {
       const state = await tracker.read(repo, issue);
       if (state.pr?.number !== pr || state.pr.headSha !== sha) {
-        log.info("not merging: the PR or its head changed since the decision", { repo, issue, pr });
+        log.info("not merging: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
       }
       const gate = checkMerge(repo, state, await ledger.load(), project);
       if (!gate.ok) {
-        log.info(`not merging: ${gate.reason}`, { repo, issue, pr });
+        log.info(`not merging: ${gate.reason}`, { mark: "ignore", repo, issue, pr });
         return;
       }
       const startedAt = iso();
@@ -280,12 +286,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       };
       await ledger.append(record);
       if (result.merged) {
-        log.info("merged", { repo, issue, pr, commit: result.commitSha });
+        log.info("merged", { mark: "merged", repo, issue, pr, commit: result.commitSha });
         return;
       }
-      log.warn("the merge was refused; handing the PR back", { repo, issue, pr, reason: result.reason });
+      log.warn("the merge was refused; handing the PR back", { mark: "handback", repo, issue, pr, reason: result.reason });
       try {
-        await tracker.comment(repo, pr, `Couldn't merge \`${sha.slice(0, 7)}\`: ${result.reason}. Handing this back to you.`);
+        await tracker.comment(repo, pr, `⚠️ **Couldn't merge** \`${sha.slice(0, 7)}\`: ${result.reason}. Handing this back to you.`);
       } catch (error) {
         log.error("couldn't post the refused-merge comment; the refusal is in the ledger", { repo, issue, pr, error });
       }
@@ -297,6 +303,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   function reportSourceError(repo: string, error: unknown): void {
     if (error instanceof DeliveryAbandonedError) {
       log.error("LOST DOORBELL: gave up on an event, so nothing rings again for it until something else happens on that ticket", {
+        mark: "alarm",
         repo,
         event: error.eventId,
         attempts: error.attempts,
