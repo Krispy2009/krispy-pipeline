@@ -548,7 +548,7 @@ describe("launcher", () => {
       await settle(r.launcher);
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.body).toBe(
-        "Handing this back to you: the plan run failed. Claude Code hit its usage limit, so wait for it to reset before restarting. " +
+        "🙋 **Handing this back to you:** the plan run failed. Claude Code hit its usage limit, so wait for it to reset before restarting. " +
           "To start it again, remove and re-add the `agent:build` label.",
       );
     });
@@ -682,7 +682,7 @@ describe("launcher", () => {
       await settle(r.launcher);
       expect(r.tracker.writes).toEqual(["merge", "comment"]);
       expect(r.tracker.comments).toEqual([
-        { number: 30, body: `Couldn't merge \`aaaaaaa\`: HTTP 405 (Pull Request is not mergeable). Handing this back to you.` },
+        { number: 30, body: `⚠️ **Couldn't merge** \`aaaaaaa\`: HTTP 405 (Pull Request is not mergeable). Handing this back to you.` },
       ]);
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "failed", headSha: SHA_A }));
       expect(r.ledger.runs.at(-1)?.mergeCommitSha).toBeUndefined();
