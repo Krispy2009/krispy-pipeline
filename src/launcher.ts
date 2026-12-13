@@ -409,7 +409,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     } catch (error) {
       log.error("the runner couldn't run the step", { repo, issue, command, error });
     }
-    const outcome = result?.outcome ?? "failed";
+    // A run that ends `failed` while the launcher is stopping was most likely killed by the same stop (systemd signals the
+    // whole unit, Claude and `git` included), so it is recorded as interrupted and requeued, never as a failed attempt.
+    const ended = result?.outcome ?? "failed";
+    const outcome = stopping !== undefined && ended === "failed" ? "cancelled" : ended;
     const writtenFrom = command === "pickup" && outcome === "done" ? await sameBody(repo, issue, state.bodyHash) : undefined;
     const planId = command === "build" ? decision.planId : result?.marker?.kind === "plan" ? result.marker.id : undefined;
     // On a `pickup`: the newest issue comment the run was decided with, so a later `/retry` knows which `/stop` is new.
@@ -711,9 +714,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   async function stop(): Promise<void> {
     clearTimeout(retryTimer);
     retryTimer = undefined;
+    // First, so a run in flight is cut short by the launcher before a stop signal to the unit can end it as a failure.
+    abort.abort();
     await Promise.allSettled(sources.map((source) => source.stop()));
     queue.close();
-    abort.abort();
     await queue.idle();
     await chain;
   }
@@ -723,7 +727,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       try {
         // First, and before any event can arrive: an unreadable store stops the start, and what was owed is queued before
         // the first poll can decide the same steps again.
-        await recover(await active.list());
+        const claims = await active.list();
+        await ledger.load(); // an unreadable ledger stops the start too, not only an unreadable store
+        await recover(claims);
         await Promise.all(sources.map((source) => source.start((event) => handle(event))));
       } catch (error) {
         await launcher.stop();

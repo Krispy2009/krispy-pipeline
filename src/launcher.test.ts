@@ -108,6 +108,8 @@ async function rig(options: { sources?: number; project?: Project } = {}): Promi
     log: createLogger({ write: (line) => void logs.push(line) }),
   });
   await launcher.start();
+  // What the start itself read (the ledger, once) isn't what these tests trace.
+  trace.length = 0;
   tracker.states.set(7, ticket());
   return { tracker, runner, ledger, active, sources, launcher, trace, logs };
 }
@@ -2386,6 +2388,60 @@ describe("interrupted work (#64)", () => {
       expect(r.active.claims).toEqual([]);
     });
 
+    it("a run that ends `failed` because the stop killed it is recorded as cancelled, kept, and runs again at the next start", async () => {
+      const r = await rig();
+      const started = gate();
+      // Under systemd the stop signal reaches Claude too, so it can exit with an error before the launcher's abort lands.
+      r.runner.replies.set("pickup", (_request: RunRequest, signal: AbortSignal): Promise<RunResult> => {
+        started.open();
+        return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ...done, outcome: "failed" })));
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      await r.launcher.stop();
+
+      expect(r.ledger.runs).toEqual([expect.objectContaining({ command: "pickup", outcome: "cancelled" })]);
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "pickup", state: "queued", attempt: 1, resumed: true })]);
+      // Nobody is told the step failed: the ticket isn't left silent, and the next start carries on.
+      expect(r.tracker.comments).toEqual([]);
+      r.runner.replies.delete("pickup");
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("aborts the run before it waits for the sources to stop", async () => {
+      const r = await rig();
+      const started = gate();
+      let aborted = false;
+      r.runner.replies.set("pickup", (_request: RunRequest, signal: AbortSignal): Promise<RunResult> => {
+        started.open();
+        return new Promise((resolve) =>
+          signal.addEventListener("abort", () => {
+            aborted = true;
+            resolve({ ...done, outcome: "cancelled" });
+          }),
+        );
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      let abortedWhenSourceStopped: boolean | undefined;
+      const source = r.sources[0];
+      if (source === undefined) throw new Error("the rig has a source");
+      const stopSource = source.stop.bind(source);
+      source.stop = async () => {
+        abortedWhenSourceStopped = aborted;
+        await stopSource();
+      };
+      await r.launcher.stop();
+      expect(abortedWhenSourceStopped).toBe(true);
+    });
+
     it("steps still waiting when the launcher stops keep their place, and run in order after the next start", async () => {
       const r = await rig();
       r.tracker.states.set(8, ticket({ issue: 8 }));
@@ -2590,6 +2646,26 @@ describe("interrupted work (#64)", () => {
         log: createLogger({ write: () => undefined }),
       });
       await expect(launcher.start()).rejects.toThrow("the active claims at /state/active.json are not valid JSON");
+      expect(source.deliver).toBeUndefined();
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("an unreadable ledger stops the start too, before any source, even with no claims", async () => {
+      const r = await rig();
+      r.ledger.load = async () => {
+        throw new Error("the ledger at /state/runs.json is not valid JSON; fix or move the file");
+      };
+      const source = new FakeSource();
+      const launcher = createLauncher({
+        sources: [source],
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        active: r.active,
+        projects: [project()],
+        log: createLogger({ write: () => undefined }),
+      });
+      await expect(launcher.start()).rejects.toThrow("the ledger at /state/runs.json is not valid JSON");
       expect(source.deliver).toBeUndefined();
       expect(r.runner.requests).toEqual([]);
     });
