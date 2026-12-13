@@ -146,6 +146,25 @@ describe("ledger", () => {
     expect(loaded[3]).not.toHaveProperty("seenCommentId");
   });
 
+  it("round-trips the run ID a record ends (#64), and loads records written without one", async () => {
+    const ledger = createLedger(file);
+    const named = record({ runId: "6f1c2d9e-5a77-4b0e-9d1b-0a1f2c3d4e5f" });
+    const cut = record({ outcome: "cancelled", runId: "6f1c2d9e-5a77-4b0e-9d1b-0a1f2c3d4e60", commentIds: [] });
+    const older = record();
+    for (const entry of [named, cut, older]) await ledger.append(entry);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([named, cut, older]);
+    expect(loaded[2]).not.toHaveProperty("runId");
+  });
+
+  it.each([
+    ["an empty run ID", { runId: "" }],
+    ["a run ID that is a number", { runId: 7 as unknown as string }],
+    ["a run ID that is absurdly long", { runId: "x".repeat(101) }],
+  ])("refuses %s", async (_name, over) => {
+    await expect(createLedger(file).append(record(over))).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it.each([
     ["a retry comment ID that isn't a positive integer", { retryCommentId: 0 }],
     ["an answer that is a string", { answerCommentIds: ["6100"] as unknown as number[] }],
