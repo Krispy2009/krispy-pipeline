@@ -6,6 +6,29 @@ labels: []
 
 <!-- Write for yourself in a week: plain words, specifics over adjectives, no filler. If a decision was made in chat, it goes here or it doesn't exist. -->
 
+## 👀 Read this first
+
+<!--
+For the person who owns this work, not for an agent: read on a phone, cold, after a few days away.
+Plain words, no file or function names. Short labels, small tables and bullets instead of paragraphs.
+Leave out any label that has nothing to say; a small fix needs only the first one.
+This isn't part of the contract: anything the builder must do also goes in the sections below, which win if the two disagree.
+-->
+
+**💡 What's going on**
+<!-- What is missing or broken today, why it matters, and what will be different when this ships. -->
+
+**🗺️ Where this sits**
+<!-- The parts involved and how they fit together. A plain-text diagram in a code block, at most 45 characters wide, if there is a flow or a before and after. -->
+
+**🔄 What changes for you**
+<!-- Today and after, as a small table. -->
+
+**🗣️ Worth talking about**
+<!-- Choices made here that could have gone another way, and open questions. -->
+
+---
+
 ## Current thinking
 
 **Problem:** <!-- 1–2 sentences. What's missing or broken today, and who or what notices. -->

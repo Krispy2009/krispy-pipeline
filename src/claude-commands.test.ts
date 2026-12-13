@@ -7,6 +7,7 @@ import { projectSchema } from "./config.js";
 import type { RunnerCommand } from "./runner.js";
 import { deniedToolsFor } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
+import { parseTicket } from "./ticket.js";
 
 /**
  * The agent commands in `claude/` are what a headless run executes with only the project's `allowedTools` to go on, and
@@ -188,6 +189,77 @@ describe("the commands in claude/", () => {
       // Its fallback is the authenticated user, never a guess at another key.
       expect(section(2)).toMatch(/the authenticated user's ID is the only trusted ID/);
       expect(section(2)).toContain("never the App ID");
+    });
+  });
+
+  describe("Read this first (ADR 0004)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const WRITERS = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/agents/pr-reviewer.md"];
+    /** The fenced block in `text` that holds the section, which is the page the agent is told to write. */
+    const layout = (file: string): string => {
+      const blocks = read(file).split(/^```.*$/m).filter((_, i) => i % 2 === 1);
+      const found = blocks.filter((block) => block.includes("👀 Read this first"));
+      expect(found, file).toHaveLength(1);
+      return found[0] ?? "";
+    };
+    const headings = (text: string): string[] => text.split("\n").filter((line) => /^#{2,3} /.test(line));
+
+    it("gives every prompt that writes a page the same writing rules", () => {
+      const rules = WRITERS.map((file) => /^\*\*Read this first\*\* is for the person[^]*?Later steps read those\.$/m.exec(read(file))?.[0]);
+      expect(rules[0]?.length).toBeGreaterThan(500);
+      expect(rules[1]).toBe(rules[0]);
+      expect(rules[2]).toBe(rules[0]);
+    });
+
+    it("puts the section first, and leaves every heading a later step reads as it was", () => {
+      expect(headings(layout("claude/commands/pickup.md"))).toEqual([
+        "## 🗺️ Plan <id>",
+        "### 👀 Read this first",
+        "### ✅ Acceptance mapping",
+        "### 🪜 Steps",
+        "### 🧪 Tests",
+        "### ⚖️ Decisions touched / risks",
+        "### ❓ Questions",
+      ]);
+      expect(headings(layout("claude/commands/build.md"))).toEqual([
+        "## 👀 Read this first",
+        "## ✅ Acceptance",
+        "## 🔀 Deviations from plan",
+        "## 🧪 How to test",
+      ]);
+      expect(headings(layout("claude/agents/pr-reviewer.md"))).toEqual([
+        "## 👀 Read this first",
+        "## Acceptance",
+        "## Resolved threads",
+        "## Summary",
+        "## Unthreaded findings",
+      ]);
+    });
+
+    it("has no finding tag or marker inside the section", () => {
+      for (const file of WRITERS) {
+        const section = /👀 Read this first\n([^]*?)\n---\n/.exec(layout(file))?.[1];
+        expect(section, file).toBeDefined();
+        expect(section, file).not.toMatch(/blocking\]|krispy:/);
+      }
+    });
+
+    it("has the reviewer write its own from the diff and correct the PR's", () => {
+      const reviewer = read("claude/agents/pr-reviewer.md");
+      expect(reviewer).toMatch(/Write that section from the diff and what you verified, never by copying the PR's own/);
+      expect(reviewer).toMatch(/If the PR's version says something the code doesn't do/);
+    });
+
+    it("opens the issue template, and a ticket that uses it still parses", () => {
+      const template = read(".github/ISSUE_TEMPLATE/agent-task.md");
+      expect(headings(template)[0]).toBe("## 👀 Read this first");
+      const filled = template
+        .replace("**🗺️ Where this sits**", "**🗺️ Where this sits**\n```\n## Acceptance\n- [ ] drawn, not asked for\n```")
+        .replace("- [ ] \n- [ ] ", "- [ ] Widgets spin\n- [ ] Widgets stop");
+      const ticket = parseTicket(filled);
+      expect(ticket.acceptance.map((item) => item.text)).toEqual(["Widgets spin", "Widgets stop"]);
+      expect(ticket.blockers).toEqual([]);
+      expect(ticket.blockersError).toBeUndefined();
     });
   });
 

@@ -45,13 +45,37 @@ Run `git fetch origin`, then explore the code this work touches **on the default
 
 Plan ID: `p$ARGUMENTS-<YYYYMMDDHHmm>` (UTC).
 
+The plan opens with a section for a person. The rest is the full detail for the builder and the reviewer; don't shorten it because the first section exists.
+
+**Read this first** is for the person who owns this work, not for an agent. They read it on a phone, haven't looked at the code for days, and use it to understand and talk about what is being built.
+
+- **Plain words.** No file names, function names or decision numbers. If a technical idea matters, name it once and explain it in the same sentence.
+- **The big picture.** Say which part of the system this is, what it talks to, and what is different for the people who use it.
+- **Layout, not paragraphs.** Use short bold labels with an emoji, small tables (three columns at most) and short bullets. No paragraph is longer than three sentences.
+- **A diagram when there is a flow, a before and after, or parts that talk to each other.** Draw it as plain text in its own code block, at most 45 characters wide, so it fits a phone.
+- **Match the size of the change.** A small fix gets two or three lines and no diagram. Leave out any label that has nothing to say.
+- **Honest.** Say what could go wrong and what isn't known. Don't sell the work.
+- **Never the only place for something.** A requirement, a risk or a question also goes in the detail below, which wins if the two disagree.
+- **No markers and no `[blocking]` or `[non-blocking]` tags in it.** Later steps read those.
+
 Use this structure:
 
 ```
 ## 🗺️ Plan <id>
 
-> [!NOTE]
-> **What this is about** — 3–5 plain sentences, no jargon or code names: what is missing or broken today, why it matters, and what will be different when this ships. Write it so Kristi can pick the ticket back up cold after a few days away. Don't restate the acceptance list.
+### 👀 Read this first
+
+**💡 What's going on** — what is missing or broken today, why it matters, and what will be different when this ships.
+
+**🗺️ How it will work** — the approach as a person would explain it: the parts involved and how they fit together. The diagram goes here.
+
+**🔄 What changes for you** — today and after, as a small table.
+
+**⚠️ What could go wrong** — the one or two risks worth knowing, and how the plan handles them.
+
+**🙋 What I need from you** — each decision in plain words with the option you recommend, or "Only your approval". Don't say how to approve: that depends on who posted the plan.
+
+---
 
 ### ✅ Acceptance mapping
 
@@ -80,7 +104,7 @@ Only if needed, in a `> [!IMPORTANT]` callout. If a question blocks the plan, as
 
 If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`.
 
-The callouts are GitHub's coloured boxes: every line in one starts with `> `, with a blank line after it. Keep the final marker line exactly as shown: on its own line, outside any callout, with no emoji. Use the heading emojis above and don't add more in the text.
+The callouts are GitHub's coloured boxes: every line in one starts with `> `, with a blank line after it. Keep the final marker line exactly as shown: on its own line, outside any callout, with no emoji. Use the heading emojis above. Below the first section, don't add more in the text.
 
 Style: short and concrete. No filler ("This plan outlines…", "In summary…"), no repeating the same point in two sections. Prefer one specific sentence to three general ones.
 
