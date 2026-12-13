@@ -127,7 +127,7 @@ describe("the commands in claude/", () => {
     });
 
     it("tells the reviewer and the fixer to add nothing to those commands, and why", () => {
-      for (const file of ["agents/pr-reviewer.md", "commands/fix-review.md"]) {
+      for (const file of ["agents/pr-reviewer.md", "commands/fix-review.md", "commands/build.md"]) {
         const text = readFileSync(join(root, "claude", file), "utf8");
         expect(text, file).toMatch(/exactly as shown and add nothing/);
         expect(text, file).toMatch(/no `--jq`, `-q`, `--template`, `--silent`, no redirection/);
@@ -189,6 +189,60 @@ describe("the commands in claude/", () => {
       // Its fallback is the authenticated user, never a guess at another key.
       expect(section(2)).toMatch(/the authenticated user's ID is the only trusted ID/);
       expect(section(2)).toContain("never the App ID");
+    });
+  });
+
+  describe("a question is posted on the issue before the run stops (#62)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const OPENING = "❓ **I need a decision from you**";
+    const QUESTION_MARKER = "<!-- krispy:result=question -->";
+    /** The fenced block that holds the question's layout, which is the page the agent is told to write. */
+    const layout = (text: string): string => {
+      const found = text
+        .split(/^```.*$/m)
+        .filter((_, i) => i % 2 === 1)
+        .filter((block) => block.includes(OPENING));
+      expect(found).toHaveLength(1);
+      return found[0] ?? "";
+    };
+    const cases = [
+      { file: "claude/commands/build.md", command: "gh issue comment 42 --body-file .krispy/question-42.md", where: "never on a PR" },
+      { file: "claude/commands/fix-review.md", command: "gh issue comment x --body-file .krispy/question-x.md", where: "never on the PR" },
+    ];
+
+    it.each(cases)("$file has the agent post the question with the exact command, before it stops", ({ file, command, where }) => {
+      const text = read(file);
+      const runFile = file.replace("claude/", "");
+      expect(files.find((f) => f.file === runFile)?.commands, file).toContain(command);
+      expect(text).toContain("post the question on the issue before you stop");
+      expect(text).toContain(where);
+      expect(text).toContain("Write` to `.krispy/question-");
+      expect(text).toContain("exactly as shown and add nothing");
+      expect(text).toContain("full reply");
+      expect(text).toContain("Don't say that a reply will be picked up");
+    });
+
+    it.each(cases)("$file gives the layout: the opening line, the sections, and the marker as the last line", ({ file }) => {
+      const block = layout(read(file));
+      const lines = block.split("\n").filter((line) => line.trim() !== "");
+      expect(lines[0]).toBe(OPENING);
+      for (const label of ["**What I was doing**", "**The question**", "**Options**", "**What happens next**"]) {
+        expect(block, label).toContain(label);
+      }
+      expect(lines.at(-1)).toBe(QUESTION_MARKER);
+    });
+
+    it("tells a fix where the issue number comes from, and not to guess one", () => {
+      const text = read("claude/commands/fix-review.md");
+      expect(text).toContain("gh pr view $ARGUMENTS --json headRefName -q .headRefName");
+      expect(text).toContain("`krispy/<issue>-…`");
+      expect(text).toMatch(/don't guess a number/);
+      expect(files.find((f) => f.file === "commands/fix-review.md")?.commands).toContain("gh pr view 42 --json headRefName -q .headRefName");
+    });
+
+    it("keeps the question marker on the final chat message too", () => {
+      expect(read("claude/commands/build.md")).toMatch(/end your final chat message with the same `<!-- krispy:result=question -->` line/);
+      expect(read("claude/commands/fix-review.md")).toMatch(/end that message with `<!-- krispy:result=question -->`/);
     });
   });
 

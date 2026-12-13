@@ -50,7 +50,45 @@ Do `[blocking]` findings first, then `[non-blocking]` ones, threads and body fin
 
 A `[blocking]` finding you can neither fix in this PR nor fairly push back on is a third case: the reviewer is right, but the fix needs something outside the PR (a CI, repo or settings change, another repo, a secret) or a decision that is mine. Don't force a fix that breaks something else, and don't push back without evidence just to move on. Put it on the list below instead.
 
-**Never defer silently.** A `[blocking]` finding is never deferred or skipped on your own. If you want to defer a `[non-blocking]` one, put it on a list with the reason and a proposed follow-up issue. Put a blocker you can neither fix nor push back on on the same list, with what stops the fix and what you propose (a follow-up issue, or a change I make by hand). Before you commit, if the list isn't empty, **stop and ask me**, showing the list. Skip only the non-blocking ones I agree to, and fix the rest. A blocker on the list stays open until I say how to handle it.
+**Never defer silently.** A `[blocking]` finding is never deferred or skipped on your own. If you want to defer a `[non-blocking]` one, put it on a list with the reason and a proposed follow-up issue. Put a blocker you can neither fix nor push back on on the same list, with what stops the fix and what you propose (a follow-up issue, or a change I make by hand). Before you commit, if the list isn't empty, **stop and ask me**, showing the list (see "Asking me" below). Skip only the non-blocking ones I agree to, and fix the rest. A blocker on the list stays open until I say how to handle it.
+
+### Asking me
+
+A run with no person at the keyboard has no chat, so **post the question on the issue before you stop**. It always goes on the issue, never on the PR: the launcher reads only the issue's comments.
+
+Get the issue number from the PR's head branch, which is named `krispy/<issue>-…`:
+
+```
+gh pr view $ARGUMENTS --json headRefName -q .headRefName
+```
+
+If the branch doesn't have that shape (a PR opened by hand), don't guess a number: say so in your final chat message and end it with the marker in step 6.
+
+Write the question with `Write` to `.krispy/question-<issue>.md` in the working directory, then post it:
+
+```
+gh issue comment <issue> --body-file .krispy/question-<issue>.md
+```
+
+Run that command **exactly as shown and add nothing**: no `--jq`, `-q`, `--template`, `--silent`, no redirection. The launcher records the ID of every comment a run posts from GitHub's full reply, and a reshaped reply isn't recorded.
+
+The question starts with `❓ **I need a decision from you**` and assumes no knowledge of the code. Name the PR, and for each item on the list say what stops the fix:
+
+```
+❓ **I need a decision from you**
+
+**What I was doing** — fixing the review of PR #<pr>.
+
+**The question** — in plain words. Show the list: each finding, why I can't settle it alone, and what I propose.
+
+**Options** — each option, with the one I recommend marked.
+
+**What happens next** — for each option.
+
+<!-- krispy:result=question -->
+```
+
+Don't say that a reply will be picked up: nothing reads one yet. The marker is the last line of the comment.
 
 ## 4. Checks, commit, push
 
@@ -84,4 +122,4 @@ Never resolve a thread, even one you fixed. The reviewer resolves the ones it co
 
 Count the verdict reviews on this PR from a trusted ID. Tell me that count, what you fixed, what you pushed back on, what I agreed to defer, which findings came only from the review body, which body findings you left alone because they matched a thread that was already resolved or came from an untrusted author, and any threads or reviews you didn't work because their author isn't trusted or their verdict was stale. If the count is 3 or more, the agent review budget is spent: don't suggest `/review-pr`, say the PR is ready for my review. Otherwise suggest `/review-pr $ARGUMENTS`.
 
-If you stopped at step 3 to ask me about deferrals or about a blocker you can neither fix nor push back on, end that message with `<!-- krispy:result=question -->` on a line of its own. A run with no person at the keyboard reads from it that it is waiting for an answer. A finished report needs no marker.
+If you stopped at step 3 to ask me about deferrals or about a blocker you can neither fix nor push back on, end that message with `<!-- krispy:result=question -->` on a line of its own. A run with no person at the keyboard reads from it that it is waiting for an answer. The question itself goes on the issue first, as step 3 says. A finished report needs no marker.
