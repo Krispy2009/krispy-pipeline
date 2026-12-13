@@ -30,7 +30,7 @@ const runRecordSchema = z.strictObject({
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
   // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
-  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready"]),
+  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready", "remind"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),

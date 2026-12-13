@@ -135,7 +135,10 @@ const ratio = (part: number, whole: number): number | null => (whole === 0 ? nul
 const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
 
 /** Every metric, overall and per repo, for the runs of `ledger` that started inside `window`. */
-export function computeStats(ledger: readonly RunRecord[], window: Window): Stats {
+export function computeStats(fullLedger: readonly RunRecord[], window: Window): Stats {
+  // A `remind` (#57) is a note about a plan the launcher didn't post, not part of the pipeline's work on a ticket: a
+  // ticket planned and built by hand would otherwise count as a pipeline ticket, and the note could end a human wait.
+  const ledger = fullLedger.filter((run) => run.command !== "remind");
   const from = window.from.getTime();
   const to = window.to.getTime();
   const inWindow = ledger.filter((run) => {

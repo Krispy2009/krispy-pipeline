@@ -1478,6 +1478,185 @@ const failedRunRows: Row[] = [
   },
 ];
 
+// ---- A plan no launcher run posted (#57) ----
+
+const HAND_PLAN = "p12-202612121000";
+const HAND = 900;
+const handPlan = (id = HAND, plan = HAND_PLAN, authorId = HUMAN): CommentState => comment(id, `## Plan ${plan}\n\n<!-- krispy:plan id=${plan} -->`, authorId);
+const handEvent = (id = HAND): DecideEvent => commentEvent(id, { body: "(the event's own text is never read)" });
+const reminded = (id = HAND): RunRecord => run("remind", { commentIds: [800], triggerCommentId: id });
+const remind = (reason: string): Row["expected"] => ({ action: "remind", issue: ISSUE, triggerCommentId: HAND, reason });
+
+const handPlanRows: Row[] = [
+  {
+    name: "a plan from an allowlisted ID that no launcher run posted, label off → remind, saying to add the label",
+    event: handEvent(),
+    state: ticket({ labels: [], comments: [handPlan()] }),
+    expected: remind(
+      expect.stringMatching(
+        /^I have no record of posting this plan, so a 👍 or `\/approve` on it won't start a build\. To have the launcher post its own plan, add the `agent:build` label\. To use this plan instead, run `\/build 12` by hand\.$/,
+      ),
+    ),
+  },
+  {
+    name: "the label already on → remind, saying to remove and re-add it",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    expected: remind(expect.stringContaining("remove and re-add the `agent:build` label")),
+  },
+  {
+    name: "the label off → the text doesn't say to remove it",
+    event: handEvent(),
+    state: ticket({ labels: ["bug"], comments: [handPlan()] }),
+    expected: remind(expect.not.stringContaining("remove and re-add")),
+  },
+  {
+    name: "the project's own trigger label is named, whatever its case on the issue → remind",
+    event: handEvent(),
+    state: ticket({ labels: ["Ready-For-Agent"], comments: [handPlan()] }),
+    config: { ...config, triggerLabel: "ready-for-agent" },
+    expected: remind(expect.stringContaining("remove and re-add the `ready-for-agent` label")),
+  },
+  {
+    name: "the text copies nothing from the comment and starts with no command",
+    event: handEvent(),
+    state: ticket({ comments: [{ ...handPlan(), body: `## Plan ${HAND_PLAN}\n\nSECRET-TEXT\n<!-- krispy:plan id=${HAND_PLAN} -->` }] }),
+    expected: remind(expect.not.stringContaining("SECRET-TEXT")),
+  },
+  {
+    name: "a plan from an ID that isn't allowlisted → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan(HAND, HAND_PLAN, STRANGER)] }),
+    expected: ignore,
+  },
+  {
+    name: "a plan on a closed issue → ignore",
+    event: handEvent(),
+    state: ticket({ open: false, comments: [handPlan()] }),
+    expected: ignore,
+  },
+  {
+    name: "a plan on a ticket with an open PR → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()], pr: pr() }),
+    expected: ignore,
+  },
+  {
+    name: "a plan on a ticket whose PR is closed → remind",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()], pr: pr({ open: false }) }),
+    expected: { action: "remind" },
+  },
+  {
+    name: "a comment a launcher run posted, even with a plan marker → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [run("pickup", { commentIds: [HAND], planId: HAND_PLAN })],
+    expected: ignore,
+  },
+  {
+    name: "a plan ID a launcher pickup recorded, though its comment ID wasn't → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [run("pickup", { commentIds: [], planId: HAND_PLAN })],
+    expected: ignore,
+  },
+  {
+    name: "a plan ID recorded by another ticket's pickup doesn't hide this one → remind",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [run("pickup", { issue: 77, commentIds: [], planId: HAND_PLAN })],
+    expected: { action: "remind" },
+  },
+  {
+    name: "a plan marker for another ticket → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan(HAND, "p99-202612121000")] }),
+    expected: ignore,
+  },
+  {
+    name: "a comment with no plan marker → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [comment(HAND, "just a note")] }),
+    expected: ignore,
+  },
+  {
+    name: "a plan marker inside a code fence → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [comment(HAND, `Quoting:\n\`\`\`\n<!-- krispy:plan id=${HAND_PLAN} -->\n\`\`\``)] }),
+    expected: ignore,
+  },
+  {
+    name: "a comment that is gone → ignore",
+    event: handEvent(),
+    state: ticket(),
+    expected: ignore,
+  },
+  {
+    name: "a ticket already reminded, and a second hand-posted plan → ignore",
+    event: handEvent(901),
+    state: ticket({ comments: [handPlan(), handPlan(901, "p12-202612121100")] }),
+    history: [reminded()],
+    expected: ignore,
+  },
+  {
+    name: "the same plan comment after it was reminded about, edited → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [reminded()],
+    expected: ignore,
+  },
+  {
+    name: "another ticket's reminder doesn't count → remind",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [run("remind", { issue: 77, commentIds: [800] })],
+    expected: { action: "remind" },
+  },
+  {
+    name: "a reminder doesn't hide the handback when the plan rounds run out → handback",
+    event: labelled({ id: labelledEventId(ISSUE, "agent:build", T2), labelledAt: T2 }),
+    state: ticket({ comments: [handPlan()] }),
+    history: [...threeRounds, reminded()],
+    expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining("plan rounds are used") },
+  },
+  {
+    name: "a reminder doesn't stop a relabel from starting a plan → pickup",
+    event: labelled(),
+    state: ticket({ comments: [handPlan()] }),
+    history: [reminded()],
+    expected: pickup,
+  },
+  {
+    name: "a /approve on a hand-posted plan → ignore, with or without its ID",
+    event: commentEvent(901),
+    state: ticket({ comments: [handPlan(), comment(901, "/approve")] }),
+    history: [reminded()],
+    expected: { action: "ignore", reason: expect.stringContaining("no plan from a launcher run") },
+  },
+  {
+    name: "a /approve naming the hand-posted plan → ignore",
+    event: commentEvent(901),
+    state: ticket({ comments: [handPlan(), comment(901, `/approve ${HAND_PLAN}`)] }),
+    history: [reminded()],
+    expected: { action: "ignore", reason: expect.stringContaining("no plan from a launcher run") },
+  },
+  {
+    name: "a 👍 on a hand-posted plan → ignore",
+    event: reactionEvent(HAND, THUMB),
+    state: ticket({ comments: [withReactions(handPlan(), thumb())] }),
+    history: [reminded()],
+    expected: { action: "ignore", reason: expect.stringContaining("no plan from a launcher run") },
+  },
+  {
+    name: "a /approve after a hand-posted plan still approves the launcher's own earlier plan → build",
+    event: commentEvent(901),
+    state: ticket({ comments: [planComment(500, PLAN1), handPlan(), comment(901, "/approve")] }),
+    history: [...planLedger, reminded()],
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 901 },
+  },
+];
+
 const otherRows: Row[] = [
   {
     name: "an issue edit doesn't start work → ignore",
@@ -1509,6 +1688,7 @@ describe("decide", () => {
     ["comments posted by the launcher", launcherRows],
     ["handbacks", handbackRows],
     ["a run that failed or timed out (#54)", failedRunRows],
+    ["a plan no launcher run posted (#57)", handPlanRows],
     ["other events", otherRows],
   ];
   for (const [title, rows] of groups) {
@@ -1525,7 +1705,7 @@ describe("decide", () => {
     const seen = new Set(
       groups.flatMap(([, rows]) => rows).map((row) => decide(row.event, row.state, row.history ?? [], row.config ?? config).action),
     );
-    expect([...seen].sort()).toEqual(["build", "fix", "handback", "ignore", "merge", "pickup", "review"]);
+    expect([...seen].sort()).toEqual(["build", "fix", "handback", "ignore", "merge", "pickup", "remind", "review"]);
   });
 
   it("doesn't modify the state or the ledger it is given", () => {

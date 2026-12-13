@@ -66,8 +66,11 @@ export interface TicketState {
  * `handback` and `merge` aren't runs of Claude: they are the launcher's own steps, recorded so neither happens twice. A
  * plan-round handback has no `headSha`; a PR handback has one. `ready` is no longer written (#37 replaced it with
  * `merge`); an old ledger may still hold it, and a head it names stays with the human.
+ *
+ * `remind` (#57) is the one-time reminder that a plan wasn't posted by a launcher run. It is its own command, not a
+ * `handback`, so the "plan rounds ran out" and "reviews ran out" checks, which look for a handback, never see it.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready" | "remind";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */

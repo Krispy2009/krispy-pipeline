@@ -212,6 +212,29 @@ describe("human touch rate", () => {
   });
 });
 
+describe("a reminder about a plan the launcher didn't post (#57)", () => {
+  it("is no ticket, no run and no outcome: a ticket with only a reminder isn't counted", () => {
+    const metrics = overall([run("remind", 1, 0, 1), run("pickup", 2, 0, 5)]);
+    expect(metrics.tickets).toBe(1);
+    expect(metrics.outcomes).not.toHaveProperty("remind");
+    expect(metrics.humanTouch).toEqual({ touched: 0, tickets: 1, rate: 0 });
+  });
+
+  it("doesn't end a human wait early", () => {
+    const ledger = [run("pickup", 1, 0, 60, { outcome: "question" }), run("remind", 1, 70, 71), run("pickup", 1, 180, 190)];
+    // 60 → 180, the next real run, is 2 hours.
+    expect(overall(ledger).humanWait).toEqual({ n: 1, open: 0, p50Hours: 2, p90Hours: 2, totalHours: 2 });
+  });
+
+  it("changes no number and leaves out of the undated count", () => {
+    const ledger = [run("pickup", 1, 0, 10), run("build", 1, 20, 40, { costUsd: 1 })];
+    const undated: RunRecord = { ...run("remind", 1, 0, 0), commentIds: [7001] };
+    delete undated.startedAt;
+    delete undated.finishedAt;
+    expect(computeStats([...ledger, run("remind", 1, 5, 6), undated], WINDOW)).toEqual(computeStats(ledger, WINDOW));
+  });
+});
+
 describe("human wait", () => {
   it("a ticket with two questions counts both waits", () => {
     const ledger = [

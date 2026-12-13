@@ -16,11 +16,11 @@ import type { History, PrState, RunCommand, RunOutcome, RunRecord, TicketState }
  * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "remind" | "ignore";
 
 export interface Decision {
   action: Action;
-  /** One plain sentence for the log and, for `handback`, the comment to the human. */
+  /** One plain sentence for the log and, for `handback`, the comment to the human. For `remind`, the whole comment. */
   reason: string;
   issue?: number;
   /** `build`: the plan the approval names. */
@@ -209,12 +209,56 @@ function onComment(
   if (!isAllowlisted(config, comment.authorId)) return ignore("the comment's author isn't allowlisted");
   if (!state.open) return ignore("the issue is closed");
   const command = parseCommand(comment.body);
-  if (command === undefined) return ignore("the comment holds no command");
+  if (command === undefined) return onPossibleHandPostedPlan(comment, state, runs, config);
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
   // Nothing to start: `haltReason()` reads the /stop wherever a later step is decided (ADR 0010).
   if (command.name === "stop") return ignore("/stop: no further step starts on this ticket");
   return ignore(`/${command.name} isn't handled yet`);
+}
+
+/**
+ * A plan comment no launcher run posted (#57). A 👍 or `/approve` on it starts nothing (ADR 0003), and nothing says so,
+ * so the ticket looks stuck. The caller has already checked the author's numeric ID, that the issue is open and that no
+ * launcher run posted this comment. What is left:
+ * - the comment, as it reads now, carries a plan marker for this issue (`p<issue>-…`), so a plan pasted in from another
+ *   ticket doesn't count;
+ * - no `pickup` run recorded that plan, which also covers a launcher plan whose comment ID wasn't captured;
+ * - no PR is open, and the ticket wasn't reminded before. That record is its own command, so it never stands in for a
+ *   `handback` (`pickupOrHandback` looks for one).
+ *
+ * The launcher decides again on a fresh read just before it posts, and holds the decision while a `pickup` is running,
+ * because that run's own plan can be polled before the run is in the ledger. The text is fixed sentences and the
+ * configured label only: nothing from the comment is copied, and it carries no marker and starts with no command.
+ */
+function onPossibleHandPostedPlan(
+  comment: Comment,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  const plan = lastMarker(comment.body, "plan");
+  if (plan === undefined) return ignore("the comment holds no command");
+  if (!plan.id.startsWith(`p${state.issue}-`)) return ignore("the plan marker is for another ticket");
+  if (runs.some((run) => run.command === "pickup" && run.planId === plan.id)) {
+    return ignore("a launcher run recorded this plan");
+  }
+  if (state.pr?.open) return ignore("a PR is already open for this ticket");
+  if (runs.some((run) => run.command === "remind")) return ignore("the ticket was already reminded about a plan the launcher didn't post");
+  const wanted = config.triggerLabel.toLowerCase();
+  const labelled = state.labels.some((label) => label.toLowerCase() === wanted);
+  const label = `\`${config.triggerLabel}\``;
+  const start = labelled
+    ? `To have the launcher post its own plan, remove and re-add the ${label} label (adding it is what starts a plan, and it is on already).`
+    : `To have the launcher post its own plan, add the ${label} label.`;
+  return {
+    action: "remind",
+    reason:
+      "I have no record of posting this plan, so a 👍 or `/approve` on it won't start a build. " +
+      `${start} To use this plan instead, run \`/build ${state.issue}\` by hand.`,
+    issue: state.issue,
+    triggerCommentId: comment.id,
+  };
 }
 
 function onApprove(
