@@ -32,7 +32,10 @@ export interface Decision {
   triggerCommentId?: number;
   /** `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. */
   triggerReactionId?: number;
-  /** A `handback` about a failed run: the `run-finished` event it answers. The ledger records it so the comment is posted once. */
+  /**
+   * A `handback` about a run that failed, timed out, or asked a question that wasn't posted (#54, #62): the
+   * `run-finished` event it answers. The ledger records it so the comment is posted once.
+   */
   failedRunId?: string;
 }
 
@@ -46,6 +49,11 @@ export interface RunFinished {
   outcome: RunOutcome;
   /** The run failed because Claude Code hit a usage limit. A flag only: the run's own text never gets here (#54). */
   usageLimit?: boolean;
+  /**
+   * The IDs of the comments and reviews this run created, as the launcher recorded them. IDs only: the run's own text
+   * never gets here. A run that ended `question` is checked against these (#62).
+   */
+  commentIds?: readonly number[];
 }
 
 export type DecideEvent = LauncherEvent | RunFinished;
@@ -385,6 +393,8 @@ function onRunFinished(
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
   if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
+  // A `review` run doesn't ask questions, so it keeps the path below.
+  if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs, config);
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
   return unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
 }
@@ -428,6 +438,37 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
     issue: state.issue,
     failedRunId: event.id,
     ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+  };
+}
+
+/**
+ * A `pickup`, `build` or `fix` run ended `question` (#62). The agent is told to post its question on the issue before it
+ * stops, so a person can see it. Whether it did is read from the ticket as it is now: a comment whose ID this run
+ * created (the launcher recorded it) and whose last marker is `result=question` or `result=blocked`. Counting any
+ * comment the run posted would be wrong, because a `build` always posts its "Approved interactively" comment first.
+ *
+ * If there is one, the person has been told. If not, hand back once per run, on the issue, in fixed words: the run's own
+ * text is untrusted and never copied. It starts no step, so `/stop` doesn't matter.
+ */
+function onQuestion(event: RunFinished, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  const hint = restartHint(event.command, config);
+  const step = STEP_NAME[event.command];
+  if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
+  const posted = new Set(event.commentIds ?? []);
+  const asked = state.comments.some((comment) => {
+    if (!posted.has(comment.id)) return false;
+    const last = parseMarkers(comment.body).at(-1);
+    return last?.kind === "result" && (last.value === "question" || last.value === "blocked");
+  });
+  if (asked) return ignore("the run posted its question on the ticket, so the person has been told");
+  if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
+    return ignore("this question was already handed back");
+  }
+  return {
+    action: "handback",
+    reason: `the ${step} run stopped to ask you something, but its question couldn't be posted. To start it again, ${hint}`,
+    issue: state.issue,
+    failedRunId: event.id,
   };
 }
 
