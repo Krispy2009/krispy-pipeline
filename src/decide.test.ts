@@ -1343,32 +1343,35 @@ const handbackRows: Row[] = [
 /** The ledger entry for the hand-back that answered the `run-finished` event `id`. */
 const failureHandback = (id = "run:1", over: Partial<RunRecord> = {}): RunRecord => run("handback", { commentIds: [800], failedRunId: id, ...over });
 
+/** How every hand-back says to start a step again (#63): the same comment for each step. */
+const RETRY_HINT = "comment `/retry` on this ticket or its PR";
+
 const failedRunRows: Row[] = [
   ...(["failed", "timeout"] as const).flatMap((outcome): Row[] => [
     {
-      name: `a ${outcome} pickup → handback on the issue, naming the step and the label`,
+      name: `a ${outcome} pickup → handback on the issue, naming the step and /retry`,
       event: finished({ command: "pickup", outcome }),
       state: ticket(),
       expected: {
         action: "handback",
         issue: ISSUE,
         failedRunId: "run:1",
-        reason: expect.stringContaining(`the plan run ${outcome === "timeout" ? "timed out" : "failed"}. To start it again, remove and re-add the \`agent:build\` label`),
+        reason: expect.stringContaining(`the plan run ${outcome === "timeout" ? "timed out" : "failed"}. To start it again, ${RETRY_HINT}`),
       },
     },
     {
-      name: `a ${outcome} build → handback on the issue, naming the 👍 and /approve`,
+      name: `a ${outcome} build → handback on the issue, naming /retry`,
       event: finished({ command: "build", outcome }),
       state: planned([approval]),
       history: planLedger,
-      expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining("remove and re-add your 👍 on the plan, or comment `/approve`") },
+      expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining(`the build run ${outcome === "timeout" ? "timed out" : "failed"}. To start it again, ${RETRY_HINT}`) },
     },
     {
-      name: `a ${outcome} review → handback on the PR, naming a push and no /retry`,
+      name: `a ${outcome} review → handback on the PR, naming /retry and no push`,
       event: finished({ command: "review", outcome }),
       state: withPr([]),
       history: builtLedger,
-      expected: { action: "handback", pr: PR, reason: expect.stringContaining("push a commit to the PR") },
+      expected: { action: "handback", pr: PR, reason: expect.stringContaining(RETRY_HINT) },
     },
     {
       name: `a ${outcome} fix → handback on the PR`,
@@ -1490,13 +1493,7 @@ const noQuestionHandback = (step: string): Row["expected"] => ({
   action: "handback",
   issue: ISSUE,
   failedRunId: "run:1",
-  reason: `the ${step} run stopped to ask you something, but its question couldn't be posted. To start it again, ${
-    step === "plan"
-      ? "remove and re-add the `agent:build` label"
-      : step === "build"
-        ? "remove and re-add your 👍 on the plan, or comment `/approve`"
-        : "push a commit to the PR, which starts a new review"
-  }`,
+  reason: `the ${step} run stopped to ask you something, but its question couldn't be posted. To start it again, ${RETRY_HINT}`,
 });
 
 const questionRows: Row[] = [
@@ -1823,6 +1820,697 @@ const handPlanRows: Row[] = [
   },
 ];
 
+// ---- /retry and /answer (#63) ----
+
+const RETRY = 600;
+const retryCmd = (id = RETRY, body = "/retry", authorId = HUMAN): CommentState => comment(id, body, authorId);
+/** A `/retry` typed on the issue. */
+const retryEvent = (id = RETRY): DecideEvent => commentEvent(id);
+/** A comment typed on the PR conversation: it carries the PR's own number. */
+const prEvent = (id = RETRY): DecideEvent => commentEvent(id, { issue: PR });
+/** A PR whose conversation holds `comments`, on a ticket with the plan and its approval. */
+const prWith = (reviews: ReviewState[], conversation: CommentState[], over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState =>
+  withPr(reviews, { comments: conversation, ...over }, ticketOver);
+const reply = (reason: string = expect.any(String), over: Partial<Decision> = {}): Row["expected"] => ({
+  action: "reply",
+  issue: ISSUE,
+  retryCommentId: RETRY,
+  reason,
+  ...over,
+});
+const RETRYABLE = ["failed", "timeout", "question", "cancelled"] as const;
+const failedPickup = (over: Partial<RunRecord> = {}): RunRecord => run("pickup", { outcome: "failed", ...over });
+const failedBuild = (over: Partial<RunRecord> = {}): RunRecord => run("build", { planId: PLAN1, triggerCommentId: 501, outcome: "failed", ...over });
+const failedFix = (over: Partial<RunRecord> = {}): RunRecord => run("fix", { headSha: SHA_A, outcome: "failed", ...over });
+/** An issue with the plan, its approval, and `extra`, but no PR. */
+const onIssue = (...extra: CommentState[]): TicketState => planned([approval, ...extra]);
+/** A PR with a `changes` verdict on its head, for the fix steps. */
+const changesPr = (conversation: CommentState[] = [], ticketOver: Partial<TicketState> = {}): TicketState =>
+  prWith([review(1, "changes", SHA_A)], conversation, {}, { comments: [planComment(500, PLAN1), approval, retryCmd()], ...ticketOver });
+
+const restartRows: Row[] = [
+  // The four steps, after each outcome that can be retried.
+  ...RETRYABLE.flatMap((outcome): Row[] => [
+    {
+      name: `/retry after a ${outcome} pickup → the same pickup`,
+      event: retryEvent(),
+      state: ticket({ comments: [retryCmd()] }),
+      history: [failedPickup({ outcome })],
+      expected: { action: "pickup", issue: ISSUE, retryCommentId: RETRY },
+    },
+    {
+      name: `/retry after a ${outcome} build → the same build, on the original approval`,
+      event: retryEvent(),
+      state: onIssue(retryCmd()),
+      history: [...planLedger, failedBuild({ outcome })],
+      expected: { action: "build", issue: ISSUE, planId: PLAN1, triggerCommentId: 501, retryCommentId: RETRY },
+    },
+    {
+      name: `/retry after a ${outcome} review → a review of the current head`,
+      event: retryEvent(),
+      state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome })],
+      expected: { action: "review", issue: ISSUE, pr: PR, sha: SHA_A, retryCommentId: RETRY },
+    },
+    {
+      name: `/retry after a ${outcome} fix → a fix of the current head`,
+      event: retryEvent(),
+      state: changesPr(),
+      history: [...reviewed(1), failedFix({ outcome })],
+      expected: { action: "fix", issue: ISSUE, pr: PR, sha: SHA_A, retryCommentId: RETRY },
+    },
+  ]),
+  // Nothing to retry.
+  {
+    name: "/retry with no run on record → reply saying nothing has run",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    expected: reply(expect.stringContaining("nothing to retry")),
+  },
+  ...(["pickup", "build", "review", "fix"] as const).map(
+    (command): Row => ({
+      name: `/retry after a ${command} that finished → reply, no run`,
+      event: retryEvent(),
+      state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+      history: [...builtLedger, run(command, { outcome: "done", headSha: SHA_A })],
+      expected: reply(expect.stringContaining(`the latest ${command === "pickup" ? "plan" : command} run finished`)),
+    }),
+  ),
+  {
+    name: "/retry looks only at the latest step: a finished review after a failed pickup → reply",
+    event: retryEvent(),
+    state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [failedPickup(), ...builtLedger, reviewRun([], SHA_A)],
+    expected: reply(expect.stringContaining("nothing to retry")),
+  },
+  {
+    name: "/retry doesn't look at another ticket's run → reply",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup({ issue: 99 })],
+    expected: reply(expect.stringContaining("nothing to retry")),
+  },
+  // /answer.
+  ...(["pickup", "build", "fix"] as const).map(
+    (command): Row => ({
+      name: `/answer after a ${command} that asked → that step again, holding the comment's ID and none of its text`,
+      event: retryEvent(),
+      state:
+        command === "pickup"
+          ? ticket({ comments: [retryCmd(RETRY, "/answer use the second option")] })
+          : command === "build"
+            ? onIssue(retryCmd(RETRY, "/answer use the second option"))
+            : changesPr([], { comments: [planComment(500, PLAN1), approval, retryCmd(RETRY, "/answer use the second option")] }),
+      history:
+        command === "pickup"
+          ? [run("pickup", { outcome: "question" })]
+          : command === "build"
+            ? [...planLedger, failedBuild({ outcome: "question" })]
+            : [...reviewed(1), failedFix({ outcome: "question" })],
+      expected: {
+        action: command,
+        issue: ISSUE,
+        retryCommentId: RETRY,
+        answerCommentIds: [RETRY],
+        ...(command === "build" ? { planId: PLAN1, triggerCommentId: 501 } : {}),
+      },
+    }),
+  ),
+  {
+    name: "/answer with the text on the lines below → counts",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer\n\nuse the second option")] }),
+    history: [run("pickup", { outcome: "question" })],
+    expected: { action: "pickup", answerCommentIds: [RETRY] },
+  },
+  {
+    name: "/answer after a failed run → reply: no open question",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer B")] }),
+    history: [failedPickup()],
+    expected: reply(expect.stringContaining("no open question")),
+  },
+  {
+    name: "/answer after a finished run → reply: no open question",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer B")] }),
+    history: [run("pickup", { outcome: "done" })],
+    expected: reply(expect.stringContaining("no open question")),
+  },
+  {
+    name: "/answer with no run on record → reply: no open question",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer B")] }),
+    expected: reply(expect.stringContaining("no open question")),
+  },
+  {
+    name: "/answer after a review that ended question → reply: a review asks nothing",
+    event: retryEvent(),
+    state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd(RETRY, "/answer B")] }),
+    history: [...builtLedger, reviewRun([], SHA_A, { outcome: "question" })],
+    expected: reply(expect.stringContaining("no open question")),
+  },
+  {
+    name: "an empty /answer after a question → reply asking for the text in a new comment, no run",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer")] }),
+    history: [run("pickup", { outcome: "question" })],
+    expected: reply(expect.stringContaining("has no text")),
+  },
+  {
+    name: "/retry works after a question too, with no answer",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [run("pickup", { outcome: "question" })],
+    expected: { action: "pickup", retryCommentId: RETRY },
+  },
+  // Answers add up: a restarted step starts from the beginning, so it is handed every answer so far.
+  {
+    name: "a second /answer keeps the first → both IDs, oldest first",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(550, "/answer first"), retryCmd(RETRY, "/answer second")] }),
+    history: [run("pickup", { outcome: "question", answerCommentIds: [550] })],
+    expected: { action: "pickup", answerCommentIds: [550, RETRY] },
+  },
+  {
+    name: "/retry after a failed run that was given an answer keeps that answer",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(550, "/answer first"), retryCmd()] }),
+    history: [failedPickup({ answerCommentIds: [550] })],
+    expected: { action: "pickup", answerCommentIds: [550] },
+  },
+  {
+    name: "an earlier answer that was deleted is dropped",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/answer second")] }),
+    history: [run("pickup", { outcome: "question", answerCommentIds: [550] })],
+    expected: { action: "pickup", answerCommentIds: [RETRY] },
+  },
+  {
+    name: "an earlier answer that was edited into something else is dropped",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(550, "never mind"), retryCmd(RETRY, "/answer second")] }),
+    history: [run("pickup", { outcome: "question", answerCommentIds: [550] })],
+    expected: { action: "pickup", answerCommentIds: [RETRY] },
+  },
+  {
+    name: "an earlier answer posted by a launcher run is dropped",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(550, "/answer sneaky"), retryCmd(RETRY, "/answer second")] }),
+    history: [run("pickup", { outcome: "question", answerCommentIds: [550] }), run("handback", { commentIds: [550] })],
+    expected: { action: "pickup", answerCommentIds: [RETRY] },
+  },
+  // Every guard of a first run still applies.
+  {
+    name: "/retry from an ID that isn't allowlisted → ignore",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/retry", STRANGER)] }),
+    history: [failedPickup()],
+    expected: ignore,
+  },
+  {
+    name: "a payload claiming an allowlisted author doesn't beat state → ignore",
+    event: commentEvent(RETRY, { authorId: HUMAN }),
+    state: ticket({ comments: [retryCmd(RETRY, "/retry", STRANGER)] }),
+    history: [failedPickup()],
+    expected: ignore,
+  },
+  {
+    name: "/retry in a comment a launcher run posted → ignore",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup(), run("handback", { commentIds: [RETRY] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "/retry in a comment the run itself posted → ignore",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup({ commentIds: [RETRY] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "an edited /retry that already started a step → ignore",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup({ retryCommentId: RETRY })],
+    expected: { action: "ignore", reason: expect.stringContaining("already acted on") },
+  },
+  {
+    name: "an edited /retry that already got a reply → ignore, so no second reply",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [run("pickup", { outcome: "done" }), run("reply", { commentIds: [800], retryCommentId: RETRY })],
+    expected: { action: "ignore", reason: expect.stringContaining("already acted on") },
+  },
+  {
+    name: "a /retry that was an old /approve's comment → ignore",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup({ triggerCommentId: RETRY })],
+    expected: ignore,
+  },
+  {
+    name: "/retry on a closed issue → ignore",
+    event: retryEvent(),
+    state: ticket({ open: false, comments: [retryCmd()] }),
+    history: [failedPickup()],
+    expected: ignore,
+  },
+  {
+    name: "/retry with the trigger label gone → ignore",
+    event: retryEvent(),
+    state: ticket({ labels: [], comments: [retryCmd()] }),
+    history: [failedPickup()],
+    expected: { action: "ignore", reason: expect.stringContaining("label") },
+  },
+  {
+    name: "/retry on a comment that is gone → ignore",
+    event: retryEvent(),
+    state: ticket(),
+    history: [failedPickup()],
+    expected: ignore,
+  },
+  {
+    name: "/retry for another ticket → ignore",
+    event: commentEvent(RETRY, { issue: 99 }),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [failedPickup()],
+    expected: ignore,
+  },
+  // pickup.
+  {
+    name: "/retry of a pickup after a /stop that came after it → ignore, no reply",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(590, "/changes"), comment(595, "/stop"), retryCmd()] }),
+    history: [failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a pickup after a /stop from before it was decided (a relabel since) → pickup",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(580, "/stop"), comment(590, "relabelled"), retryCmd()] }),
+    history: [failedPickup({ seenCommentId: 590 })],
+    expected: { action: "pickup", retryCommentId: RETRY },
+  },
+  {
+    name: "/retry of a pickup recorded with no comment seen: any /stop after the latest plan counts",
+    event: retryEvent(),
+    state: planned([comment(595, "/stop"), retryCmd()]),
+    history: [...planLedger, failedPickup()],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a pickup whose seen comment was deleted: every /stop counts",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(580, "/stop"), retryCmd()] }),
+    history: [failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a pickup with a PR already open → reply, no run",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()], pr: pr() }),
+    history: [failedPickup()],
+    expected: reply(expect.stringContaining("a PR is already open")),
+  },
+  {
+    name: "/retry of a pickup once the plan rounds are used → reply, no run",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), planRun(3, PLAN1), failedPickup()],
+    expected: reply(expect.stringContaining("3 plan rounds are used (limit 3)")),
+  },
+  {
+    name: "/retry of a pickup with two rounds used → pickup",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), failedPickup()],
+    expected: { action: "pickup" },
+  },
+  // build.
+  {
+    name: "/retry of a build with a PR already open → reply saying so, no run",
+    event: retryEvent(),
+    state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...planLedger, failedBuild()],
+    expected: reply(expect.stringContaining("a PR is already open for this ticket, so it isn't built again")),
+  },
+  {
+    name: "/retry of a build after a /stop since the plan → ignore",
+    event: retryEvent(),
+    state: onIssue(comment(595, "/stop"), retryCmd()),
+    history: [...planLedger, failedBuild()],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a build after /changes on the plan → ignore",
+    event: retryEvent(),
+    state: onIssue(comment(595, "/changes use fewer steps"), retryCmd()),
+    history: [...planLedger, failedBuild()],
+    expected: { action: "ignore", reason: expect.stringContaining("changes") },
+  },
+  {
+    name: "/retry of a build whose plan was replaced → reply, no run",
+    event: retryEvent(),
+    state: ticket({ comments: [planComment(500, PLAN1), approval, planComment(503, PLAN2), retryCmd()] }),
+    // The build on plan 1 is the latest step on record, though plan 2 was posted since.
+    history: [...planLedger, planRun(503, PLAN2), failedBuild()],
+    expected: reply(expect.stringContaining(`older plan than the latest one, ${PLAN2}`)),
+  },
+  {
+    name: "/retry of a build whose /approve was deleted and not replaced → reply, no run",
+    event: retryEvent(),
+    state: planned([retryCmd()]),
+    history: [...planLedger, failedBuild()],
+    expected: reply(expect.stringContaining("no approval that still stands")),
+  },
+  {
+    name: "/retry of a build whose /approve was deleted but another stands → build on that one",
+    event: retryEvent(),
+    state: planned([comment(520, "/approve"), retryCmd()]),
+    history: [...planLedger, failedBuild()],
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 520, retryCommentId: RETRY },
+  },
+  {
+    name: "/retry of a build whose /approve names another plan → reply, no run",
+    event: retryEvent(),
+    state: planned([comment(501, `/approve ${PLAN2}`), retryCmd()]),
+    history: [...planLedger, failedBuild()],
+    expected: reply(expect.stringContaining("no approval that still stands")),
+  },
+  {
+    name: "/retry of a build whose recorded approval is a launcher run's comment → reply, no run",
+    event: retryEvent(),
+    state: planned([approval, retryCmd()]),
+    history: [...planLedger, failedBuild(), run("handback", { commentIds: [501] })],
+    config: byoToken,
+    expected: reply(expect.stringContaining("no approval that still stands")),
+  },
+  {
+    name: "/retry of a build a 👍 started → build on that 👍, even after it was removed",
+    event: retryEvent(),
+    state: thumbed([], [retryCmd()]),
+    history: [...planLedger, thumbBuild({ outcome: "failed" })],
+    expected: { action: "build", planId: PLAN1, triggerReactionId: THUMB, retryCommentId: RETRY },
+  },
+  {
+    name: "/retry of a cancelled build that recorded no approval, with a 👍 still on the plan → build on the 👍",
+    event: retryEvent(),
+    state: thumbed([thumb(THUMB + 1)], [retryCmd()]),
+    history: [...planLedger, run("build", { planId: PLAN1, outcome: "cancelled" })],
+    expected: { action: "build", planId: PLAN1, triggerReactionId: THUMB + 1, retryCommentId: RETRY },
+  },
+  {
+    name: "/retry of a cancelled build that recorded no approval, with a /approve still standing → build on it",
+    event: retryEvent(),
+    state: onIssue(retryCmd()),
+    history: [...planLedger, run("build", { planId: PLAN1, outcome: "cancelled" })],
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 501, retryCommentId: RETRY },
+  },
+  {
+    name: "/retry of a cancelled build with a 👍 from an ID that isn't allowlisted → reply, no run",
+    event: retryEvent(),
+    state: thumbed([thumb(THUMB + 1, STRANGER)], [retryCmd()]),
+    history: [...planLedger, run("build", { planId: PLAN1, outcome: "cancelled" })],
+    expected: reply(expect.stringContaining("no approval that still stands")),
+  },
+  {
+    name: "/retry of a build uses the newest build's approval",
+    event: retryEvent(),
+    state: planned([approval, comment(502, "/approve"), retryCmd()]),
+    history: [...planLedger, failedBuild({ triggerCommentId: 501 }), failedBuild({ triggerCommentId: 502 })],
+    expected: { action: "build", triggerCommentId: 502 },
+  },
+  // review.
+  {
+    name: "/retry of a review once three agent reviews are used → reply, no run",
+    event: retryEvent(),
+    state: withPr(
+      [review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)],
+      { headSha: SHA_C },
+      { comments: [planComment(500, PLAN1), approval, retryCmd()] },
+    ),
+    history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C, { outcome: "failed" })],
+    expected: reply(expect.stringContaining("3 agent reviews are used (limit 3)")),
+  },
+  {
+    name: "/retry of a review with two used → review",
+    event: retryEvent(),
+    state: withPr(
+      [review(1, "changes", SHA_A), review(2, "changes", SHA_B)],
+      { headSha: SHA_C },
+      { comments: [planComment(500, PLAN1), approval, retryCmd()] },
+    ),
+    history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([], SHA_C, { outcome: "failed" })],
+    expected: { action: "review", sha: SHA_C },
+  },
+  {
+    name: "/retry of a review after a /stop → ignore",
+    event: retryEvent(),
+    state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, comment(595, "/stop"), retryCmd()] }),
+    history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a review with the PR closed → reply, no run",
+    event: retryEvent(),
+    state: withPr([], { open: false }, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: reply(expect.stringContaining("no open PR")),
+  },
+  {
+    name: "/retry of a review whose current head was already reviewed → reply, no run",
+    event: retryEvent(),
+    state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...builtLedger, reviewRun([], SHA_A), reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: reply(expect.stringContaining("already reviewed")),
+  },
+  // fix.
+  {
+    name: "/retry of a fix on a head that already has a failed fix → fix",
+    event: retryEvent(),
+    state: changesPr(),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "fix", pr: PR, sha: SHA_A, retryCommentId: RETRY },
+  },
+  {
+    name: "the same state and ledger, with no /retry, and a repeated event alone → no second fix",
+    event: finished(),
+    state: changesPr(),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "ignore", reason: expect.stringContaining("already fixed") },
+  },
+  {
+    name: "a repeated checks event on a head with a failed fix starts nothing",
+    event: checksEvent(SHA_A),
+    state: changesPr(),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "a repeated head event on a head with a failed fix starts nothing",
+    event: headEvent(SHA_A),
+    state: changesPr(),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "/retry of a fix after a /stop → ignore",
+    event: retryEvent(),
+    state: changesPr([], { comments: [planComment(500, PLAN1), approval, comment(595, "/stop"), retryCmd()] }),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/retry of a fix when the latest verdict approves → reply, nothing to fix",
+    event: retryEvent(),
+    state: withPr([review(1, "approve", SHA_A)], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...reviewed(1), failedFix()],
+    expected: reply(expect.stringContaining("nothing to fix")),
+  },
+  {
+    name: "/retry of a fix when the head moved past its verdict → reply, nothing to fix",
+    event: retryEvent(),
+    state: withPr([review(1, "changes", SHA_A)], { headSha: SHA_B }, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...reviewed(1), failedFix()],
+    expected: reply(expect.stringContaining("nothing to fix")),
+  },
+  {
+    name: "/retry of a fix is not held back by the review cap: the third review's findings are still worked",
+    event: retryEvent(),
+    state: withPr(
+      [review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)],
+      { headSha: SHA_C },
+      { comments: [planComment(500, PLAN1), approval, retryCmd()] },
+    ),
+    history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C), failedFix({ headSha: SHA_C })],
+    expected: { action: "fix", sha: SHA_C },
+  },
+  // On the PR conversation.
+  {
+    name: "/retry typed on the PR → the step, read from the PR's conversation",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd()]),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "fix", issue: ISSUE, pr: PR, retryCommentId: RETRY },
+  },
+  {
+    name: "/answer typed on the PR after a fix asked → the fix, holding the comment's ID",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd(RETRY, "/answer defer it")]),
+    history: [...reviewed(1), failedFix({ outcome: "question" })],
+    expected: { action: "fix", pr: PR, retryCommentId: RETRY, answerCommentIds: [RETRY] },
+  },
+  {
+    name: "/retry typed on the PR after a review failed → review",
+    event: prEvent(),
+    state: prWith([], [retryCmd()]),
+    history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: { action: "review", pr: PR, retryCommentId: RETRY },
+  },
+  {
+    name: "an /answer typed on the PR is read from the PR even when an earlier answer was typed on the issue",
+    event: prEvent(),
+    state: prWith(
+      [review(1, "changes", SHA_A)],
+      [retryCmd(RETRY, "/answer on the PR")],
+      {},
+      { comments: [planComment(500, PLAN1), approval, retryCmd(550, "/answer on the issue")] },
+    ),
+    history: [...reviewed(1), failedFix({ outcome: "question", answerCommentIds: [550] })],
+    expected: { action: "fix", answerCommentIds: [550, RETRY] },
+  },
+  {
+    name: "a reply to a command typed on the PR goes to the PR",
+    event: prEvent(),
+    state: prWith([review(1, "approve", SHA_A)], [retryCmd()]),
+    history: [...reviewed(1), reviewRun([], SHA_A)],
+    expected: reply(expect.stringContaining("nothing to retry"), { pr: PR }),
+  },
+  {
+    name: "a reply to a command typed on the issue is for the issue",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd()] }),
+    history: [run("pickup")],
+    expected: { action: "reply", issue: ISSUE },
+  },
+  {
+    name: "/retry typed on the PR from an ID that isn't allowlisted → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd(RETRY, "/retry", STRANGER)]),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "/retry typed on the PR in a comment a launcher run posted → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd()]),
+    history: [...reviewed(1), failedFix(), run("handback", { commentIds: [RETRY] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "an edited /retry on the PR that already started a step → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd()]),
+    history: [...reviewed(1), failedFix({ retryCommentId: RETRY })],
+    expected: ignore,
+  },
+  {
+    name: "/retry typed on the PR of a closed issue → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd()], {}, { open: false }),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "/stop typed on the PR is ignored: it works on the issue only",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd(RETRY, "/stop")]),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "ignore", reason: expect.stringContaining("only /retry and /answer") },
+  },
+  {
+    name: "/approve typed on the PR starts no build",
+    event: prEvent(),
+    state: prWith([], [retryCmd(RETRY, "/approve")], {}, { comments: [planComment(500, PLAN1)] }),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("only /retry and /answer") },
+  },
+  {
+    name: "a /stop typed on the PR doesn't stop a later /retry typed on the issue",
+    event: retryEvent(),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd(590, "/stop")], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] }),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "fix" },
+  },
+  {
+    name: "a comment on the PR that is missing from its conversation → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "changes", SHA_A)], []),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "a PR comment whose number matches no PR of this ticket → ignore",
+    event: commentEvent(RETRY, { issue: 41 }),
+    state: prWith([review(1, "changes", SHA_A)], [retryCmd()]),
+    history: [...reviewed(1), failedFix()],
+    expected: ignore,
+  },
+  {
+    name: "a /retry typed on the issue works while a PR is open",
+    event: retryEvent(),
+    state: changesPr(),
+    history: [...reviewed(1), failedFix()],
+    expected: { action: "fix" },
+  },
+];
+
+/** ADR 0010 condition 6 for a build a `/retry` or `/answer` restarted: the original approval stands on the record. */
+const restartedBuild = (over: Partial<RunRecord> = {}): RunRecord =>
+  run("build", { planId: PLAN1, triggerCommentId: 501, retryCommentId: RETRY, ...over });
+const restartedMergeRows: Row[] = [
+  {
+    name: "a PR built by a restarted build merges: the approval is the original /approve",
+    event: finished(),
+    state: approvedPr({}, withComments(retryCmd())),
+    history: [...planLedger, failedBuild(), restartedBuild(), reviewRun([1])],
+    expected: mergeDecision,
+  },
+  {
+    name: "the same with a build restarted by an /answer",
+    event: checksEvent(SHA_A),
+    state: approvedPr({}, withComments(retryCmd(RETRY, "/answer B"))),
+    history: [...planLedger, failedBuild({ outcome: "question" }), restartedBuild({ answerCommentIds: [RETRY] }), reviewRun([1])],
+    expected: mergeDecision,
+  },
+  {
+    name: "the original /approve was deleted → handback naming the approval, no merge",
+    event: finished(),
+    state: approvedPr({}, { comments: [planComment(500, PLAN1), retryCmd()] }),
+    history: [...planLedger, restartedBuild(), reviewRun([1])],
+    expected: { ...prHandback, reason: expect.stringContaining("approval") },
+  },
+  {
+    name: "the /retry standing in for the approval doesn't count: only the original /approve does",
+    event: finished(),
+    state: approvedPr({}, { comments: [planComment(500, PLAN1), retryCmd()] }),
+    history: [...planLedger, restartedBuild({ triggerCommentId: RETRY }), reviewRun([1])],
+    expected: { ...prHandback, reason: expect.stringContaining("approval") },
+  },
+  {
+    name: "a restarted build that a 👍 approved still merges after the 👍 is removed",
+    event: finished(),
+    state: thumbPr({ comments: [planComment(500, PLAN1), retryCmd()] }),
+    history: [...planLedger, thumbBuild({ retryCommentId: RETRY }), reviewRun([1])],
+    expected: mergeDecision,
+  },
+];
+
 const otherRows: Row[] = [
   {
     name: "an issue edit doesn't start work → ignore",
@@ -1856,6 +2544,8 @@ describe("decide", () => {
     ["a run that failed or timed out (#54)", failedRunRows],
     ["a run that ended question (#62)", questionRows],
     ["a plan no launcher run posted (#57)", handPlanRows],
+    ["/retry and /answer (#63)", restartRows],
+    ["the merge gate for a restarted build (#63)", restartedMergeRows],
     ["other events", otherRows],
   ];
   for (const [title, rows] of groups) {
@@ -1872,7 +2562,28 @@ describe("decide", () => {
     const seen = new Set(
       groups.flatMap(([, rows]) => rows).map((row) => decide(row.event, row.state, row.history ?? [], row.config ?? config).action),
     );
-    expect([...seen].sort()).toEqual(["build", "fix", "handback", "ignore", "merge", "pickup", "remind", "review"]);
+    expect([...seen].sort()).toEqual(["build", "fix", "handback", "ignore", "merge", "pickup", "remind", "reply", "review"]);
+  });
+
+  it("an /answer's text never reaches a decision: only the comment's ID does (#63)", () => {
+    const state = ticket({ comments: [retryCmd(RETRY, "/answer SECRET-TEXT-42\n\nand more of it")] });
+    const decision = decide(retryEvent(), state, [run("pickup", { outcome: "question" })], config);
+    expect(decision).toMatchObject({ action: "pickup", answerCommentIds: [RETRY] });
+    expect(JSON.stringify(decision)).not.toMatch(/SECRET|more of it/);
+  });
+
+  it("a reply is made of fixed words and never copies a comment (#63)", () => {
+    const state = ticket({ comments: [retryCmd(RETRY, "/answer SECRET-TEXT-42")] });
+    const decision = decide(retryEvent(), state, [failedPickup()], config);
+    expect(decision.action).toBe("reply");
+    expect(JSON.stringify(decision)).not.toContain("SECRET");
+    expect(decision.reason).not.toMatch(/krispy:/);
+  });
+
+  it("the /retry in an event's own text is never read: only the ticket's comment is (#63)", () => {
+    const state = ticket({ comments: [retryCmd(RETRY, "just a thought")] });
+    const event = commentEvent(RETRY, { body: "/retry" });
+    expect(decide(event, state, [failedPickup()], config)).toMatchObject({ action: "ignore" });
   });
 
   it("doesn't modify the state or the ledger it is given", () => {

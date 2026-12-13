@@ -598,6 +598,23 @@ describe("LocalRunner", () => {
     });
   });
 
+  describe("answers to read (#63)", () => {
+    it("puts the comment IDs in the prompt and nothing else of the answer", async () => {
+      scenario({ events: [init, result("PR.\n<!-- krispy:result=pr pr=32 -->")] });
+      await runner().run(build({ answerCommentIds: [501, 502] }), never);
+      const { argv } = seen();
+      expect(argv[argv.indexOf("-p") + 1]).toBe(`/build ${build().ticket} answers=501,502`);
+    });
+
+    it.each([[[0]], [[-1]], [[1.5]], [["501 and then some"]]])("refuses the answer IDs %j", async (ids) => {
+      await expect(runner().run(build({ answerCommentIds: ids as unknown as number[] }), never)).rejects.toThrow(RunnerConfigError);
+    });
+
+    it("refuses to give a review an answer", async () => {
+      await expect(runner().run(review({ answerCommentIds: [501] }), never)).rejects.toThrow(RunnerConfigError);
+    });
+  });
+
   describe("the tool list", () => {
     it("is passed exactly as configured, never skipping permissions", async () => {
       scenario({ events: [init, result(planText)] });

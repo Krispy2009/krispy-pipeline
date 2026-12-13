@@ -48,6 +48,12 @@ export interface PrState {
    * (ADR 0010 condition 3).
    */
   unresolvedThreads: number | undefined;
+  /**
+   * The PR's conversation comments, oldest first (#63): where a `/retry` or `/answer` typed on the PR is read from. Kept
+   * apart from `TicketState.comments`, because the plan, `/approve` and `/stop` rules depend on that list being the
+   * issue's, in the order it was posted. Absent means they weren't read, which never counts as "none".
+   */
+  comments?: CommentState[];
 }
 
 export interface TicketState {
@@ -69,8 +75,12 @@ export interface TicketState {
  *
  * `remind` (#57) is the one-time reminder that a plan wasn't posted by a launcher run. It is its own command, not a
  * `handback`, so the "plan rounds ran out" and "reviews ran out" checks, which look for a handback, never see it.
+ *
+ * `reply` (#63) is the one-time answer to a `/retry` or `/answer` that started nothing (nothing to retry, no open
+ * question, a PR already open, ...). It is its own command for the same reason as `remind`. Its `retryCommentId` is the
+ * command comment it answered, so an edit to that comment can't be answered twice.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready" | "remind";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready" | "remind" | "reply";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */
@@ -95,6 +105,22 @@ export interface RunRecord {
    * reaction listed here has been acted on and never starts another build.
    */
   triggerReactionId?: number;
+  /**
+   * The `/retry` or `/answer` comment a step was restarted by, or that a `reply` answered (#63). It is separate from
+   * `triggerCommentId` on purpose: a restarted `build` keeps the original `/approve` (or 👍) there, which the merge gate
+   * reads (ADR 0010 condition 6). A comment listed in either field has been acted on and never counts again.
+   */
+  retryCommentId?: number;
+  /**
+   * The `/answer` comments the run was given to read, oldest first (#63). The prompt carries these IDs and never their
+   * text. A restarted run starts from the beginning, so each run is handed every answer so far, not only the last.
+   */
+  answerCommentIds?: number[];
+  /**
+   * On a `pickup`: the newest issue comment when the run was decided (#63). A `/stop` after it, and not one before it,
+   * blocks a `/retry` of this run, so a `/stop` from before a relabel doesn't. Absent when there was none.
+   */
+  seenCommentId?: number;
   /** Comments and reviews the run created. A verdict is trusted only if its ID is listed here (ADR 0003). */
   commentIds: number[];
   /** The Claude session the run used, so a later run can resume it (see `sessionToResume`). */

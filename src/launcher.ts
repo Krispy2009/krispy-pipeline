@@ -1,5 +1,6 @@
+import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
-import { checkMerge, decide, type DecideEvent, type Decision, type RunFinished } from "./decide.js";
+import { checkMerge, commentById, decide, type DecideEvent, type Decision, type RunFinished } from "./decide.js";
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import type { Ledger } from "./ledger.js";
@@ -55,6 +56,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // is written, so a plan comment seen meanwhile is held here and decided again once the record is in (#57).
   const picking = new Set<string>();
   const held = new Map<string, { project: Project; event: LauncherEvent }[]>();
+  // Tickets (repo:issue) with a step queued or running, counted (#63). Until that step is recorded the ledger's latest
+  // record is the one before it, and a comment the run posted itself can't yet be told from a person's: in BYO-token
+  // mode both carry the human's ID. So a `/retry` seen meanwhile is dropped, and an `/answer` is held and decided again
+  // once the step is recorded. A person answering a question that the run only just posted is the case that matters.
+  const busy = new Map<string, number>();
+  const heldAnswers = new Map<string, { project: Project; event: LauncherEvent }[]>();
   let stopping: Promise<void> | undefined;
   // Events are handled one at a time, so the same event from two sources is seen as a duplicate, not raced.
   let chain: Promise<void> = Promise.resolve();
@@ -89,8 +96,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   }
 
   /** The doorbell rang; what is true now comes from the tracker and the ledger, never from the event. */
-  async function decideAndAct(project: Project, event: LauncherEvent, issue: number): Promise<void> {
+  async function decideAndAct(project: Project, event: LauncherEvent, issue: number, replayed = false): Promise<void> {
     const state = await tracker.read(event.repo, issue);
+    if (!replayed && event.type === "comment" && holdWhileBusy(project, event, issue, state)) return;
     const history = await ledger.load();
     const decision = decide(event, state, history, project);
     log.info(`${decision.action}: ${decision.reason}`, { mark: decision.action, repo: event.repo, issue, event: event.id });
@@ -101,7 +109,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   function replay(project: Project, event: LauncherEvent, issue: number): void {
     const work = chain.then(async () => {
       if (stopping !== undefined) return;
-      await decideAndAct(project, event, issue);
+      await decideAndAct(project, event, issue, true);
     });
     chain = work.catch((error: unknown) => {
       log.error("couldn't decide a held event again after the plan run; it is dropped", { repo: event.repo, issue, event: event.id, error });
@@ -116,6 +124,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         return handback(project, decision, state);
       case "remind":
         return remind(project, decision, state, event);
+      case "reply":
+        return reply(project, decision, state);
       case "merge":
         return merge(project, decision);
       case "pickup":
@@ -124,17 +134,39 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       case "fix": {
         const command = decision.action;
         const issue = decision.issue ?? state.issue;
-        const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? ""].join(":");
+        const ticket = `${project.repo.toLowerCase()}:${issue}`;
+        // The ticket is busy from the moment the step is queued, so an `/answer` can't slip in between.
+        busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
+        let freed = false;
+        const free = (decideAgain: boolean): void => {
+          if (freed) return;
+          freed = true;
+          const left = (busy.get(ticket) ?? 1) - 1;
+          if (left > 0) {
+            // Another step is still queued for the ticket: what is held waits for that one too.
+            busy.set(ticket, left);
+            return;
+          }
+          busy.delete(ticket);
+          if (decideAgain) releaseAnswers(project, issue);
+          else dropAnswers(project, issue);
+        };
+        // A restart names its `/retry` or `/answer` comment, so it is a different job from the step it restarts, which
+        // may still be finishing when an answer held for it is decided again, and a repeated doorbell for the same comment
+        // is still one job (#63).
+        const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? ""].join(":");
         const run = async (): Promise<void> => {
           try {
-            await runJob(project, command, decision, state);
+            await runJob(project, command, decision, state, () => free(true));
           } finally {
             // Whichever way the job ended, the ticket is no longer being picked. A success has replayed its held events
             // already; after a failure the ticket is cleared and what is still held is dropped, not decided again.
+            free(false);
             if (command === "pickup") dropHeld(project, issue);
           }
         };
         if (!queue.add({ key, run })) {
+          free(false);
           log.info("already queued or running, or the launcher is stopping", { mark: "ignore", key });
         } else if (command === "pickup") {
           picking.add(`${project.repo.toLowerCase()}:${issue}`);
@@ -144,7 +176,65 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
-  async function runJob(project: Project, command: RunnerCommand, decision: Decision, state: TicketState): Promise<void> {
+  /**
+   * An `/answer` or `/retry` seen while a step is queued or running on the ticket (#63). Read from the ticket as it is
+   * now, not from the event, like everything else. True means this event is dealt with here: a `/retry` is dropped (the
+   * step that is running is the one to wait for; type it again if it fails), an `/answer` is held until the step is
+   * recorded and decided again then, by which time the ledger can say whether the run posted it.
+   */
+  function holdWhileBusy(project: Project, event: Extract<LauncherEvent, { type: "comment" }>, issue: number, state: TicketState): boolean {
+    const ticket = `${project.repo.toLowerCase()}:${issue}`;
+    if ((busy.get(ticket) ?? 0) === 0) return false;
+    const found = commentById(state, event.commentId);
+    const name = found === undefined ? undefined : parseCommand(found.body)?.name;
+    if (name === "retry") {
+      log.info("a /retry while a step is running on this ticket is dropped; type it again if the step fails", {
+        mark: "ignore",
+        repo: event.repo,
+        issue,
+        event: event.id,
+      });
+      return true;
+    }
+    if (name === "answer") {
+      const list = heldAnswers.get(ticket) ?? [];
+      list.push({ project, event });
+      heldAnswers.set(ticket, list);
+      log.info("holding the /answer until the step running on this ticket is recorded", { repo: event.repo, issue, event: event.id });
+      return true;
+    }
+    return false;
+  }
+
+  /** The step on the ticket is recorded: decide again the `/answer` comments held for it. */
+  function releaseAnswers(project: Project, issue: number): void {
+    const ticket = `${project.repo.toLowerCase()}:${issue}`;
+    const events = heldAnswers.get(ticket) ?? [];
+    heldAnswers.delete(ticket);
+    for (const entry of events) replay(entry.project, entry.event, issue);
+  }
+
+  /** The step ended without its record, so the ledger can't tell its comments from a person's: what was held is dropped. */
+  function dropAnswers(project: Project, issue: number): void {
+    const ticket = `${project.repo.toLowerCase()}:${issue}`;
+    const events = heldAnswers.get(ticket) ?? [];
+    heldAnswers.delete(ticket);
+    if (events.length > 0) {
+      log.error("the step isn't recorded, so the /answer comments held for it are dropped; type the answer again", {
+        repo: project.repo.toLowerCase(),
+        issue,
+        events: events.map((entry) => entry.event.id),
+      });
+    }
+  }
+
+  async function runJob(
+    project: Project,
+    command: RunnerCommand,
+    decision: Decision,
+    state: TicketState,
+    recorded: () => void,
+  ): Promise<void> {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
     const history = await ledger.load();
@@ -158,6 +248,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       branch = { kind: "existing", name: ref };
     }
     const resume = sessionToResume(history, repo, issue, command);
+    // The IDs of the `/answer` comments to read, never their text (#63). A review reads none.
+    const answers = command === "review" ? [] : (decision.answerCommentIds ?? []);
     const request: RunRequest = {
       project,
       ticket: issue,
@@ -165,6 +257,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       branch,
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),
+      ...(answers.length === 0 ? {} : { answerCommentIds: answers }),
     };
 
     const startedAt = iso();
@@ -178,6 +271,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const outcome = result?.outcome ?? "failed";
     const writtenFrom = command === "pickup" && outcome === "done" ? await sameBody(repo, issue, state.bodyHash) : undefined;
     const planId = command === "build" ? decision.planId : result?.marker?.kind === "plan" ? result.marker.id : undefined;
+    // On a `pickup`: the newest issue comment the run was decided with, so a later `/retry` knows which `/stop` is new.
+    const seenCommentId = command === "pickup" ? state.comments.at(-1)?.id : undefined;
     const record: RunRecord = {
       repo,
       issue,
@@ -195,6 +290,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerReactionId === undefined || outcome === "cancelled" || result === undefined
         ? {}
         : { triggerReactionId: decision.triggerReactionId }),
+      // A `/retry` or `/answer` is used up the same way: a run that never got going leaves it free to start the step.
+      // For a build this is not where the approval lives: that stays in `triggerCommentId` or `triggerReactionId` above.
+      ...(decision.retryCommentId === undefined || outcome === "cancelled" || result === undefined
+        ? {}
+        : { retryCommentId: decision.retryCommentId }),
+      // Always kept, even for a run cut short, so the next restart hands the step every answer so far.
+      ...(answers.length === 0 ? {} : { answerCommentIds: [...answers] }),
+      ...(seenCommentId === undefined ? {} : { seenCommentId }),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -205,6 +308,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
     await ledger.append(record);
+    // Now the ledger lists this run's comments, so an `/answer` held meanwhile can be told from the run's own.
+    recorded();
     // Only a recorded run can tell its own plan comment from a stranger's. If the record can't be written, the held
     // events are dropped by the caller instead: deciding them without it would remind about the launcher's own plan.
     if (command === "pickup") releaseHeld(project, issue);
@@ -253,6 +358,28 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
       ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
+    });
+  }
+
+  /**
+   * The answer to a `/retry` or `/answer` that started nothing (#63): fixed words from `decide()`, posted on the issue or
+   * on the PR it was typed on, then recorded against that comment so an edit to it isn't answered twice. Posted first
+   * and recorded after, as the reminder is: a failed post rejects the event, so the source delivers it again.
+   */
+  async function reply(project: Project, decision: Decision, state: TicketState): Promise<void> {
+    const repo = project.repo.toLowerCase();
+    const issue = decision.issue ?? state.issue;
+    const startedAt = iso();
+    const id = await tracker.comment(repo, decision.pr ?? issue, `💬 ${decision.reason}.`);
+    await ledger.append({
+      repo,
+      issue,
+      command: "reply",
+      outcome: "done",
+      commentIds: [id],
+      startedAt,
+      finishedAt: iso(),
+      ...(decision.retryCommentId === undefined ? {} : { retryCommentId: decision.retryCommentId }),
     });
   }
 

@@ -31,6 +31,8 @@ export class FakeTracker implements Tracker {
   readonly mergeReplies: (MergeResult | Error)[] = [];
   /** Called on each merge before it answers, e.g. to let a test hold it open. */
   onMerge: (() => Promise<void>) | undefined;
+  /** PR number → the issue its head branch names: a comment typed on a PR's conversation carries the PR's number (#63). */
+  readonly prIssues = new Map<number, number>();
   reads = 0;
   failNextRead = false;
   noTicket = false;
@@ -42,6 +44,7 @@ export class FakeTracker implements Tracker {
   async ticketFor(_repo: string, event: LauncherEvent): Promise<number | undefined> {
     this.trace.push("ticketFor");
     if (this.noTicket) return undefined;
+    if (event.type === "comment" && this.prIssues.has(event.issue)) return this.prIssues.get(event.issue);
     return "issue" in event ? event.issue : 7;
   }
   async read(_repo: string, issue: number): Promise<TicketState> {

@@ -58,6 +58,35 @@ describe("promptFor", () => {
   it.each(["review", "fix"] as const)("%s without a PR number throws", (command) => {
     expect(() => promptFor({ command, ticket: 12 })).toThrow(/PR number/);
   });
+
+  describe("answers (#63)", () => {
+    it.each([
+      [{ command: "pickup", ticket: 12, answerCommentIds: [501] }, "/pickup 12 answers=501"],
+      [{ command: "build", ticket: 12, answerCommentIds: [501, 502] }, "/build 12 answers=501,502"],
+      [{ command: "fix", ticket: 12, pr: 32, answerCommentIds: [501] }, "/fix-review 32 answers=501"],
+    ] as const)("%j → %s: only comment IDs, after the number the command works on", (request, prompt) => {
+      expect(promptFor(request)).toBe(prompt);
+    });
+
+    it.each([
+      [{ command: "pickup", ticket: 12, answerCommentIds: [] }, "/pickup 12"],
+      [{ command: "build", ticket: 12 }, "/build 12"],
+      [{ command: "fix", ticket: 12, pr: 32, answerCommentIds: [] }, "/fix-review 32"],
+    ] as const)("%j → %s: without answers the prompt is what it always was", (request, prompt) => {
+      expect(promptFor(request)).toBe(prompt);
+    });
+
+    it("never gives a review an answer", () => {
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, answerCommentIds: [501] })).toBe("/review-pr 32");
+    });
+
+    it.each([[[0]], [[-3]], [[1.5]], [[Number.NaN]], [["501; rm -rf"]], [[Number.MAX_SAFE_INTEGER + 1]]])(
+      "refuses %j, so no text reaches a prompt",
+      (ids) => {
+        expect(() => promptFor({ command: "build", ticket: 12, answerCommentIds: ids as unknown as number[] })).toThrow(/isn't a comment ID/);
+      },
+    );
+  });
 });
 
 describe("sessionToResume", () => {
