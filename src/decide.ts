@@ -2,7 +2,7 @@ import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import { lastMarker, parseMarkers } from "./markers.js";
-import type { History, PrState, RunCommand, RunOutcome, RunRecord, TicketState } from "./state.js";
+import type { Claim, History, PrState, RunCommand, RunOutcome, RunRecord, TicketState } from "./state.js";
 
 /**
  * The launcher's brain (ADR 0008): given an event, the ticket's current state and the run ledger, choose the one next
@@ -338,9 +338,13 @@ function answerIds(
   runs: readonly RunRecord[],
   config: DecideConfig,
 ): number[] {
+  return standingAnswers([...(stuck.answerCommentIds ?? []), ...(added === undefined ? [] : [added])], state, runs, config);
+}
+
+/** Of `ids`, in order and once each, the ones whose comment still stands as a person's `/answer` with text. */
+function standingAnswers(ids: readonly number[], state: TicketState, runs: readonly RunRecord[], config: DecideConfig): number[] {
   const launcher = postedByLauncher(runs);
-  const ids = new Set([...(stuck.answerCommentIds ?? []), ...(added === undefined ? [] : [added])]);
-  return [...ids].filter((id) => {
+  return [...new Set(ids)].filter((id) => {
     const found = commentById(state, id);
     const parsed = found === undefined ? undefined : parseCommand(found.body);
     return found !== undefined && isHumanCommand(found, launcher, config) && parsed?.name === "answer" && parsed.hasText;
@@ -478,6 +482,105 @@ function restartFix(
   return { action: "fix", reason: `${by} restarts the fix`, pr: pr.number, sha: pr.headSha, ...base };
 }
 
+// ---- Resuming a claim after an interruption (#64) ----
+
+/** What to do with a claim the launcher found left behind. `run` carries what changed since it was decided. */
+export type Resume =
+  | { action: "run"; answerCommentIds: number[]; triggerCommentId?: number; triggerReactionId?: number }
+  | { action: "drop"; reason: string }
+  | { action: "handback"; reason: string };
+
+const BUILD_PR_OPENED =
+  "the build was cut off after it opened its PR, so it isn't built again, and the launcher won't merge that PR because no " +
+  "finished build is on record for it. Finish it yourself, or close the PR and comment `/retry` on this ticket to build again";
+
+/**
+ * Why a claim from a run that was cut off twice, or whose Claude process couldn't be settled, goes to a person (#64). Fixed
+ * words only: nothing from GitHub is copied into the comment.
+ */
+export function interruptedReason(command: Claim["command"], why: "twice" | "process"): string {
+  const step = STEP_NAME[command] ?? command;
+  const hint = restartHint(command) ?? "ask for it again";
+  return why === "twice"
+    ? `the ${step} run was cut off twice, by the launcher stopping or the machine losing power, so it isn't started a third time. To start it again, ${hint}`
+    : `the ${step} run was cut off, and the Claude process it left behind couldn't be told apart from another one or stopped, so no second run was started beside it. Check that nothing is still running, then ${hint}`;
+}
+
+/**
+ * Whether the step a claim stands for still makes sense, read from the ticket as it is now (#64): the launcher was off
+ * or crashed, so what was true when the step was decided may not be true any more. It reuses the checks a first run
+ * goes through (`haltReason`, the plan and approval, the head and the caps), so there is no second set of rules.
+ *
+ * - `drop`: it no longer makes sense, or someone else already did it. Nothing is said; the caller logs why.
+ * - `handback`: it can't be run again safely, and a person is told. Only a build whose PR is already open.
+ * - `run`: go ahead, with the answers that still stand and, for a build, the approval that stands now.
+ */
+export function checkResume(claim: Claim, state: TicketState, history: History, config: DecideConfig): Resume {
+  const drop = (reason: string): Resume => ({ action: "drop", reason });
+  if (state.issue !== claim.issue) return drop("the claim is for another ticket");
+  if (!state.open) return drop("the issue is closed");
+  const runs = history.filter((run) => run.repo === claim.repo && run.issue === state.issue);
+  const answerCommentIds = claim.command === "review" ? [] : standingAnswers(claim.answerCommentIds ?? [], state, runs, config);
+
+  switch (claim.command) {
+    case "pickup": {
+      // A `/stop` counts only if it came after the step was decided, as for a `/retry` of a plan (restartPickup).
+      const seen = claim.seenCommentId === undefined ? -1 : state.comments.findIndex((comment) => comment.id === claim.seenCommentId);
+      const halted = haltReason(state, runs, config, seen);
+      if (halted !== undefined) return drop(halted);
+      if (state.pr?.open) return drop("a PR is already open for this ticket");
+      for (const run of runs) {
+        if (run.command === "pickup" && run.outcome === "done" && run.planId !== undefined && planIndexOf(state, runs, run.planId) > seen) {
+          return drop(`a newer plan, ${run.planId}, was posted after this plan step was decided`);
+        }
+      }
+      const rounds = planRounds(runs);
+      if (rounds >= config.limits.maxPlanRounds) return drop(`${rounds} plan rounds are used (limit ${config.limits.maxPlanRounds})`);
+      return { action: "run", answerCommentIds };
+    }
+    case "build": {
+      const plan = latestPlan(state, runs);
+      if (plan === undefined) return drop("there is no plan from a launcher run to build");
+      if (claim.planId !== plan.id) return drop(`the build was for plan ${claim.planId ?? "?"}, but the latest is ${plan.id}`);
+      const halted = haltReason(state, runs, config, plan.index);
+      if (halted !== undefined) return drop(halted);
+      if (state.pr?.open) {
+        // A build that had started may be the one that opened it; one that never started can't have been.
+        return claim.state === "running" || claim.resumed === true
+          ? { action: "handback", reason: BUILD_PR_OPENED }
+          : drop("a PR is already open for this ticket");
+      }
+      const approval = standingApproval(plan, state, runs, config);
+      if (approval === undefined) return drop(`plan ${plan.id} has no approval that still stands`);
+      const next = approveLatestPlan(plan, state, runs, config, approval);
+      if (next.action !== "build") return drop(next.reason);
+      return { action: "run", answerCommentIds, ...approval };
+    }
+    case "review":
+    case "fix": {
+      const pr = state.pr;
+      if (pr === undefined || !pr.open) return drop("there is no open PR");
+      if (pr.number !== claim.pr) return drop("the open PR isn't the one this step was decided for");
+      if (pr.headSha !== claim.headSha) return drop("the PR head moved since this step was decided");
+      const halted = haltReason(state, runs, config);
+      if (halted !== undefined) return drop(halted);
+      if (claim.command === "review") {
+        if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
+          return drop("the current head was already reviewed");
+        }
+        const rounds = trustedVerdicts(pr, runs, config).length;
+        if (rounds >= config.limits.maxPrRounds) return drop(`${rounds} agent reviews are used (limit ${config.limits.maxPrRounds})`);
+        return { action: "run", answerCommentIds };
+      }
+      if (latestVerdict(pr, runs, config)?.value !== "changes") return drop("the latest review of the current head doesn't ask for changes");
+      if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha && run.outcome === "done")) {
+        return drop("this head was already fixed");
+      }
+      return { action: "run", answerCommentIds };
+    }
+  }
+}
+
 /**
  * A plan comment no launcher run posted (#57). A 👍 or `/approve` on it starts nothing (ADR 0003), and nothing says so,
  * so the ticket looks stuck. The caller has already checked the author's numeric ID, that the issue is open and that no
@@ -503,6 +606,13 @@ function onPossibleHandPostedPlan(
   if (!plan.id.startsWith(`p${state.issue}-`)) return ignore("the plan marker is for another ticket");
   if (runs.some((run) => run.command === "pickup" && run.planId === plan.id)) {
     return ignore("a launcher run recorded this plan");
+  }
+  // A plan a run posted just before the launcher died isn't in the ledger, and the restarted `pickup` posts another (#64).
+  // An older plan than the one a launcher run stands behind isn't one anybody is waiting to approve.
+  const position = state.comments.findIndex((candidate) => candidate.id === comment.id);
+  const standing = latestPlan(state, runs);
+  if (standing !== undefined && position !== -1 && position < standing.index) {
+    return ignore("a later plan from a launcher run stands, so this older one isn't waiting for approval");
   }
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
   if (runs.some((run) => run.command === "remind")) return ignore("the ticket was already reminded about a plan the launcher didn't post");

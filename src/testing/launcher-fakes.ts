@@ -1,7 +1,8 @@
+import { checkClaim, type ActiveStore } from "../active.js";
 import type { EventSource, LauncherEvent } from "../events.js";
 import type { Ledger } from "../ledger.js";
-import type { Runner, RunRequest, RunResult } from "../runner.js";
-import type { RunRecord, TicketState } from "../state.js";
+import type { LeftoverResult, Runner, RunHooks, RunRequest, RunResult } from "../runner.js";
+import type { Claim, ProcessRef, RunRecord, TicketState } from "../state.js";
 import type { MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** In-memory stand-ins for the launcher's plug points, shared by the launcher and `main` tests. */
@@ -90,20 +91,79 @@ export class MemoryLedger implements Ledger {
   }
 }
 
+/**
+ * The store of active claims in memory, shared by launchers in a test the way a file is shared by launchers over one
+ * state dir. A claim is checked against the file's schema, so a shape the real store would refuse fails here too.
+ */
+export class MemoryActiveStore implements ActiveStore {
+  claims: Claim[] = [];
+  /** Receives one line per write, so a test can see the order against the runner and the ledger. */
+  trace: string[] | undefined;
+  /** The next write of that kind rejects with this, once. */
+  readonly failNext: { claim?: Error; replace?: Error; finish?: Error; list?: Error } = {};
+  constructor(trace?: string[]) {
+    this.trace = trace;
+  }
+  private fail(kind: "claim" | "replace" | "finish" | "list"): void {
+    const error = this.failNext[kind];
+    if (error === undefined) return;
+    delete this.failNext[kind];
+    throw error;
+  }
+  async list(): Promise<Claim[]> {
+    this.fail("list");
+    return structuredClone(this.claims);
+  }
+  async claim(claim: Claim): Promise<boolean> {
+    this.fail("claim");
+    const next = checkClaim(claim);
+    if (this.claims.some((held) => held.key === next.key || held.runId === next.runId)) return false;
+    this.trace?.push(`active.claim ${next.command}`);
+    this.claims.push(structuredClone(next));
+    return true;
+  }
+  async replace(runId: string, claim: Claim): Promise<void> {
+    this.fail("replace");
+    const next = checkClaim(claim);
+    const index = this.claims.findIndex((held) => held.runId === runId);
+    if (index === -1) throw new Error("there is no such claim to replace");
+    this.trace?.push(`active.replace ${next.state}`);
+    this.claims[index] = structuredClone(next);
+  }
+  async finish(runId: string): Promise<void> {
+    this.fail("finish");
+    if (!this.claims.some((held) => held.runId === runId)) return;
+    this.trace?.push("active.finish");
+    this.claims = this.claims.filter((held) => held.runId !== runId);
+  }
+}
+
 export type Reply = Partial<RunResult> | ((request: RunRequest, signal: AbortSignal) => Promise<RunResult>);
 
 export class FakeRunner implements Runner {
   readonly requests: RunRequest[] = [];
   readonly replies = new Map<string, Reply>();
+  /** Reported to `onProcess` before each run's reply, when set. */
+  process: ProcessRef | undefined;
+  /** What `stopLeftover` answers. */
+  leftover: LeftoverResult = "gone";
+  /** The processes `stopLeftover` was asked about. */
+  readonly leftovers: ProcessRef[] = [];
   running = 0;
   peak = 0;
   constructor(private readonly trace: string[]) {}
-  async run(request: RunRequest, signal: AbortSignal): Promise<RunResult> {
+  async stopLeftover(process: ProcessRef): Promise<LeftoverResult> {
+    this.trace.push("stopLeftover");
+    this.leftovers.push(process);
+    return this.leftover;
+  }
+  async run(request: RunRequest, signal: AbortSignal, hooks?: RunHooks): Promise<RunResult> {
     this.trace.push(`run ${request.command}`);
     this.requests.push(request);
     this.running++;
     this.peak = Math.max(this.peak, this.running);
     try {
+      if (this.process !== undefined) await hooks?.onProcess?.(this.process);
       const reply = this.replies.get(request.command) ?? {};
       if (typeof reply === "function") return await reply(request, signal);
       return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1, ...reply };

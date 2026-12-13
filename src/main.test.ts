@@ -112,7 +112,12 @@ describe("main", () => {
     await vi.waitFor(() => expect(h.exits).toEqual([0]));
     const saved = JSON.parse(await readFile(ledgerFile, "utf8")) as { runs: RunRecord[] };
     expect(saved.runs).toEqual([expect.objectContaining({ command: "pickup", outcome: "cancelled", issue: 7 })]);
-    expect(await readdir(join(dir, "state", "krispy-pipeline"))).toEqual(["runs.json"]);
+    expect((await readdir(join(dir, "state", "krispy-pipeline"))).sort()).toEqual(["active.json", "runs.json"]);
+    // A clean stop keeps the step: it is waiting in the active store, as a new claim, and runs again at the next start (#64).
+    const claims = JSON.parse(await readFile(join(dir, "state", "krispy-pipeline", "active.json"), "utf8")) as { claims: unknown[] };
+    expect(claims.claims).toEqual([expect.objectContaining({ command: "pickup", issue: 7, state: "queued", attempt: 1 })]);
+    expect(saved.runs[0]?.runId).toBeDefined();
+    expect(claims.claims).not.toEqual([expect.objectContaining({ runId: saved.runs[0]?.runId })]);
   });
 
   it("handles SIGTERM while the first poll is still running, cancelling the run in flight", async () => {
@@ -140,7 +145,9 @@ describe("main", () => {
     const starting = main({ ...h.deps, build });
     await vi.waitFor(() => expect(h.signals.size).toBe(2));
     expect(h.logs.some((line) => line.includes("launcher started"))).toBe(false);
-    // The first poll hands over an event, so a run is in flight before `start()` has returned.
+    // The claims left behind are looked at first, so the source starts a moment later. Its first poll then hands over an
+    // event, so a run is in flight before `start()` has returned.
+    await vi.waitFor(() => expect(slow.deliver).toBeDefined());
     await slow.emit(labelled);
     await started.promise;
     h.signals.get("SIGTERM")?.();

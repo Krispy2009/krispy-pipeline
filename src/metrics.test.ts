@@ -250,6 +250,28 @@ describe("a reply to a /retry or /answer that started nothing (#63)", () => {
   });
 });
 
+describe("the run ID a record carries (#64)", () => {
+  it("is only a name for the run: it changes no number", () => {
+    const ledger = [
+      run("pickup", 1, 0, 10, { costUsd: 0.5 }),
+      run("build", 1, 20, 40, { costUsd: 1, outcome: "question" }),
+      run("pickup", 1, 90, 100),
+      run("review", 1, 120, 130, { outcome: "failed" }),
+    ];
+    const named = ledger.map((record, index) => ({ ...record, runId: `run-${index}` }));
+    expect(computeStats(named, WINDOW)).toEqual(computeStats(ledger, WINDOW));
+  });
+
+  it("a step cut off and recorded `cancelled` with no end time is counted once, as cancelled, and has no duration", () => {
+    const cut: RunRecord = { ...run("build", 1, 0, 0), outcome: "cancelled", runId: "run-1" };
+    delete cut.finishedAt;
+    const metrics = overall([run("pickup", 1, 0, 10), cut]);
+    expect(metrics.outcomes.build).toEqual({ done: 0, question: 0, failed: 0, timeout: 0, cancelled: 1 });
+    expect(metrics.loopTax.totalHours).toBeCloseTo(10 / 60);
+    expect(metrics.cost.unknownCostRuns).toBe(2);
+  });
+});
+
 describe("human wait", () => {
   it("a ticket with two questions counts both waits", () => {
     const ledger = [

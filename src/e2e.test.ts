@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { createActiveStore } from "./active.js";
 import { projectSchema, type Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import type { TokenProvider } from "./github/token.js";
@@ -161,6 +162,7 @@ describe("end to end", () => {
       tracker: new GitHubTracker(github),
       runner,
       ledger,
+      active: createActiveStore(join(dir, "state", "active.json")),
       projects: [project],
       log: createLogger({ write: (line) => void logs.push(line) }),
     });

@@ -1,11 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
-import { createLauncher, type Launcher } from "./launcher.js";
+import { createLauncher, type Launcher, type LauncherDeps } from "./launcher.js";
 import { createLogger } from "./log.js";
 import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
-import type { PrState, RunRecord, TicketState } from "./state.js";
-import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
+import type { Claim, PrState, RunRecord, TicketState } from "./state.js";
+import { FakeRunner, FakeSource, FakeTracker, gate, MemoryActiveStore, MemoryLedger } from "./testing/launcher-fakes.js";
 
 const REPO = "acme/widgets";
 const HUMAN = 1001;
@@ -83,6 +83,7 @@ interface Rig {
   tracker: FakeTracker;
   runner: FakeRunner;
   ledger: MemoryLedger;
+  active: MemoryActiveStore;
   sources: FakeSource[];
   launcher: Launcher;
   trace: string[];
@@ -95,18 +96,20 @@ async function rig(options: { sources?: number; project?: Project } = {}): Promi
   const tracker = new FakeTracker(trace);
   const runner = new FakeRunner(trace);
   const ledger = new MemoryLedger(trace);
+  const active = new MemoryActiveStore();
   const sources = Array.from({ length: options.sources ?? 1 }, () => new FakeSource());
   const launcher = createLauncher({
     sources,
     tracker,
     runner,
     ledger,
+    active,
     projects: [options.project ?? project()],
     log: createLogger({ write: (line) => void logs.push(line) }),
   });
   await launcher.start();
   tracker.states.set(7, ticket());
-  return { tracker, runner, ledger, sources, launcher, trace, logs };
+  return { tracker, runner, ledger, active, sources, launcher, trace, logs };
 }
 
 /** Lets queued jobs and their follow-ups finish. */
@@ -311,6 +314,7 @@ describe("launcher", () => {
         tracker: r.tracker,
         runner: r.runner,
         ledger: r.ledger,
+        active: r.active,
         projects: [project()],
         log: createLogger({ write: () => undefined }),
       });
@@ -410,6 +414,7 @@ describe("launcher", () => {
         tracker: r.tracker,
         runner: r.runner,
         ledger: r.ledger,
+        active: r.active,
         projects: [project()],
         log: createLogger({ write: () => undefined }),
       });
@@ -1768,10 +1773,11 @@ describe("launcher", () => {
       tracker: new FakeTracker([]),
       runner: new FakeRunner([]),
       ledger: new MemoryLedger([]),
+      active: new MemoryActiveStore(),
       projects: [project()],
       log: createLogger({ write: (line) => void logs.push(line) }),
     });
-    const token = `ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}`;
+    const token =`ghp_${"A1b2C3d4E5f6G7h8I9j0K1l2M3n4"}`;
     launcher.reportSourceError(REPO, new DeliveryAbandonedError(`comment:900:${AT}`, 5, { cause: new Error(`Bearer ${token}`) }));
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatch(/^<3>error: LOST DOORBELL/);
@@ -1809,10 +1815,813 @@ describe("launcher", () => {
       tracker: new FakeTracker([]),
       runner: new FakeRunner([]),
       ledger: new MemoryLedger([]),
+      active: new MemoryActiveStore(),
       projects: [project()],
       log: createLogger({ write: () => undefined }),
     });
     await expect(launcher.start()).rejects.toThrow("no");
     expect(good.stopped).toBe(true);
+  });
+});
+
+// ---- Remembering what was in progress (#64) ----
+
+describe("interrupted work (#64)", () => {
+  const SHA_B = "b".repeat(40);
+  const PLAN2 = "p7-202612050900";
+  const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+  const planBody = (id: string): string => `## Plan ${id}\n\n<!-- krispy:plan id=${id} -->`;
+  const planned = (): RunRecord => ({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY });
+  const done: RunResult = { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+  /** A step left in the store by a launcher that is gone, as a crash leaves it. */
+  const claimFor = (command: Claim["command"], over: Partial<Claim> = {}): Claim => ({
+    runId: "run-old",
+    key: `${REPO}:7:${command}::`,
+    repo: REPO,
+    issue: 7,
+    command,
+    state: "running",
+    attempt: 1,
+    machine: "box",
+    queuedAt: "2026-12-04T09:00:00.000Z",
+    startedAt: "2026-12-04T09:00:01.000Z",
+    ...over,
+  });
+  /** A reply that never comes: the machine goes off while the run is in flight. */
+  const never = (): Promise<RunResult> => new Promise<RunResult>(() => undefined);
+  /** A reply that ends `cancelled` when the launcher stops it, and opens `started` when it begins. */
+  const untilStopped =
+    (started: { open: () => void }) =>
+    (_request: RunRequest, signal: AbortSignal): Promise<RunResult> => {
+      started.open();
+      return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ...done, outcome: "cancelled" })));
+    };
+
+  /** Starts the step on `event` and leaves it there: its launcher is never stopped and records nothing, like one that lost power. */
+  async function crash(r: Rig, command: RunnerCommand, event: LauncherEvent): Promise<void> {
+    const started = gate();
+    r.runner.replies.set(command, () => {
+      started.open();
+      return never();
+    });
+    await r.sources[0]?.emit(event);
+    await started.promise;
+  }
+
+  /** A new launcher over the same tracker, runner, ledger and active store: the next start of the same machine. */
+  async function boot(r: Rig, over: Partial<LauncherDeps> = {}): Promise<Rig> {
+    const logs: string[] = [];
+    const sources = [new FakeSource()];
+    const launcher = createLauncher({
+      sources,
+      tracker: r.tracker,
+      runner: r.runner,
+      ledger: r.ledger,
+      active: r.active,
+      projects: [project()],
+      log: createLogger({ write: (line) => void logs.push(line) }),
+      ...over,
+    });
+    await launcher.start();
+    return { ...r, sources, launcher, logs };
+  }
+
+  const outcomes = (r: Rig): [string, string][] => r.ledger.runs.map((run) => [run.command, run.outcome]);
+
+  describe("the claim comes first and goes last", () => {
+    it("a step is in the active store before its run starts, and gone once its record is written", async () => {
+      const r = await rig();
+      r.active.trace = r.trace;
+      let during: Claim | undefined;
+      r.runner.replies.set("pickup", async () => {
+        during = r.active.claims[0];
+        return done;
+      });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.trace.filter((line) => /^(active\.|run |ledger\.append)/.test(line))).toEqual([
+        "active.claim pickup",
+        "active.replace running",
+        "run pickup",
+        "ledger.append pickup",
+        "active.finish",
+      ]);
+      expect(during).toEqual(expect.objectContaining({ repo: REPO, issue: 7, command: "pickup", state: "running", attempt: 1 }));
+      expect(r.ledger.runs[0]?.runId).toBe(during?.runId);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("what the step was decided from is in the claim, and nothing from GitHub's text is", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      let during: Claim | undefined;
+      r.runner.replies.set("build", async () => {
+        during = r.active.claims[0];
+        return done;
+      });
+      await r.sources[0]?.emit(commentEvent(5002, `/approve ${PLAN}`));
+      await settle(r.launcher);
+      expect(during).toEqual(expect.objectContaining({ command: "build", planId: PLAN, triggerCommentId: 5002 }));
+      expect(JSON.stringify(during)).not.toContain("approve");
+    });
+
+    it("if the claim can't be written, the run doesn't start, and the event is delivered again", async () => {
+      const r = await rig();
+      r.active.failNext.claim = new Error("disk full");
+      await expect(r.sources[0]?.emit(labelled())).rejects.toThrow("disk full");
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("if the claim can't be marked as running, Claude is never started, and the step is recorded as failed", async () => {
+      const r = await rig();
+      r.active.failNext.replace = new Error("disk full");
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", outcome: "failed" }));
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("the plan run failed") }]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a step that couldn't even start leaves no claim behind", async () => {
+      const r = await rig();
+      const load = r.ledger.load.bind(r.ledger);
+      let loads = 0;
+      // The first load is the decision; the second is the job's own, which fails before the run starts.
+      r.ledger.load = async () => {
+        if (++loads === 2) throw new Error("ledger unreadable");
+        return load();
+      };
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a claim that couldn't be removed stays, and the next start finds the record and drops it without running anything", async () => {
+      const r = await rig();
+      r.active.failNext.finish = new Error("busy");
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.ledger.runs).toHaveLength(1);
+      expect(r.active.claims).toEqual([expect.objectContaining({ state: "running" })]);
+      expect(r.logs.some((line) => line.includes("couldn't update the claim"))).toBe(true);
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.ledger.runs).toHaveLength(1);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("the same step's doorbell while it is claimed starts nothing", async () => {
+      const r = await rig();
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        return done;
+      });
+      await r.sources[0]?.emit(labelled());
+      await started.promise;
+      await r.sources[0]?.emit(labelled(7, "2026-12-04T10:30:00Z"));
+      expect(r.logs.some((line) => line.includes("already claimed"))).toBe(true);
+      finish.open();
+      await settle(r.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("after a crash or a power cut", () => {
+    it("a new launcher writes `cancelled` for the run that was going and starts the step once more", async () => {
+      const r = await rig();
+      await crash(r, "pickup", labelled());
+      const first = r.active.claims[0];
+      expect(first).toEqual(expect.objectContaining({ command: "pickup", issue: 7, state: "running", attempt: 1 }));
+      expect(r.ledger.runs).toEqual([]);
+      r.runner.replies.delete("pickup");
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+      const [cut, second] = r.ledger.runs;
+      expect(cut).toEqual(expect.objectContaining({ runId: first?.runId, issue: 7, startedAt: first?.startedAt, commentIds: [] }));
+      // Nobody knows when it ended, and an approval it was started from isn't used up.
+      expect(cut).not.toHaveProperty("finishedAt");
+      expect(cut).not.toHaveProperty("triggerCommentId");
+      expect(second?.runId).toBeDefined();
+      expect(second?.runId).not.toBe(first?.runId);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+      expect(r.runner.leftovers).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+      expect(again.logs.some((line) => line.includes("recorded as cancelled"))).toBe(true);
+    });
+
+    it("the step is queued again before the first poll, so the source's first event can't decide it a second time", async () => {
+      const r = await rig();
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        return done;
+      });
+      const sources = [new FakeSource()];
+      sources[0]?.start.bind(sources[0]);
+      const again = await boot(r);
+      await started.promise;
+      // The poller, started after the claims were looked at, rings the same doorbell again.
+      await again.sources[0]?.emit(labelled(7, "2026-12-04T10:45:00Z"));
+      finish.open();
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+    });
+
+    it("a second interruption of the same step leads to one hand-back, and no third run", async () => {
+      const r = await rig();
+      await crash(r, "pickup", labelled());
+      // The next start runs it again, and the machine goes off again.
+      await boot(r);
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(2));
+      expect(r.active.claims).toEqual([expect.objectContaining({ state: "running", attempt: 2 })]);
+      const third = await boot(r);
+      await settle(third.launcher);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("cut off twice") }]);
+      expect(r.tracker.comments[0]?.body).toContain(RETRY_HINT);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "cancelled"],
+        ["handback", "done"],
+      ]);
+      const handback = r.ledger.runs[2];
+      expect(handback?.failedRunId).toBe(r.ledger.runs[1]?.runId);
+      expect(handback).not.toHaveProperty("headSha");
+      expect(r.active.claims).toEqual([]);
+      // And a start after that says nothing more.
+      const fourth = await boot(r);
+      await settle(fourth.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.ledger.runs).toHaveLength(3);
+    });
+
+    it("after the hand-back, /retry starts the step again as for any cancelled run", async () => {
+      const r = await rig();
+      await crash(r, "pickup", labelled());
+      await boot(r);
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(2));
+      const third = await boot(r);
+      await settle(third.launcher);
+      r.runner.replies.delete("pickup");
+      r.tracker.states.set(7, ticket({ comments: [{ id: 6001, authorId: HUMAN, body: "/retry" }] }));
+      await third.sources[0]?.emit(commentEvent(6001, "/retry"));
+      await settle(third.launcher);
+      expect(r.runner.requests).toHaveLength(3);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "pickup", outcome: "done", retryCommentId: 6001 }));
+    });
+
+    it("steps that were only queued are queued again, in order, and the one that was running goes first", async () => {
+      const r = await rig();
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      r.tracker.states.set(9, ticket({ issue: 9 }));
+      await crash(r, "pickup", labelled(7));
+      await r.sources[0]?.emit(labelled(8));
+      await r.sources[0]?.emit(labelled(9));
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state])).toEqual([
+        [7, "running"],
+        [8, "queued"],
+        [9, "queued"],
+      ]);
+      r.runner.replies.delete("pickup");
+      const again = await boot(r);
+      await vi.waitFor(() => expect(r.ledger.runs).toHaveLength(4));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.ticket)).toEqual([7, 7, 8, 9]);
+      expect(r.ledger.runs.map((run) => [run.issue, run.outcome])).toEqual([
+        [7, "cancelled"],
+        [7, "done"],
+        [8, "done"],
+        [9, "done"],
+      ]);
+      expect(r.runner.peak).toBeLessThanOrEqual(2);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a step that was only queued isn't counted as an attempt", async () => {
+      const r = await rig();
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await crash(r, "pickup", labelled(7));
+      await r.sources[0]?.emit(labelled(8));
+      // The next start runs 7 and holds there, so 8 is still waiting when the machine goes off a second time.
+      await boot(r);
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(2));
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state, claim.attempt])).toEqual([
+        [7, "running", 2],
+        [8, "queued", 1],
+      ]);
+    });
+
+    it("a claim whose run is already in the ledger is dropped and starts nothing", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [], runId: "run-old" });
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+      expect(r.ledger.runs).toHaveLength(1);
+      expect(again.logs.some((line) => line.includes("already in the ledger"))).toBe(true);
+    });
+
+    it.each(["failed", "question", "timeout"] as const)("a claim whose run is in the ledger as %s is dropped too", async (outcome) => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome, commentIds: [], runId: "run-old" });
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a claim whose run is only in the ledger as `cancelled` isn't finished: it runs again, with no second `cancelled`", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "cancelled", commentIds: [], runId: "run-old" });
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+      expect(r.runner.requests).toHaveLength(1);
+    });
+
+    it("a claim that was already handed back is dropped without a second comment", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup", { attempt: 2 }));
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "handback", outcome: "done", commentIds: [7001], failedRunId: "run-old" });
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.ledger.runs).toHaveLength(1);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a claim for a repo that has no project any more is dropped", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup", { repo: "acme/gone", key: "acme/gone:7:pickup::" }));
+      const again = await boot(r);
+      expect(again.logs.some((line) => line.includes("no project"))).toBe(true);
+      expect(r.active.claims).toEqual([]);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("the step is handed what still stands: an /answer that is gone is left out, and the /retry it came with is kept", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [{ id: 600, authorId: HUMAN, body: "/answer use B" }] }));
+      r.active.claims.push(claimFor("pickup", { state: "queued", answerCommentIds: [600, 601], retryCommentId: 6100, key: `${REPO}:7:pickup::6100` }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests[0]?.answerCommentIds).toEqual([600]);
+      expect(promptFor(r.runner.requests[0] as RunRequest)).toBe("/pickup 7 answers=600");
+      expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ outcome: "done", retryCommentId: 6100, answerCommentIds: [600] }));
+    });
+  });
+
+  describe("a step that no longer makes sense is dropped, with a line in the log", () => {
+    const stop = { id: 5003, authorId: HUMAN, body: "/stop" };
+    const newPlan = { id: 5004, authorId: HUMAN, body: planBody(PLAN2) };
+    const rows: [string, Claim, TicketState, RunRecord[], string][] = [
+      ["the issue is closed", claimFor("pickup", { state: "queued" }), ticket({ open: false }), [], "closed"],
+      [
+        "the ticket was stopped",
+        claimFor("pickup", { state: "queued", seenCommentId: 5000 }),
+        ticket({ comments: [{ id: 5000, authorId: HUMAN, body: "a note" }, stop] }),
+        [],
+        "/stop",
+      ],
+      ["the trigger label is gone", claimFor("pickup", { state: "queued" }), ticket({ labels: [] }), [], "trigger label"],
+      [
+        "a newer plan was posted",
+        claimFor("build", { state: "queued", planId: PLAN, triggerCommentId: 5002 }),
+        ticket({ comments: [planComment, approve, newPlan] }),
+        [planned(), { ...planned(), commentIds: [5004], planId: PLAN2 }],
+        `the latest is ${PLAN2}`,
+      ],
+      [
+        "the head moved",
+        claimFor("review", { state: "queued", pr: 30, headSha: SHA_A, key: `${REPO}:7:review:${SHA_A}:` }),
+        ticket({ comments: [planComment, approve], pr: prState({ headSha: SHA_B }) }),
+        [planned(), { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 }],
+        "head moved",
+      ],
+      [
+        "the plan rounds are used up",
+        claimFor("pickup", { state: "queued" }),
+        ticket(),
+        [1, 2, 3].map((n) => ({ ...planned(), commentIds: [n], planId: `p7-20261204000${n}` })),
+        "plan rounds are used",
+      ],
+      [
+        "the approval is gone",
+        claimFor("build", { state: "queued", planId: PLAN, triggerCommentId: 5002 }),
+        ticket({ comments: [planComment] }),
+        [planned()],
+        "no approval that still stands",
+      ],
+      [
+        "a PR is open and the build never started",
+        claimFor("build", { state: "queued", planId: PLAN, triggerCommentId: 5002 }),
+        ticket({ comments: [planComment, approve], pr: prState() }),
+        [planned()],
+        "PR is already open",
+      ],
+    ];
+
+    it.each(rows)("%s", async (_name, claim, state, history, line) => {
+      const r = await rig();
+      r.tracker.states.set(7, state);
+      r.ledger.runs.push(...history);
+      r.active.claims.push(claim);
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+      expect(r.ledger.runs).toEqual(history);
+      expect(again.logs.some((entry) => entry.includes("a claim left behind is dropped") && entry.includes(line))).toBe(true);
+    });
+
+    it("a step that had started is recorded as cut off before it is dropped", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ open: false }));
+      r.active.claims.push(claimFor("pickup", { seenCommentId: 5000 }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.ledger.runs).toEqual([expect.objectContaining({ command: "pickup", outcome: "cancelled", runId: "run-old", seenCommentId: 5000 })]);
+      expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("a build that got as far as opening its PR", () => {
+    async function interruptedBuild(): Promise<Rig> {
+      const r = await rig();
+      r.ledger.runs.push(planned());
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState() }));
+      r.active.claims.push(claimFor("build", { planId: PLAN, triggerCommentId: 5002 }));
+      return r;
+    }
+
+    it("is handed back, once, saying why, and is not built again", async () => {
+      const r = await interruptedBuild();
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.tracker.comments).toEqual([
+        { number: 7, body: expect.stringContaining("the build was cut off after it opened its PR, so it isn't built again") },
+      ]);
+      expect(r.tracker.comments[0]?.body).toContain("close the PR and comment `/retry`");
+      expect(outcomes(r)).toEqual([
+        ["pickup", "done"],
+        ["build", "cancelled"],
+        ["handback", "done"],
+      ]);
+      expect(r.ledger.runs[2]).toEqual(expect.objectContaining({ failedRunId: "run-old", commentIds: [7001] }));
+      expect(r.ledger.runs[2]).not.toHaveProperty("headSha");
+      expect(r.active.claims).toEqual([]);
+      const next = await boot(r);
+      await settle(next.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("is handed back after a clean stop too: the claim of a stopped build says something may have run", async () => {
+      const r = await rig();
+      r.ledger.runs.push(planned());
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      const started = gate();
+      r.runner.replies.set("build", untilStopped(started));
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await started.promise;
+      await r.launcher.stop();
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "build", state: "queued", resumed: true })]);
+      // The build opened its PR before it was stopped.
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState() }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("cut off after it opened its PR") }]);
+    });
+
+    it("a ticket that was stopped meanwhile is the person's, so nothing is said", async () => {
+      const r = await interruptedBuild();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, { id: 5003, authorId: HUMAN, body: "/stop" }], pr: prState() }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("a clean stop keeps the work", () => {
+    it("the interrupted step runs again without a new approval, and the stop doesn't count as a failed attempt", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001], sessionId: "sess-1" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      const started = gate();
+      r.runner.replies.set("build", untilStopped(started));
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await started.promise;
+      await r.launcher.stop();
+
+      const stopped = r.ledger.runs.find((run) => run.command === "build");
+      expect(stopped).toEqual(expect.objectContaining({ outcome: "cancelled" }));
+      expect(stopped?.triggerCommentId).toBeUndefined();
+      expect(r.active.claims).toEqual([
+        expect.objectContaining({ command: "build", state: "queued", attempt: 1, resumed: true, planId: PLAN, triggerCommentId: 5002 }),
+      ]);
+      expect(r.active.claims[0]?.runId).not.toBe(stopped?.runId);
+
+      // The next start. Nobody typed anything: it carries on, and the machine goes off while it does.
+      const running = gate();
+      r.runner.replies.set("build", () => {
+        running.open();
+        return never();
+      });
+      await boot(r);
+      await running.promise;
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "build", state: "running", attempt: 1 })]);
+
+      // One crash on top of a clean stop still gets the step a second go: only the crash is an attempt used.
+      r.runner.replies.set("build", { outcome: "done", marker: { kind: "result", value: "pr", pr: 30 } });
+      const third = await boot(r);
+      await settle(third.launcher);
+      expect(r.runner.requests.filter((q) => q.command === "build")).toHaveLength(3);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "build", outcome: "done", planId: PLAN, triggerCommentId: 5002 }));
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("steps still waiting when the launcher stops keep their place, and run in order after the next start", async () => {
+      const r = await rig();
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      const started = gate();
+      r.runner.replies.set("pickup", untilStopped(started));
+      await r.sources[0]?.emit(labelled(7));
+      await r.sources[0]?.emit(labelled(8));
+      await started.promise;
+      await r.launcher.stop();
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state, claim.attempt])).toEqual([
+        [7, "queued", 1],
+        [8, "queued", 1],
+      ]);
+      expect(r.ledger.runs.map((run) => [run.issue, run.outcome])).toEqual([[7, "cancelled"]]);
+      r.runner.replies.delete("pickup");
+      const again = await boot(r);
+      await vi.waitFor(() => expect(r.ledger.runs).toHaveLength(3));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.ticket)).toEqual([7, 7, 8]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a late event after stop writes no claim", async () => {
+      const r = await rig();
+      await r.launcher.stop();
+      await r.sources[0]?.emit(labelled());
+      expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("a ticket that can't be read at start", () => {
+    it("keeps its claim, writes the `cancelled` record once, and settles it before the next event on that ticket", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.tracker.failNextRead = true;
+      const again = await boot(r);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toHaveLength(1);
+      expect(again.logs.some((line) => line.includes("couldn't read the ticket of a claim left behind"))).toBe(true);
+      expect(r.ledger.runs.map((run) => run.outcome)).toEqual(["cancelled"]);
+      await again.sources[0]?.emit(commentEvent(9001, "hello"));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.ledger.runs.map((run) => run.outcome)).toEqual(["cancelled", "done"]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("is looked at again on its own after a while", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.tracker.failNextRead = true;
+      const again = await boot(r, { recoveryRetryMs: 20 });
+      expect(r.runner.requests).toEqual([]);
+      await vi.waitFor(() => expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]));
+      await settle(again.launcher);
+      expect(r.active.claims).toEqual([]);
+      await again.launcher.stop();
+    });
+
+    it("stops looking when the launcher stops", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup"));
+      r.tracker.failNextRead = true;
+      const again = await boot(r, { recoveryRetryMs: 20 });
+      await again.launcher.stop();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toHaveLength(1);
+    });
+
+    it("a hand-back that couldn't be posted is posted once the ticket is looked at again, and only once", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup", { attempt: 2 }));
+      const post = r.tracker.comment.bind(r.tracker);
+      r.tracker.comment = async () => {
+        throw new Error("GitHub is down");
+      };
+      const again = await boot(r);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.active.claims).toHaveLength(1);
+      r.tracker.comment = post;
+      await again.sources[0]?.emit(commentEvent(9001, "hello"));
+      await settle(again.launcher);
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("cut off twice") }]);
+      expect(r.ledger.runs.map((run) => [run.command, run.outcome])).toEqual([
+        ["pickup", "cancelled"],
+        ["handback", "done"],
+      ]);
+      expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("a Claude process the dead launcher left behind", () => {
+    const process = { pgid: 4242, identity: "fake:1" };
+
+    it("is stopped before the step runs again", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      expect(r.active.claims[0]?.process).toEqual(process);
+      r.runner.replies.delete("pickup");
+      r.runner.leftover = "stopped";
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.leftovers).toEqual([process]);
+      expect(r.trace.filter((line) => line === "stopLeftover" || line === "run pickup")).toEqual(["run pickup", "stopLeftover", "run pickup"]);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+    });
+
+    it("one that is already gone doesn't stop the step from running again", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      r.runner.leftover = "gone";
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("one that can't be settled hands the step back, and no second run is started beside it", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      r.runner.leftover = "unknown";
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("couldn't be told apart from another one or stopped") }]);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["handback", "done"],
+      ]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a runner that can't stop one hands the step back rather than guessing", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      const bare = { run: r.runner.run.bind(r.runner) };
+      const again = await boot(r, { runner: bare });
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("a runner that throws while stopping it hands the step back too", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      r.runner.stopLeftover = async () => Promise.reject(new Error("ps failed"));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("one on a ticket that was stopped meanwhile is still stopped, and nothing is run or said", async () => {
+      const r = await rig();
+      r.runner.process = process;
+      await crash(r, "pickup", labelled());
+      r.runner.replies.delete("pickup");
+      r.runner.leftover = "stopped";
+      r.tracker.states.set(7, ticket({ labels: [] }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.leftovers).toEqual([process]);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("a step that was only queued has no process to look for", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup", { state: "queued" }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.leftovers).toEqual([]);
+      expect(r.runner.requests).toHaveLength(1);
+    });
+  });
+
+  describe("a store that can't be read", () => {
+    it("stops the launcher from starting, before any source, with the store's own message", async () => {
+      const r = await rig();
+      r.active.failNext.list = new Error("the active claims at /state/active.json are not valid JSON; fix or move the file");
+      const source = new FakeSource();
+      const launcher = createLauncher({
+        sources: [source],
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        active: r.active,
+        projects: [project()],
+        log: createLogger({ write: () => undefined }),
+      });
+      await expect(launcher.start()).rejects.toThrow("the active claims at /state/active.json are not valid JSON");
+      expect(source.deliver).toBeUndefined();
+      expect(r.runner.requests).toEqual([]);
+    });
+  });
+
+  describe("the reminder about a plan nobody recorded (#57)", () => {
+    it("isn't posted for the plan a run left behind when the machine went off, while its step runs again or after", async () => {
+      const r = await rig();
+      await crash(r, "pickup", labelled());
+      // The run posted a plan comment before the power went. It isn't in the ledger, so nothing trusts it.
+      const orphan = { id: 5101, authorId: HUMAN, body: planBody("p7-202612041905") };
+      r.tracker.states.set(7, ticket({ comments: [orphan] }));
+      const started = gate();
+      const finish = gate();
+      r.runner.replies.set("pickup", async () => {
+        started.open();
+        await finish.promise;
+        r.tracker.states.set(7, ticket({ comments: [orphan, planComment] }));
+        return { outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 };
+      });
+      const again = await boot(r);
+      await started.promise;
+      await again.sources[0]?.emit(commentEvent(5101, orphan.body));
+      expect(again.logs.some((line) => line.includes("holding the reminder"))).toBe(true);
+      expect(r.tracker.comments).toEqual([]);
+      finish.open();
+      await settle(again.launcher);
+      expect(r.tracker.comments).toEqual([]);
+      expect(outcomes(r)).toEqual([
+        ["pickup", "cancelled"],
+        ["pickup", "done"],
+      ]);
+    });
   });
 });

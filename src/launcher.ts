@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { requeue, type ActiveStore } from "./active.js";
 import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import { checkMerge, commentById, decide, type DecideEvent, type Decision, type RunFinished } from "./decide.js";
@@ -6,8 +9,9 @@ import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
 import { createQueue } from "./queue.js";
+import { recoverClaims } from "./recover.js";
 import { sessionToResume, type RunBranch, type Runner, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
-import type { RunRecord, TicketState } from "./state.js";
+import type { Claim, RunRecord, TicketState } from "./state.js";
 import type { MergeResult, Tracker } from "./tracker.js";
 
 /**
@@ -19,6 +23,10 @@ import type { MergeResult, Tracker } from "./tracker.js";
  * An event is a doorbell, not the truth: nothing here reads an event's payload except to find the ticket it is about.
  * `merge()` is the only automated merge (ADR 0010): it re-reads the ticket, checks every condition again and merges the
  * approved head with the SHA pinned. It never closes an issue; `Closes #N` on the merge does that.
+ *
+ * A step is claimed in the active store before it is queued and removed once its ledger record is written (#64), so a
+ * launcher that is stopped, crashes or loses power leaves a trace of what it was doing. `start()` goes through those
+ * claims before any source starts: see `recover.ts`.
  */
 
 export interface LauncherDeps {
@@ -26,16 +34,24 @@ export interface LauncherDeps {
   tracker: Tracker;
   runner: Runner;
   ledger: Ledger;
+  /** The steps taken on and not yet recorded (#64). */
+  active: ActiveStore;
   projects: readonly Project[];
   log: Logger;
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
+  /** Written into each claim. Defaults to this machine's host name. */
+  machine?: string;
+  /** Makes the ID of a run; injectable for tests. */
+  newId?: () => string;
+  /** How long to wait before looking again at claims whose ticket couldn't be read at start. Default 60 s. */
+  recoveryRetryMs?: number;
 }
 
 export interface Launcher {
-  /** Starts every source. */
+  /** Goes through the claims a launcher left behind, then starts every source. */
   start(): Promise<void>;
-  /** Stops every source, cancels the run in flight and resolves once its ledger entry is written. */
+  /** Stops every source, stops the run in flight and resolves once its ledger entry is written. Its claim is kept. */
   stop(): Promise<void>;
   /** Handles one event. Rejects if it couldn't be handled, so the source delivers it again (at-least-once). */
   handle(event: LauncherEvent): Promise<void>;
@@ -44,8 +60,11 @@ export interface Launcher {
 }
 
 export function createLauncher(deps: LauncherDeps): Launcher {
-  const { sources, tracker, runner, ledger, log } = deps;
+  const { sources, tracker, runner, ledger, active, log } = deps;
   const now = deps.now ?? Date.now;
+  const machine = deps.machine ?? hostname();
+  const newId = deps.newId ?? randomUUID;
+  const recoveryRetryMs = deps.recoveryRetryMs ?? 60_000;
   const projects = new Map(deps.projects.map((project) => [project.repo.toLowerCase(), project]));
   const deduper = createDeduper();
   const abort = new AbortController();
@@ -65,6 +84,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   let stopping: Promise<void> | undefined;
   // Events are handled one at a time, so the same event from two sources is seen as a duplicate, not raced.
   let chain: Promise<void> = Promise.resolve();
+  // Claims left behind whose ticket couldn't be read yet (#64). They stay on file; they are looked at again every
+  // `recoveryRetryMs`, and before any event on their ticket is handled.
+  let unsettled: Claim[] = [];
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
 
   const iso = (): string => new Date(now()).toISOString();
 
@@ -91,6 +114,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       deduper.record(event);
       return;
     }
+    // A claim left behind on this ticket that couldn't be settled at start is settled first, so the ticket isn't decided
+    // again while a step of it is still owed.
+    const owed = unsettled.filter((claim) => claim.repo === event.repo && claim.issue === issue);
+    if (owed.length > 0) await recover(owed);
     await decideAndAct(project, event, issue);
     deduper.record(event);
   }
@@ -144,46 +171,135 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       case "fix": {
         const command = decision.action;
         const issue = decision.issue ?? state.issue;
-        const ticket = `${project.repo.toLowerCase()}:${issue}`;
-        // The ticket is busy from the moment the step is queued, so an `/answer` can't slip in between.
-        busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
-        let freed = false;
-        const free = (decideAgain: boolean): void => {
-          if (freed) return;
-          freed = true;
-          const left = (busy.get(ticket) ?? 1) - 1;
-          if (left > 0) {
-            // Another step is still queued for the ticket: what is held waits for that one too.
-            busy.set(ticket, left);
-            return;
-          }
-          busy.delete(ticket);
-          if (decideAgain) releaseAnswers(project, issue);
-          else dropAnswers(project, issue);
-        };
-        // A restart names its `/retry` or `/answer` comment, so it is a different job from the step it restarts, which
-        // may still be finishing when an answer held for it is decided again, and a repeated doorbell for the same comment
-        // is still one job (#63).
-        const key = [project.repo.toLowerCase(), issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? ""].join(":");
-        const run = async (): Promise<void> => {
-          try {
-            await runJob(project, command, decision, state, () => free(true));
-          } finally {
-            // Whichever way the job ended, the ticket is no longer being picked. A success has replayed its held events
-            // already; after a failure the ticket is cleared and what is still held is dropped, not decided again.
-            free(false);
-            if (command === "pickup") dropHeld(project, issue);
-          }
-        };
-        if (!queue.add({ key, run })) {
-          free(false);
-          log.info("already queued or running, or the launcher is stopping", { mark: "ignore", key });
-        } else if (command === "pickup") {
-          picking.add(`${project.repo.toLowerCase()}:${issue}`);
-        }
+        return schedule(project, newClaim(project, command, decision, state, issue), decision, state, false);
+      }
+    }
+  }
+
+  /**
+   * The claim for a step the launcher has just decided on (#64). A restart names its `/retry` or `/answer` comment, so it
+   * is a different job from the step it restarts, which may still be finishing when an answer held for it is decided
+   * again, and a repeated doorbell for the same comment is still one job (#63).
+   */
+  function newClaim(project: Project, command: RunnerCommand, decision: Decision, state: TicketState, issue: number): Claim {
+    const repo = project.repo.toLowerCase();
+    const seen = command === "pickup" ? state.comments.at(-1)?.id : undefined;
+    return {
+      runId: newId(),
+      key: [repo, issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? ""].join(":"),
+      repo,
+      issue,
+      command,
+      state: "queued",
+      attempt: 1,
+      machine,
+      queuedAt: iso(),
+      ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
+      ...(decision.triggerReactionId === undefined ? {} : { triggerReactionId: decision.triggerReactionId }),
+      ...(decision.retryCommentId === undefined ? {} : { retryCommentId: decision.retryCommentId }),
+      ...(decision.answerCommentIds === undefined || decision.answerCommentIds.length === 0 || command === "review"
+        ? {}
+        : { answerCommentIds: [...decision.answerCommentIds] }),
+      ...(seen === undefined ? {} : { seenCommentId: seen }),
+      ...(decision.planId === undefined ? {} : { planId: decision.planId }),
+      ...(decision.pr === undefined ? {} : { pr: decision.pr }),
+      ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+    };
+  }
+
+  /**
+   * Takes a step on and queues it. The claim is written first (`taken` says it already is, as for one found at start):
+   * if it can't be, nothing starts, and the event is rejected so the source delivers it again. The ticket is busy from
+   * the moment the step is queued, so an `/answer` can't slip in between.
+   */
+  async function schedule(project: Project, claim: Claim, decision: Decision, state: TicketState, taken: boolean): Promise<void> {
+    const { command, issue, key } = claim;
+    const ticket = `${claim.repo}:${issue}`;
+    busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
+    let freed = false;
+    const free = (decideAgain: boolean): void => {
+      if (freed) return;
+      freed = true;
+      const left = (busy.get(ticket) ?? 1) - 1;
+      if (left > 0) {
+        // Another step is still queued for the ticket: what is held waits for that one too.
+        busy.set(ticket, left);
+        return;
+      }
+      busy.delete(ticket);
+      if (decideAgain) releaseAnswers(project, issue);
+      else dropAnswers(project, issue);
+    };
+    if (!taken) {
+      let claimed: boolean;
+      try {
+        claimed = await active.claim(claim);
+      } catch (error) {
+        free(false);
+        throw error;
+      }
+      if (!claimed) {
+        free(false);
+        log.info("already claimed", { mark: "ignore", key });
         return;
       }
     }
+    const run = async (): Promise<void> => {
+      try {
+        await runJob(project, command, decision, state, claim, () => free(true));
+      } finally {
+        // Whichever way the job ended, the ticket is no longer being picked. A success has replayed its held events
+        // already; after a failure the ticket is cleared and what is still held is dropped, not decided again.
+        free(false);
+        if (command === "pickup") dropHeld(project, issue);
+      }
+    };
+    if (!queue.add({ key, run })) {
+      free(false);
+      // A launcher that is stopping keeps the claim: that step is picked up at the next start.
+      if (!taken && stopping === undefined) await release(claim, "a step that was never queued");
+      log.info("already queued or running, or the launcher is stopping", { mark: "ignore", key });
+    } else if (command === "pickup") {
+      picking.add(ticket);
+    }
+  }
+
+  /** Removes a claim for a step that never ran. A failure is logged: the claim is then dropped at the next start. */
+  async function release(claim: Claim, what: string): Promise<void> {
+    try {
+      await active.finish(claim.runId);
+    } catch (error) {
+      log.error(`couldn't remove the claim of ${what}; it is looked at again at the next start`, { repo: claim.repo, issue: claim.issue, error });
+    }
+  }
+
+  /**
+   * Goes through claims a launcher left behind (#64) and queues the ones that still make sense. A claim whose ticket
+   * couldn't be read stays on file and is looked at again later.
+   */
+  async function recover(claims: readonly Claim[]): Promise<void> {
+    if (claims.length === 0) return;
+    const { resumed, unread } = await recoverClaims(
+      { active, ledger, tracker, runner, log, iso, newId, project: (repo) => projects.get(repo), handback },
+      claims,
+    );
+    const looked = new Set(claims.map((claim) => claim.runId));
+    unsettled = [...unsettled.filter((claim) => !looked.has(claim.runId)), ...unread];
+    for (const item of resumed) await schedule(item.project, item.claim, item.decision, item.state, true);
+    armRecoveryRetry();
+  }
+
+  function armRecoveryRetry(): void {
+    if (retryTimer !== undefined || unsettled.length === 0 || stopping !== undefined) return;
+    retryTimer = setTimeout(() => {
+      retryTimer = undefined;
+      const work = chain.then(async () => {
+        if (stopping === undefined && unsettled.length > 0) await recover([...unsettled]);
+      });
+      chain = work.catch((error: unknown) => log.error("couldn't look again at the claims left behind", { error }));
+      void chain.then(armRecoveryRetry);
+    }, recoveryRetryMs);
+    retryTimer.unref();
   }
 
   /**
@@ -243,16 +359,25 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     command: RunnerCommand,
     decision: Decision,
     state: TicketState,
+    claim: Claim,
     recorded: () => void,
   ): Promise<void> {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
-    const history = await ledger.load();
+    let history: Awaited<ReturnType<Ledger["load"]>>;
+    try {
+      history = await ledger.load();
+    } catch (error) {
+      // Nothing was started, so there is nothing for the next start to find.
+      await release(claim, "a step that couldn't start");
+      throw error;
+    }
     let branch: RunBranch = { kind: "new" };
     if (command === "fix") {
       const ref = state.pr?.headRef;
       if (ref === undefined) {
         log.error("fix has no PR head branch to work on", { repo, issue });
+        await release(claim, "a step that couldn't start");
         return;
       }
       branch = { kind: "existing", name: ref };
@@ -274,7 +399,13 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     log.info(`run started: ${command}`, { mark: command, repo, issue, pr: decision.pr });
     let result: RunResult | undefined;
     try {
-      result = await runner.run(request, abort.signal);
+      // Written before Claude starts: if it can't be, the step doesn't start, and it is recorded as failed below. From
+      // here a launcher that dies leaves a claim that says the step may have done something (#64).
+      const running: Claim = { ...claim, state: "running", startedAt };
+      await active.replace(claim.runId, running);
+      result = await runner.run(request, abort.signal, {
+        onProcess: (process) => active.replace(claim.runId, { ...running, process }),
+      });
     } catch (error) {
       log.error("the runner couldn't run the step", { repo, issue, command, error });
     }
@@ -288,6 +419,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       issue,
       command,
       outcome,
+      runId: claim.runId,
       commentIds: result?.commentIds ?? [],
       startedAt,
       finishedAt: iso(),
@@ -318,6 +450,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
     await ledger.append(record);
+    await settleClaim(claim, outcome);
     // Now the ledger lists this run's comments, so an `/answer` held meanwhile can be told from the run's own.
     recorded();
     // Only a recorded run can tell its own plan comment from a stranger's. If the record can't be written, the held
@@ -349,6 +482,29 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       await act(project, next, after);
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
+    }
+  }
+
+  /**
+   * The run's record is on disk, so its claim goes (#64). On a clean stop the work isn't finished, so the claim stays as a
+   * new one for the same step, waiting: it runs again at the next start, with no new approval, and the stop isn't counted
+   * as a failed attempt. If this can't be written, the claim stays as it is, and the next start finds the record and sorts
+   * it out.
+   */
+  async function settleClaim(claim: Claim, outcome: RunResult["outcome"]): Promise<void> {
+    try {
+      if (stopping !== undefined && outcome === "cancelled") {
+        await active.replace(claim.runId, requeue(claim, { runId: newId(), resumed: true }));
+      } else {
+        await active.finish(claim.runId);
+      }
+    } catch (error) {
+      log.error("couldn't update the claim after the run was recorded; the next start sorts it out", {
+        repo: claim.repo,
+        issue: claim.issue,
+        command: claim.command,
+        error,
+      });
     }
   }
 
@@ -553,6 +709,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   }
 
   async function stop(): Promise<void> {
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
     await Promise.allSettled(sources.map((source) => source.stop()));
     queue.close();
     abort.abort();
@@ -563,6 +721,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const launcher: Launcher = {
     async start() {
       try {
+        // First, and before any event can arrive: an unreadable store stops the start, and what was owed is queued before
+        // the first poll can decide the same steps again.
+        await recover(await active.list());
         await Promise.all(sources.map((source) => source.start((event) => handle(event))));
       } catch (error) {
         await launcher.stop();
