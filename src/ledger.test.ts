@@ -121,6 +121,40 @@ describe("ledger", () => {
     expect(loaded).not.toHaveProperty("failedRunId");
   });
 
+  it("round-trips the fields of a restarted step and of a reply (#63), and loads records written without them", async () => {
+    const ledger = createLedger(file);
+    const restarted: RunRecord = {
+      repo: "acme/widgets",
+      issue: 7,
+      command: "build",
+      outcome: "done",
+      commentIds: [],
+      planId: "p7-202612040001",
+      // The original approval stays here, where the merge gate reads it; the /retry has a field of its own.
+      triggerCommentId: 5002,
+      retryCommentId: 6100,
+      answerCommentIds: [6050, 6100],
+    };
+    const pickup: RunRecord = { ...restarted, command: "pickup", seenCommentId: 5001 };
+    const reply: RunRecord = { repo: "acme/widgets", issue: 7, command: "reply", outcome: "done", commentIds: [7001], retryCommentId: 6101 };
+    const older = record();
+    for (const entry of [restarted, pickup, reply, older]) await ledger.append(entry);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([restarted, pickup, reply, older]);
+    expect(loaded[3]).not.toHaveProperty("retryCommentId");
+    expect(loaded[3]).not.toHaveProperty("answerCommentIds");
+    expect(loaded[3]).not.toHaveProperty("seenCommentId");
+  });
+
+  it.each([
+    ["a retry comment ID that isn't a positive integer", { retryCommentId: 0 }],
+    ["an answer that is a string", { answerCommentIds: ["6100"] as unknown as number[] }],
+    ["an answer ID that isn't a positive integer", { answerCommentIds: [6100, -1] }],
+    ["a seen comment ID that isn't an integer", { seenCommentId: 1.5 }],
+  ])("refuses %s", async (_name, over) => {
+    await expect(createLedger(file).append(record(over))).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it.each([
     ["a failed run ID that is empty", { failedRunId: "" }],
     ["a body hash that isn't 12 hex characters", { bodyHash: "xyz" }],

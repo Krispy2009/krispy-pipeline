@@ -28,6 +28,7 @@ const MARKS = {
   merged: ["🎉", "green"],
   handback: ["🙋", "yellow"],
   remind: ["🔔", "yellow"],
+  reply: ["💬", "yellow"],
   ignore: ["💤", "dim"],
   done: ["✅", "green"],
   question: ["❓", "yellow"],

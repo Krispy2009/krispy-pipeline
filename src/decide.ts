@@ -16,20 +16,34 @@ import type { History, PrState, RunCommand, RunOutcome, RunRecord, TicketState }
  * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "remind" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "remind" | "reply" | "ignore";
 
 export interface Decision {
   action: Action;
-  /** One plain sentence for the log and, for `handback`, the comment to the human. For `remind`, the whole comment. */
+  /**
+   * One plain sentence for the log and, for `handback`, the comment to the human. For `remind` and `reply`, the whole
+   * comment.
+   */
   reason: string;
   issue?: number;
   /** `build`: the plan the approval names. */
   planId?: string;
-  /** `review`, `fix`, `merge` and a PR `handback`: the PR and the head the step is for. `merge` pins this head. */
+  /**
+   * `review`, `fix`, `merge` and a PR `handback`: the PR and the head the step is for. `merge` pins this head. A `reply`
+   * to a command typed on the PR: the PR, which is where the reply goes.
+   */
   pr?: number;
   sha?: string;
   /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
   triggerCommentId?: number;
+  /**
+   * A `/retry` or `/answer` comment (#63): the one a restarted step, or a `reply`, answers. The ledger records it so an
+   * edited copy never fires again. It is not `triggerCommentId`: a restarted `build` keeps the original `/approve` there
+   * (or its 👍 in `triggerReactionId`), because the merge gate reads the approval from the build record.
+   */
+  retryCommentId?: number;
+  /** A restarted step: the `/answer` comments it is to read, oldest first. IDs only; the text never leaves GitHub. */
+  answerCommentIds?: number[];
   /** `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. */
   triggerReactionId?: number;
   /**
@@ -208,21 +222,260 @@ function onComment(
   runs: readonly RunRecord[],
   config: DecideConfig,
 ): Decision {
-  if (event.issue !== state.issue) return ignore("the comment is on another ticket");
-  const index = state.comments.findIndex((comment) => comment.id === event.commentId);
-  const comment = state.comments[index];
+  // A comment on the PR carries the PR's own number. The tracker maps it to the ticket, and it is read from the PR's
+  // conversation in `state`, never from the event (#63).
+  const onPr = state.pr !== undefined && event.issue === state.pr.number;
+  if (event.issue !== state.issue && !onPr) return ignore("the comment is on another ticket");
+  const list = onPr ? (state.pr?.comments ?? []) : state.comments;
+  const index = list.findIndex((comment) => comment.id === event.commentId);
+  const comment = list[index];
   if (comment === undefined) return ignore("the comment no longer exists");
   if (postedByLauncher(runs).has(comment.id)) return ignore("the comment was posted by a launcher run, so it isn't a human command");
-  if (runs.some((run) => run.triggerCommentId === comment.id)) return ignore("the command in this comment was already acted on");
+  if (runs.some((run) => run.triggerCommentId === comment.id || run.retryCommentId === comment.id)) {
+    return ignore("the command in this comment was already acted on");
+  }
   if (!isAllowlisted(config, comment.authorId)) return ignore("the comment's author isn't allowlisted");
   if (!state.open) return ignore("the issue is closed");
   const command = parseCommand(comment.body);
+  if (onPr) {
+    // `/stop`, `/approve` and `/changes` count on the issue only: the plan and every `/stop` rule are read from there.
+    if (command?.name === "retry" || command?.name === "answer") return onRestart(command, comment, state, runs, config, true);
+    return ignore("only /retry and /answer count on the PR conversation");
+  }
   if (command === undefined) return onPossibleHandPostedPlan(comment, state, runs, config);
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
+  if (command.name === "retry" || command.name === "answer") return onRestart(command, comment, state, runs, config, false);
   // Nothing to start: `haltReason()` reads the /stop wherever a later step is decided (ADR 0010).
-  if (command.name === "stop") return ignore("/stop: no further step starts on this ticket");
-  return ignore(`/${command.name} isn't handled yet`);
+  return ignore("/stop: no further step starts on this ticket");
+}
+
+/** A comment of the ticket's, on the issue or on its PR's conversation, by ID. `undefined` when it is gone. */
+export function commentById(state: TicketState, id: number): Comment | undefined {
+  return state.comments.find((comment) => comment.id === id) ?? state.pr?.comments?.find((comment) => comment.id === id);
+}
+
+// ---- /retry and /answer (#63) ----
+
+type Restart = { name: "retry" } | { name: "answer"; hasText: boolean };
+
+/** The steps `/retry` can start again: the ones a `Runner` carries out. */
+const RESTARTABLE: ReadonlySet<RunCommand> = new Set(["pickup", "build", "review", "fix"]);
+const RETRYABLE_OUTCOMES: ReadonlySet<RunOutcome> = new Set(["failed", "timeout", "question", "cancelled"]);
+
+const NO_QUESTION = "there is no open question: the latest run on this ticket didn't stop to ask anything";
+const EMPTY_ANSWER =
+  "your /answer has no text. Write the decision on the same line or below it, in a new comment: an edit to this one won't be read";
+
+/**
+ * A `/retry` or `/answer` from a person (the caller has checked the author's numeric ID, that the launcher didn't post
+ * the comment, that it wasn't acted on and that the issue is open). It starts the ticket's latest `pickup`, `build`,
+ * `review` or `fix` again, from the beginning, when that run ended `failed`, `timeout`, `question` or `cancelled`.
+ * `/answer` needs a `question` and some text, and hands the step the comment's ID, never its text.
+ *
+ * Every guard of a first run holds again, read from `state` as it is now. A ticket that is stopped, or has lost its label,
+ * gets no reply: that is a person's decision. Anything else that stops the command gets one fixed-words `reply`, on the
+ * issue or the PR, recorded against the comment so an edit to it isn't answered twice.
+ */
+function onRestart(
+  command: Restart,
+  comment: Comment,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  typedOnPr: boolean,
+): Decision {
+  const wanted = config.triggerLabel.toLowerCase();
+  if (!state.labels.some((label) => label.toLowerCase() === wanted)) return ignore("the trigger label is no longer on the issue");
+  const say = (reason: string): Decision => ({
+    action: "reply",
+    reason,
+    issue: state.issue,
+    retryCommentId: comment.id,
+    ...(typedOnPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+  });
+
+  const stuck = runs.filter((run) => RESTARTABLE.has(run.command)).at(-1);
+  if (stuck === undefined) {
+    return say(command.name === "answer" ? NO_QUESTION : "there is nothing to retry: no plan, build, review or fix has run on this ticket yet");
+  }
+  const step = STEP_NAME[stuck.command] ?? stuck.command;
+  if (command.name === "answer") {
+    // A `review` run doesn't ask questions, so a `question` outcome on one isn't something to answer.
+    if (stuck.outcome !== "question" || stuck.command === "review") return say(NO_QUESTION);
+    if (!command.hasText) return say(EMPTY_ANSWER);
+  } else if (!RETRYABLE_OUTCOMES.has(stuck.outcome)) {
+    return say(`there is nothing to retry: the latest ${step} run finished`);
+  }
+
+  // A restarted run starts from the beginning, so it is handed every answer so far, not only this one.
+  const answers = stuck.command === "review" ? [] : answerIds(stuck, command.name === "answer" ? comment.id : undefined, state, runs, config);
+  const base = {
+    issue: state.issue,
+    retryCommentId: comment.id,
+    ...(answers.length === 0 ? {} : { answerCommentIds: answers }),
+  };
+  const by = command.name === "answer" ? "an /answer" : "a /retry";
+  switch (stuck.command) {
+    case "pickup":
+      return restartPickup(base, by, say, stuck, state, runs, config);
+    case "build":
+      return restartBuild(base, by, say, state, runs, config);
+    case "review":
+      return restartReview(base, by, say, state, runs, config);
+    case "fix":
+      return restartFix(base, by, say, state, runs, config);
+    default:
+      return ignore("this run doesn't lead to a next step");
+  }
+}
+
+/** The `/answer` comments a restarted run is to read: the stuck run's, plus this one, that still stand as a person's. */
+function answerIds(
+  stuck: RunRecord,
+  added: number | undefined,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): number[] {
+  const launcher = postedByLauncher(runs);
+  const ids = new Set([...(stuck.answerCommentIds ?? []), ...(added === undefined ? [] : [added])]);
+  return [...ids].filter((id) => {
+    const found = commentById(state, id);
+    const parsed = found === undefined ? undefined : parseCommand(found.body);
+    return found !== undefined && isHumanCommand(found, launcher, config) && parsed?.name === "answer" && parsed.hasText;
+  });
+}
+
+type Say = (reason: string) => Decision;
+type RestartBase = { issue: number; retryCommentId: number; answerCommentIds?: number[] };
+
+function restartPickup(
+  base: RestartBase,
+  by: string,
+  say: Say,
+  stuck: RunRecord,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  // A `/stop` counts only if it came after the run being restarted was decided. One from before a relabel doesn't: adding
+  // the label again is how a stopped ticket is restarted (ADR 0010). A record from before `seenCommentId` existed falls
+  // back to the latest plan; a comment that is gone makes every `/stop` count.
+  const after =
+    stuck.seenCommentId === undefined
+      ? (latestPlan(state, runs)?.index ?? -1)
+      : state.comments.findIndex((comment) => comment.id === stuck.seenCommentId);
+  const halted = haltReason(state, runs, config, after);
+  if (halted !== undefined) return ignore(halted);
+  if (state.pr?.open) return say("a PR is already open for this ticket, so it isn't planned again");
+  const rounds = planRounds(runs);
+  const max = config.limits.maxPlanRounds;
+  if (rounds >= max) return say(`${rounds} plan rounds are used (limit ${max}), so this ticket stays with you`);
+  return { action: "pickup", reason: `${by} restarts the plan step`, ...base };
+}
+
+/** An approval the build can carry: the original `/approve` comment or 👍, which the merge gate reads (ADR 0010). */
+type Approval = { triggerCommentId: number } | { triggerReactionId: number };
+
+/**
+ * The approval of `plan` that still stands, for a restarted build to carry. First the one a build of this plan ran on,
+ * newest first: a 👍 stands as recorded (ADR 0010 amendment); a `/approve` must still be a person's, for this plan. A
+ * build that was cut short or never started recorded none, so then a `/approve` after the plan, or an allowlisted 👍 on
+ * it, is looked for as a first build would.
+ */
+function standingApproval(
+  plan: { id: string; index: number },
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Approval | undefined {
+  const launcher = postedByLauncher(runs);
+  const approves = (found: Comment | undefined): found is Comment => {
+    const parsed = found === undefined ? undefined : parseCommand(found.body);
+    return (
+      found !== undefined &&
+      isHumanCommand(found, launcher, config) &&
+      parsed?.name === "approve" &&
+      (parsed.planId === undefined || parsed.planId === plan.id)
+    );
+  };
+  for (const build of runs.filter((run) => run.command === "build" && run.planId === plan.id).reverse()) {
+    if (build.triggerReactionId !== undefined) return { triggerReactionId: build.triggerReactionId };
+    const recorded = state.comments.find((candidate) => candidate.id === build.triggerCommentId);
+    if (build.triggerCommentId !== undefined && approves(recorded)) return { triggerCommentId: build.triggerCommentId };
+  }
+  const standing = state.comments.slice(plan.index + 1).find((later) => approves(later));
+  if (standing !== undefined) return { triggerCommentId: standing.id };
+  const thumbs = state.comments[plan.index]?.reactions?.find((reaction) => reaction.content === "+1" && isAllowlisted(config, reaction.userId));
+  return thumbs === undefined ? undefined : { triggerReactionId: thumbs.id };
+}
+
+function restartBuild(
+  base: RestartBase,
+  by: string,
+  say: Say,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  const plan = latestPlan(state, runs);
+  if (plan === undefined) return say("there is no plan from a launcher run to build");
+  const halted = haltReason(state, runs, config, plan.index);
+  if (halted !== undefined) return ignore(halted);
+  if (state.pr?.open) return say("a PR is already open for this ticket, so it isn't built again");
+  const stuck = runs.filter((run) => run.command === "build").at(-1);
+  if (stuck?.planId !== plan.id) return say(`the build ran on an older plan than the latest one, ${plan.id}, so this build can't be restarted`);
+  const approval = standingApproval(plan, state, runs, config);
+  if (approval === undefined) {
+    return say(`plan ${plan.id} has no approval that still stands, so it isn't built. Comment /approve on it, or give it a 👍`);
+  }
+  const decision = approveLatestPlan(plan, state, runs, config, approval);
+  if (decision.action !== "build") return decision;
+  return { ...decision, reason: `${by} restarts the build of plan ${plan.id}`, ...base };
+}
+
+function restartReview(
+  base: RestartBase,
+  by: string,
+  say: Say,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return say("there is no open PR to review");
+  if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
+    return say("the current head was already reviewed");
+  }
+  const rounds = trustedVerdicts(pr, runs, config).length;
+  const max = config.limits.maxPrRounds;
+  if (rounds >= max) return say(`${rounds} agent reviews are used (limit ${max}), so this PR stays with you`);
+  return { action: "review", reason: `${by} restarts the review`, pr: pr.number, sha: pr.headSha, ...base };
+}
+
+/**
+ * Skips the one check `onVerdict` makes for an automatic event, "this head was already fixed", which is what stops a
+ * repeated event from starting a second `fix`. A person's `/retry` is a new comment, so it is let through.
+ */
+function restartFix(
+  base: RestartBase,
+  by: string,
+  say: Say,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return say("there is no open PR to fix");
+  if (latestVerdict(pr, runs, config)?.value !== "changes") {
+    return say("the latest review of the current head doesn't ask for changes, so there is nothing to fix");
+  }
+  return { action: "fix", reason: `${by} restarts the fix`, pr: pr.number, sha: pr.headSha, ...base };
 }
 
 /**
@@ -392,26 +645,19 @@ function onRunFinished(
   config: DecideConfig,
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
-  if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
+  if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs);
   // A `review` run doesn't ask questions, so it keeps the path below.
-  if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs, config);
+  if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs);
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
   return unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
 }
 
-/** How to start each step again by hand. There is no `/retry` yet, so a review or fix restarts with a push. */
-function restartHint(command: RunCommand, config: DecideConfig): string | undefined {
-  switch (command) {
-    case "pickup":
-      return `remove and re-add the \`${config.triggerLabel}\` label`;
-    case "build":
-      return "remove and re-add your 👍 on the plan, or comment `/approve`";
-    case "review":
-    case "fix":
-      return "push a commit to the PR, which starts a new review";
-    default:
-      return undefined;
-  }
+/**
+ * How to start each step again: the same comment for every one (#63). The old ways (the label, the 👍, a push) still work,
+ * but they are no longer the ones to point a person at.
+ */
+function restartHint(command: RunCommand): string | undefined {
+  return STEP_NAME[command] === undefined ? undefined : "comment `/retry` on this ticket or its PR";
 }
 
 const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: "build", review: "review", fix: "fix" };
@@ -423,8 +669,8 @@ const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: 
  * reaches here, only the `usageLimit` flag that picks one extra sentence. It starts no step, so `/stop` doesn't matter.
  * `cancelled` isn't handled here: that is a person stopping the launcher.
  */
-function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
-  const hint = restartHint(event.command, config);
+function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunRecord[]): Decision {
+  const hint = restartHint(event.command);
   const step = STEP_NAME[event.command];
   if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
   if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
@@ -450,8 +696,8 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
  * If there is one, the person has been told. If not, hand back once per run, on the issue, in fixed words: the run's own
  * text is untrusted and never copied. It starts no step, so `/stop` doesn't matter.
  */
-function onQuestion(event: RunFinished, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
-  const hint = restartHint(event.command, config);
+function onQuestion(event: RunFinished, state: TicketState, runs: readonly RunRecord[]): Decision {
+  const hint = restartHint(event.command);
   const step = STEP_NAME[event.command];
   if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
   const posted = new Set(event.commentIds ?? []);

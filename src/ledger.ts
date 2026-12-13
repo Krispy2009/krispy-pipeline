@@ -30,10 +30,14 @@ const runRecordSchema = z.strictObject({
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
   // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
-  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready", "remind"]),
+  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready", "remind", "reply"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),
+  // #63. An older launcher refuses a ledger that holds any of these three (the file schema is strict).
+  retryCommentId: id.optional(),
+  answerCommentIds: z.array(id).optional(),
+  seenCommentId: id.optional(),
   commentIds: z.array(id),
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),

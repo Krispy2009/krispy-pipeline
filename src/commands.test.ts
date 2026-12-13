@@ -12,9 +12,14 @@ describe("parseCommand", () => {
     ["/approve\r\nthanks", { name: "approve" }],
     ["/changes", { name: "changes" }],
     ["/changes please split step 3", { name: "changes" }],
-    ["/answer use the second option", { name: "answer" }],
+    ["/answer use the second option", { name: "answer", hasText: true }],
+    ["/answer\nuse the second option", { name: "answer", hasText: true }],
+    ["/answer\r\n\r\n  option B  ", { name: "answer", hasText: true }],
+    ["/answer", { name: "answer", hasText: false }],
+    ["/answer   \n\n  \n", { name: "answer", hasText: false }],
     ["/stop", { name: "stop" }],
     ["/retry", { name: "retry" }],
+    ["/retry please", { name: "retry" }],
   ])("reads %j", (body, expected) => {
     expect(parseCommand(body)).toEqual(expected);
   });

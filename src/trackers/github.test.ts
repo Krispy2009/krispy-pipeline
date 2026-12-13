@@ -142,6 +142,47 @@ describe("GitHubTracker.read", () => {
       checks: "green",
       reviews: [{ id: 600, authorId: HUMAN, commitId: SHA_A, body: "ok" }],
       unresolvedThreads: 0,
+      comments: [],
+    });
+  });
+
+  describe("the PR's conversation (#63)", () => {
+    it("reads its comments by numeric author ID, oldest first, apart from the issue's", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+      repo.comments.push(
+        ghComment(21, REPO, 30, 2002, "later on the PR", AT),
+        ghComment(20, REPO, 30, HUMAN, "/retry", AT),
+        ghComment(10, REPO, 7, HUMAN, "on the issue", AT),
+        ghComment(22, REPO, 31, HUMAN, "on another PR", AT),
+      );
+      const state = await tracker.read(REPO, 7);
+      expect(state.pr?.comments).toEqual([
+        { id: 20, authorId: HUMAN, body: "/retry" },
+        { id: 21, authorId: 2002, body: "later on the PR" },
+      ]);
+      expect(state.comments).toEqual([{ id: 10, authorId: HUMAN, body: "on the issue" }]);
+    });
+
+    it("takes authorship from the numeric ID, never from the login, and drops a deleted user's comment", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+      const spoof = ghComment(20, REPO, 30, 999, "/retry", AT);
+      spoof.user = { id: 999, login: "user1001" };
+      const ghost = ghComment(21, REPO, 30, HUMAN, "/retry", AT);
+      ghost.user = null;
+      repo.comments.push(spoof, ghost);
+      expect((await tracker.read(REPO, 7)).pr?.comments).toEqual([{ id: 20, authorId: 999, body: "/retry" }]);
+    });
+
+    it("reads more than one page", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+      for (let i = 1; i <= 130; i++) repo.comments.push(ghComment(i, REPO, 30, HUMAN, `c${i}`, AT));
+      expect((await tracker.read(REPO, 7)).pr?.comments).toHaveLength(130);
     });
   });
 
@@ -271,6 +312,50 @@ describe("GitHubTracker.ticketFor", () => {
       createdAt: AT,
     };
     expect(await tracker.ticketFor(REPO, event)).toBe(7);
+  });
+
+  describe("a comment event (#63)", () => {
+    const commentOn = (issue: number): LauncherEvent => ({
+      type: "comment",
+      repo: REPO,
+      id: `comment:10:${AT}`,
+      issue,
+      commentId: 10,
+      authorId: HUMAN,
+      body: "/retry",
+      updatedAt: AT,
+    });
+
+    it("on an issue is that ticket", async () => {
+      const { tracker } = setup();
+      expect(await tracker.ticketFor(REPO, commentOn(7))).toBe(7);
+    });
+
+    it("on an open pipeline PR is the issue its head branch names", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
+      expect(await tracker.ticketFor(REPO, commentOn(30))).toBe(7);
+    });
+
+    it("on a PR that isn't a pipeline PR is its own number, as before", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).pulls.push(ghPull(40, REPO, "feature/other", SHA_A));
+      expect(await tracker.ticketFor(REPO, commentOn(40))).toBe(40);
+    });
+
+    it("on a fork's PR that names a krispy/… branch is not mapped to that issue", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).pulls.push(ghPull(50, "evil/widgets", "krispy/7-widgets", SHA_A));
+      expect(await tracker.ticketFor(REPO, commentOn(50))).toBe(50);
+    });
+
+    it("on a PR that is no longer open is its own number", async () => {
+      const { github, tracker } = setup();
+      const closed = ghPull(30, REPO, "krispy/7-widgets", SHA_A) as { state: string };
+      closed.state = "closed";
+      github.repo(REPO).pulls.push(closed);
+      expect(await tracker.ticketFor(REPO, commentOn(30))).toBe(30);
+    });
   });
 
   it("maps a PR head event through the PR's branch", async () => {

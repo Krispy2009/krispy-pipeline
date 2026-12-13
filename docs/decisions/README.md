@@ -8,7 +8,7 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 |---|---|---|
 | [0001](0001-polling-first.md) | Poll GitHub; no inbound connections | Superseded by 0008 |
 | [0002](0002-public-engine-private-config.md) | Public engine, private config | Accepted, amended by 0008 |
-| [0003](0003-trust-by-identity.md) | Trust by numeric identity, never by text | Accepted, amended by 0008 and 0010; amended 2026-11-29 (ledger trust for verdicts) |
+| [0003](0003-trust-by-identity.md) | Trust by numeric identity, never by text | Accepted, amended by 0008 and 0010; amended 2026-11-29 (ledger trust for verdicts); amended 2026-12-13 (`/retry` and `/answer`) |
 | [0004](0004-ticket-is-the-contract.md) | The issue body is the contract | Accepted, amended 2026-12-13 (a section for people comes first) |
 | [0005](0005-human-merges.md) | A human merges, always | Superseded by 0007 |
 | [0006](0006-ci-without-secrets.md) | CI on GitHub Actions, without secrets | Accepted |

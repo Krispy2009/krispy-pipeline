@@ -3,7 +3,7 @@ import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import { createLauncher, type Launcher } from "./launcher.js";
 import { createLogger } from "./log.js";
-import type { RunnerCommand } from "./runner.js";
+import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
 import type { PrState, RunRecord, TicketState } from "./state.js";
 import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
 
@@ -48,6 +48,9 @@ const headEvent = (pr = 30, sha = SHA_A): LauncherEvent => ({
   sha,
   authorId: HUMAN,
 });
+
+/** How every hand-back says to start a step again (#63). */
+const RETRY_HINT = "comment `/retry` on this ticket or its PR";
 
 const BODY = "0123456789ab";
 const ticket = (over: Partial<TicketState> = {}): TicketState => ({
@@ -686,7 +689,7 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(7);
       expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the plan run timed out" : "the plan run failed");
-      expect(r.tracker.comments[0]?.body).toContain("remove and re-add the `agent:build` label");
+      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
       const handback = r.ledger.runs.at(-1);
       expect(handback).toEqual(expect.objectContaining({ command: "handback", outcome: "done", commentIds: [7001] }));
       expect(handback?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:pickup:/);
@@ -694,7 +697,7 @@ describe("launcher", () => {
       expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
     });
 
-    it.each(["failed", "timeout"] as const)("a %s build is handed back on the issue with both ways to restart it", async (outcome) => {
+    it.each(["failed", "timeout"] as const)("a %s build is handed back on the issue, saying to /retry it", async (outcome) => {
       const r = await approvedPlan();
       r.runner.replies.set("build", { outcome });
       await r.sources[0]?.emit(commentEvent(5002, approve.body));
@@ -702,7 +705,7 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(7);
       expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the build run timed out" : "the build run failed");
-      expect(r.tracker.comments[0]?.body).toContain("remove and re-add your 👍 on the plan, or comment `/approve`");
+      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
     });
 
     it("a failed build doesn't count as built: a new /approve on the same plan starts another", async () => {
@@ -719,7 +722,7 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
     });
 
-    it.each(["review", "fix"] as const)("a failed %s is handed back on the PR, not the issue, with a push as the way to restart", async (command) => {
+    it.each(["review", "fix"] as const)("a failed %s is handed back on the PR, not the issue, saying to /retry it", async (command) => {
       const r = await withPr(command === "fix" ? "changes" : "approve");
       r.runner.replies.set(command, { outcome: "failed" });
       if (command === "fix") r.runner.replies.set("review", { commentIds: [6001] });
@@ -728,8 +731,8 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(30);
       expect(r.tracker.comments[0]?.body).toContain(`the ${command} run failed`);
-      expect(r.tracker.comments[0]?.body).toContain("push a commit to the PR");
-      expect(r.tracker.comments[0]?.body).not.toContain("/retry");
+      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
+      expect(r.tracker.comments[0]?.body).not.toContain("push a commit");
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", commentIds: [7001] }));
       expect(r.ledger.runs.at(-1)).not.toHaveProperty("headSha");
       // Nothing else starts: no merge, no second review.
@@ -810,7 +813,7 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.body).toBe(
         "🙋 **Handing this back to you:** the plan run failed. Claude Code hit its usage limit, so wait for it to reset before restarting. " +
-          "To start it again, remove and re-add the `agent:build` label.",
+          `To start it again, ${RETRY_HINT}.`,
       );
     });
 
@@ -909,7 +912,7 @@ describe("launcher", () => {
           number: 7,
           body:
             "🙋 **Handing this back to you:** the build run stopped to ask you something, but its question couldn't be posted. " +
-            "To start it again, remove and re-add your 👍 on the plan, or comment `/approve`.",
+            `To start it again, ${RETRY_HINT}.`,
         },
       ]);
       const handback = handbacks(r).at(-1);
@@ -926,7 +929,7 @@ describe("launcher", () => {
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(7);
       expect(r.tracker.comments[0]?.body).toContain("the plan run stopped to ask you something, but its question couldn't be posted");
-      expect(r.tracker.comments[0]?.body).toContain("remove and re-add the `agent:build` label");
+      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
     });
 
     it("a fix that posted nothing is handed back on the issue, not the PR", async () => {
@@ -950,6 +953,503 @@ describe("launcher", () => {
       await settle(r.launcher);
       expect(handbacks(r)).toHaveLength(1);
       expect(r.tracker.comments).toHaveLength(1);
+    });
+  });
+
+  describe("/retry and /answer (#63)", () => {
+    const STRANGER = 999;
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const cmd = (id: number, body: string, authorId = HUMAN) => ({ id, authorId, body });
+    const ask = { outcome: "question", marker: { kind: "result", value: "question" } } as const;
+    const later = "2026-12-04T11:00:00Z";
+    const pickupRecord = (over: Partial<RunRecord> = {}): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "pickup",
+      outcome: "done",
+      commentIds: [5001],
+      planId: PLAN,
+      bodyHash: BODY,
+      ...over,
+    });
+    const buildRecord = (over: Partial<RunRecord> = {}): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "build",
+      outcome: "failed",
+      commentIds: [],
+      planId: PLAN,
+      triggerCommentId: 5002,
+      ...over,
+    });
+    const reviewRecord = (over: Partial<RunRecord> = {}): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "review",
+      outcome: "done",
+      commentIds: [6001],
+      headSha: SHA_A,
+      ...over,
+    });
+    const fixRecord = (over: Partial<RunRecord> = {}): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "fix",
+      outcome: "failed",
+      commentIds: [],
+      headSha: SHA_A,
+      ...over,
+    });
+    const failedPickup = (over: Partial<RunRecord> = {}): RunRecord => pickupRecord({ outcome: "failed", commentIds: [], ...over });
+    const lastOf = (r: Rig, command: RunRecord["command"]): RunRecord | undefined => r.ledger.runs.filter((run) => run.command === command).at(-1);
+    /** A ticket whose latest pickup failed, with `comments` on the issue. */
+    const stuckPickup = async (comments: { id: number; authorId: number; body: string }[]): Promise<Rig> => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments }));
+      r.ledger.runs.push(failedPickup());
+      return r;
+    };
+    /** An open PR asking for changes, with a failed fix on its head. `conversation` is the PR's own comments. */
+    const stuckFix = async (conversation: { id: number; authorId: number; body: string }[], issueComments = [planComment, approve]): Promise<Rig> => {
+      const r = await rig();
+      r.tracker.prIssues.set(30, 7);
+      r.tracker.states.set(
+        7,
+        ticket({ comments: issueComments, pr: prState({ reviews: [verdictReview(6001, "changes")], comments: conversation }) }),
+      );
+      r.ledger.runs.push(pickupRecord(), buildRecord({ outcome: "done" }), reviewRecord(), fixRecord());
+      return r;
+    };
+
+    it("/retry after a failed pickup starts the pickup again, and the record names the /retry comment", async () => {
+      const r = await stuckPickup([cmd(6100, "/retry")]);
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.runner.requests[0]).not.toHaveProperty("answerCommentIds");
+      expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ retryCommentId: 6100, seenCommentId: 6100 }));
+      expect(lastOf(r, "pickup")).not.toHaveProperty("triggerCommentId");
+    });
+
+    it("a /retry that already started a step starts nothing when the comment is edited", async () => {
+      const r = await stuckPickup([cmd(6100, "/retry")]);
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      r.ledger.runs.push(failedPickup({ finishedAt: later }));
+      await r.sources[0]?.emit(commentEvent(6100, "/retry please", later));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+    });
+
+    it("a /retry whose run was cut short isn't used up, so the same comment starts it again", async () => {
+      const r = await stuckPickup([cmd(6100, "/retry")]);
+      r.runner.replies.set("pickup", { outcome: "cancelled" });
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      expect(lastOf(r, "pickup")).not.toHaveProperty("retryCommentId");
+      r.runner.replies.delete("pickup");
+      await r.sources[0]?.emit(commentEvent(6100, "/retry", later));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+      expect(lastOf(r, "pickup")).toHaveProperty("retryCommentId", 6100);
+    });
+
+    it("a restarted build keeps the original /approve on its record, and the /retry in its own field", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, cmd(6100, "/retry")] }));
+      r.ledger.runs.push(pickupRecord(), buildRecord());
+      r.runner.replies.set("build", { marker: { kind: "result", value: "pr", pr: 30 } });
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      expect(lastOf(r, "build")).toEqual(
+        expect.objectContaining({ outcome: "done", planId: PLAN, triggerCommentId: 5002, retryCommentId: 6100 }),
+      );
+    });
+
+    it("/answer starts the step again with the comment's ID in the request and in the prompt, never its text", async () => {
+      const r = await stuckPickup([cmd(6100, "/answer SECRET-TEXT-42 go with option B")]);
+      r.ledger.runs.push(failedPickup({ outcome: "question" }));
+      await r.sources[0]?.emit(commentEvent(6100, "ignored payload text"));
+      await settle(r.launcher);
+      const request = r.runner.requests[0];
+      expect(request).toEqual(expect.objectContaining({ command: "pickup", answerCommentIds: [6100] }));
+      expect(JSON.stringify(request)).not.toContain("SECRET");
+      expect(promptFor(request as RunRequest)).toBe("/pickup 7 answers=6100");
+      expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ retryCommentId: 6100, answerCommentIds: [6100] }));
+      expect(JSON.stringify(r.ledger.runs)).not.toContain("SECRET");
+    });
+
+    it("answers add up: a second /answer is handed the first too, oldest first", async () => {
+      const r = await stuckPickup([cmd(6100, "/answer first")]);
+      r.ledger.runs.push(failedPickup({ outcome: "question" }));
+      r.runner.replies.set("pickup", { ...ask, commentIds: [] });
+      await r.sources[0]?.emit(commentEvent(6100, "/answer first"));
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer first"), cmd(6101, "/answer second")] }));
+      await r.sources[0]?.emit(commentEvent(6101, "/answer second", later));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.answerCommentIds)).toEqual([[6100], [6100, 6101]]);
+    });
+
+    it("a review is never given an answer to read", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, cmd(6100, "/retry")], pr: prState() }));
+      r.ledger.runs.push(pickupRecord(), buildRecord({ outcome: "done" }), reviewRecord({ outcome: "failed", commentIds: [] }));
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
+      expect(r.runner.requests[0]).not.toHaveProperty("answerCommentIds");
+    });
+
+    describe("typed on the PR's conversation", () => {
+      it("/retry starts the fix, found through the PR's number", async () => {
+        const r = await stuckFix([cmd(6100, "/retry")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([
+          expect.objectContaining({ command: "fix", ticket: 7, pr: 30, branch: { kind: "existing", name: HEAD_REF } }),
+        ]);
+        expect(lastOf(r, "fix")).toEqual(expect.objectContaining({ outcome: "done", retryCommentId: 6100, headSha: SHA_A }));
+      });
+
+      it("/answer starts the fix with the comment's ID", async () => {
+        const r = await stuckFix([cmd(6100, "/answer defer the nit")]);
+        r.ledger.runs.push(fixRecord({ outcome: "question" }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer defer the nit", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests[0]).toEqual(expect.objectContaining({ command: "fix", answerCommentIds: [6100] }));
+        expect(promptFor(r.runner.requests[0] as RunRequest)).toBe("/fix-review 30 answers=6100");
+      });
+
+      it("the same /retry typed on the issue starts the same fix", async () => {
+        const r = await stuckFix([], [planComment, approve, cmd(6100, "/retry")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+      });
+
+      it("a reply to a command typed on the PR is posted on the PR", async () => {
+        const r = await stuckFix([cmd(6100, "/retry")]);
+        r.ledger.runs.push(fixRecord({ outcome: "done" }));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.number).toBe(30);
+        expect(r.tracker.comments[0]?.body).toBe("💬 there is nothing to retry: the latest fix run finished.");
+      });
+
+      it("a /stop typed on the PR doesn't stop the ticket", async () => {
+        const r = await stuckFix([cmd(6090, "/stop"), cmd(6100, "/retry")]);
+        await r.sources[0]?.emit(commentEvent(6090, "/stop", AT, 30));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", later, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+      });
+
+      it("a comment from an ID that isn't allowlisted starts nothing", async () => {
+        const r = await stuckFix([cmd(6100, "/retry", STRANGER)]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+    });
+
+    describe("a command that starts nothing gets one reply, in fixed words", () => {
+      it("/retry with nothing stuck → a reply on the issue, recorded against the comment", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/retry")] }));
+        r.ledger.runs.push(pickupRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([{ number: 7, body: "💬 there is nothing to retry: the latest plan run finished." }]);
+        expect(lastOf(r, "reply")).toEqual(expect.objectContaining({ outcome: "done", commentIds: [7001], retryCommentId: 6100 }));
+        expect(lastOf(r, "handback")).toBeUndefined();
+      });
+
+      it("an edit to the command, and the same event again, get no second reply", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/retry")] }));
+        r.ledger.runs.push(pickupRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry now", later));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toHaveLength(1);
+      });
+
+      it("a reply isn't taken for a command, even though it carries the human's ID", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/retry")] }));
+        r.ledger.runs.push(pickupRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/retry"), cmd(7001, "💬 there is nothing to retry: the latest plan run finished.")] }));
+        await r.sources[0]?.emit(commentEvent(7001, "x", later));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+      });
+
+      it("/answer with no open question → a reply, no run", async () => {
+        const r = await stuckPickup([cmd(6100, "/answer B")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/answer B"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([
+          { number: 7, body: "💬 there is no open question: the latest run on this ticket didn't stop to ask anything." },
+        ]);
+      });
+
+      it("an empty /answer → a reply asking for the text in a new comment, no run", async () => {
+        const r = await stuckPickup([cmd(6100, "/answer")]);
+        r.ledger.runs.push(failedPickup({ outcome: "question" }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.body).toContain("has no text");
+        expect(r.tracker.comments[0]?.body).toContain("in a new comment");
+      });
+
+      it("a build when a PR is already open → a reply saying so, no run", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, approve, cmd(6100, "/retry")], pr: prState() }));
+        r.ledger.runs.push(pickupRecord(), buildRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([{ number: 7, body: "💬 a PR is already open for this ticket, so it isn't built again." }]);
+      });
+
+      it("a failed post of the reply is recorded nowhere, and posted when the event comes again", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/retry")] }));
+        r.ledger.runs.push(pickupRecord());
+        const post = r.tracker.comment.bind(r.tracker);
+        let failures = 1;
+        r.tracker.comment = async (...args) => {
+          if (failures-- > 0) throw new Error("GitHub is down");
+          return post(...args);
+        };
+        await expect(r.sources[0]?.emit(commentEvent(6100, "/retry"))).rejects.toThrow("GitHub is down");
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toEqual([]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toHaveLength(1);
+      });
+    });
+
+    describe("every guard still holds for a restarted step", () => {
+      it.each([
+        ["an ID that isn't allowlisted", cmd(6100, "/retry", STRANGER), []],
+        ["a comment a launcher run posted", cmd(6100, "/retry"), [{ ...failedPickup(), commentIds: [6100] }]],
+      ])("%s starts nothing", async (_name, comment, extra) => {
+        const r = await stuckPickup([comment]);
+        r.ledger.runs.push(...extra);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("a closed issue starts nothing", async () => {
+        const r = await stuckPickup([cmd(6100, "/retry")]);
+        r.tracker.states.set(7, ticket({ open: false, comments: [cmd(6100, "/retry")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("a stopped ticket starts nothing and gets no reply", async () => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, approve, cmd(6050, "/stop"), cmd(6100, "/retry")] }));
+        r.ledger.runs.push(pickupRecord(), buildRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("a ticket without its trigger label starts nothing and gets no reply", async () => {
+        const r = await stuckPickup([cmd(6100, "/retry")]);
+        r.tracker.states.set(7, ticket({ labels: [], comments: [cmd(6100, "/retry")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("the plan-round cap holds: a reply, no pickup", async () => {
+        const r = await stuckPickup([cmd(6100, "/retry")]);
+        r.ledger.runs.unshift(pickupRecord({ planId: "p7-202612040001" }), pickupRecord({ planId: "p7-202612040002" }), pickupRecord());
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments[0]?.body).toContain("3 plan rounds are used (limit 3)");
+      });
+
+      it("the review cap holds: a reply, no review", async () => {
+        const r = await rig();
+        const verdicts = [6001, 6002, 6003].map((id, n) => verdictReview(id, "changes", `${"abc"[n]}`.repeat(40)));
+        r.tracker.states.set(
+          7,
+          ticket({ comments: [planComment, approve, cmd(6100, "/retry")], pr: prState({ headSha: "c".repeat(40), reviews: verdicts }) }),
+        );
+        r.ledger.runs.push(
+          pickupRecord(),
+          buildRecord({ outcome: "done" }),
+          ...[6001, 6002, 6003].map((id, n) => reviewRecord({ commentIds: [id], headSha: `${"abc"[n]}`.repeat(40), outcome: n === 2 ? "failed" : "done" })),
+        );
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments[0]?.body).toContain("3 agent reviews are used (limit 3)");
+      });
+
+      it("a fix is retried on a head that already has a failed fix, and a repeated event alone starts nothing", async () => {
+        const r = await stuckFix([cmd(6100, "/retry")]);
+        // No /retry: the doorbells for this head find the failed fix and start nothing.
+        await r.sources[0]?.emit(headEvent(30, SHA_A));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+      });
+    });
+
+    describe("while a step is running on the ticket", () => {
+      /** A pickup that waits for `release()`, then answers with `after`. */
+      const blockedPickup = (r: Rig, after: { outcome: "question" | "done" | "failed" } & Partial<RunResult>) => {
+        const started = gate();
+        const release = gate();
+        let calls = 0;
+        r.runner.replies.set("pickup", async () => {
+          if (calls++ > 0) return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+          started.open();
+          await release.promise;
+          return { marker: null, sessionId: null, commentIds: [], durationMs: 1, ...after };
+        });
+        return { started, release };
+      };
+
+      it("a /retry is dropped, and starts nothing when the step ends", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { outcome: "failed" });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/retry")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+        expect(r.logs.some((line) => line.includes("a /retry while a step is running"))).toBe(true);
+      });
+
+      it("an /answer is held, and decided again once the step is recorded", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { ...ask });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer go with B")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer go with B"));
+        expect(r.runner.requests).toHaveLength(1);
+        expect(r.logs.some((line) => line.includes("holding the /answer"))).toBe(true);
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => [q.command, q.answerCommentIds])).toEqual([
+          ["pickup", undefined],
+          ["pickup", [6100]],
+        ]);
+      });
+
+      it("an /answer the running step posted itself is told apart once it is recorded, and starts nothing", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { ...ask, commentIds: [6100] });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        // In BYO-token mode the run's own question carries the human's ID.
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer sounds like a command but the run wrote it")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "x"));
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      });
+
+      it("a held /answer is dropped, loudly, when the step's record can't be written", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { ...ask });
+        r.ledger.append = async () => {
+          throw new Error("disk full");
+        };
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer B")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer B"));
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests).toHaveLength(1);
+        expect(r.logs.some((line) => line.includes("the /answer comments held for it are dropped"))).toBe(true);
+      });
+
+      it("two held /answer comments start the step once; the second is decided against the restarted step's record", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { ...ask });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        const comments = [cmd(6100, "/answer go with B"), cmd(6101, "/answer no, go with C")];
+        r.tracker.states.set(7, ticket({ comments }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer go with B"));
+        await r.sources[0]?.emit(commentEvent(6101, "/answer no, go with C", later));
+        release.open();
+        await settle(r.launcher);
+        // One restart, which reads the first answer. The second finds that restart done, so it gets a reply, not a run.
+        expect(r.runner.requests.map((q) => [q.command, q.answerCommentIds])).toEqual([
+          ["pickup", undefined],
+          ["pickup", [6100]],
+        ]);
+        const replies = r.tracker.comments.filter((c) => c.body.startsWith("💬"));
+        expect(replies.map((c) => c.body)).toEqual(["💬 there is no open question: the latest run on this ticket didn't stop to ask anything."]);
+      });
+
+      it("the plan-round cap holds for two held /answer comments: at most one more pickup", async () => {
+        const r = await rig();
+        r.ledger.runs.push(pickupRecord({ planId: "p7-202612040001" }), pickupRecord({ planId: "p7-202612040002" }));
+        const { started, release } = blockedPickup(r, { ...ask });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer A"), cmd(6101, "/answer B")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer A"));
+        await r.sources[0]?.emit(commentEvent(6101, "/answer B", later));
+        release.open();
+        await settle(r.launcher);
+        // The pickup that asked plus at most one restart: never a second restart from the same round count.
+        expect(r.runner.requests.filter((q) => q.command === "pickup").length).toBeLessThanOrEqual(2);
+        expect(r.ledger.runs.filter((run) => run.command === "pickup" && run.outcome === "done").length).toBeLessThanOrEqual(3);
+      });
+
+      it("another ticket's step doesn't hold a command", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { outcome: "failed" });
+        r.tracker.states.set(8, ticket({ issue: 8, comments: [cmd(6100, "/retry")] }));
+        r.ledger.runs.push({ ...failedPickup(), issue: 8 });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        await r.sources[0]?.emit(commentEvent(6100, "/retry", AT, 8));
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => [q.command, q.ticket])).toEqual([
+          ["pickup", 7],
+          ["pickup", 8],
+        ]);
+      });
     });
   });
 

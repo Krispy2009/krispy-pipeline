@@ -142,10 +142,15 @@ export class GitHubTracker implements Tracker {
   async ticketFor(repo: string, event: LauncherEvent): Promise<number | undefined> {
     switch (event.type) {
       case "labelled":
-      case "comment":
       case "issue-edited":
       case "reaction":
         return event.issue;
+      case "comment": {
+        // A comment on a PR's conversation carries the PR's own number (#63). On an open pipeline PR of this repo it
+        // belongs to the issue the head branch names; on anything else the number is the ticket, as it always was.
+        const pull = (await this.#pulls(repo)).find((candidate) => candidate.number === event.issue && isPipelinePull(candidate, repo));
+        return pull === undefined ? event.issue : issueOfBranch(pull.head.ref);
+      }
       case "pr-head-changed": {
         const { data } = await this.#client.get(`/repos/${repo}/pulls/${event.pr}`, pullSchema);
         return isPipelinePull(data, repo) ? issueOfBranch(data.head.ref) : undefined;
@@ -252,6 +257,9 @@ export class GitHubTracker implements Tracker {
 
   async #prState(repo: string, pull: Pull): Promise<PrState> {
     const reviews = await this.#all(`/repos/${repo}/pulls/${pull.number}/reviews`, reviewSchema);
+    // The PR's conversation: where a `/retry` or `/answer` typed on the PR is read from (#63). A PR's conversation
+    // comments are issue comments under the PR's own number. A deleted user leaves no ID, so no authority.
+    const conversation = await this.#all(`/repos/${repo}/issues/${pull.number}/comments`, commentSchema);
     return {
       number: pull.number,
       open: pull.state === "open",
@@ -259,6 +267,9 @@ export class GitHubTracker implements Tracker {
       headRef: pull.head.ref,
       checks: await this.#checks(repo, pull.head.sha),
       unresolvedThreads: await this.#unresolvedThreads(repo, pull.number),
+      comments: conversation.flatMap((comment): CommentState[] =>
+        comment.user === null ? [] : [{ id: comment.id, authorId: comment.user.id, body: comment.body ?? "" }],
+      ),
       reviews: reviews.flatMap((review): ReviewState[] =>
         review.user === null || review.commit_id === null
           ? []

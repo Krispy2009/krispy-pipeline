@@ -30,6 +30,17 @@ export interface RunRequest {
   branch: RunBranch;
   /** A Claude session to continue, found with `sessionToResume`. */
   resumeSessionId?: string;
+  /**
+   * The `/answer` comments the run is to read, oldest first (#63). Only IDs: the prompt names the comments and the agent
+   * reads them from GitHub, so no text a person wrote is ever copied into a prompt. `decide()` has already checked who
+   * wrote each one. Never set for `review`.
+   */
+  answerCommentIds?: readonly number[];
+}
+
+/** True when `ids` is a list of positive integers, the only thing a prompt may carry about an answer. */
+export function areCommentIds(ids: readonly unknown[]): ids is number[] {
+  return ids.every((id) => typeof id === "number" && Number.isSafeInteger(id) && id > 0);
 }
 
 export const RunOutcomeSchema = z.enum(["done", "question", "failed", "timeout", "cancelled"]);
@@ -79,18 +90,27 @@ type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 const outcomesMatch: Same<RunOutcome, z.output<typeof RunOutcomeSchema>> = true;
 void outcomesMatch;
 
-/** The slash command (`claude/commands/`) and argument a request runs. */
-export function promptFor(request: Pick<RunRequest, "command" | "ticket" | "pr">): string {
+/**
+ * The slash command (`claude/commands/`) and argument a request runs. A restarted step that has answers to read gets
+ * them as a last word, `answers=501,502`: the first word stays the number the command works on (#63).
+ */
+export function promptFor(request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds">): string {
   switch (request.command) {
     case "pickup":
-      return `/pickup ${request.ticket}`;
+      return `/pickup ${request.ticket}${answersOf(request)}`;
     case "build":
-      return `/build ${request.ticket}`;
+      return `/build ${request.ticket}${answersOf(request)}`;
     case "review":
       return `/review-pr ${requirePr(request)}`;
     case "fix":
-      return `/fix-review ${requirePr(request)}`;
+      return `/fix-review ${requirePr(request)}${answersOf(request)}`;
   }
+}
+
+function answersOf(request: Pick<RunRequest, "command" | "answerCommentIds">): string {
+  const ids = request.answerCommentIds ?? [];
+  if (!areCommentIds(ids)) throw new Error(`${request.command} was given an answer that isn't a comment ID`);
+  return ids.length === 0 ? "" : ` answers=${ids.join(",")}`;
 }
 
 function requirePr(request: Pick<RunRequest, "command" | "pr">): number {

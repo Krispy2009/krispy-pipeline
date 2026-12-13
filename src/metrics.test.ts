@@ -235,6 +235,21 @@ describe("a reminder about a plan the launcher didn't post (#57)", () => {
   });
 });
 
+describe("a reply to a /retry or /answer that started nothing (#63)", () => {
+  it("is no ticket, no run and no outcome, like a reminder", () => {
+    const metrics = overall([run("reply", 1, 0, 1), run("pickup", 2, 0, 5)]);
+    expect(metrics.tickets).toBe(1);
+    expect(metrics.outcomes).not.toHaveProperty("reply");
+    expect(metrics.humanTouch).toEqual({ touched: 0, tickets: 1, rate: 0 });
+  });
+
+  it("doesn't end a human wait early, and changes no number", () => {
+    const ledger = [run("pickup", 1, 0, 60, { outcome: "question" }), run("pickup", 1, 180, 190)];
+    expect(overall([...ledger, run("reply", 1, 70, 71)]).humanWait).toEqual({ n: 1, open: 0, p50Hours: 2, p90Hours: 2, totalHours: 2 });
+    expect(computeStats([...ledger, run("reply", 1, 70, 71)], WINDOW)).toEqual(computeStats(ledger, WINDOW));
+  });
+});
+
 describe("human wait", () => {
   it("a ticket with two questions counts both waits", () => {
     const ledger = [

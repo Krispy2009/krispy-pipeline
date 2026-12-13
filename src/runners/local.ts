@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
-import { promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
+import { areCommentIds, promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import { createWorktree, localBranches, originMatches, originUrl, recordRunBranch, removeWorktree, WorktreeError } from "./worktree.js";
 
@@ -298,6 +298,9 @@ export class LocalRunner implements Runner {
     if (request.resumeSessionId !== undefined && !SESSION_ID.test(request.resumeSessionId)) {
       throw new RunnerConfigError("resumeSessionId isn't a session ID");
     }
+    const answers = request.answerCommentIds ?? [];
+    if (!areCommentIds(answers)) throw new RunnerConfigError("answerCommentIds must be positive integers");
+    if (answers.length > 0 && request.command === "review") throw new RunnerConfigError("a review is never given an answer to read");
   }
 }
 
