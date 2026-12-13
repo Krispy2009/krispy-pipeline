@@ -25,7 +25,7 @@ The issue must:
 - have an `## Acceptance` section with at least one `- [ ]` item
 - have every issue referenced under `## Blockers` (as `#N`) closed. Check each one with `gh issue view N --json state`
 
-If any check fails, post **one** comment with `gh issue comment` that lists exactly what is missing, ending with this line:
+If any check fails, post **one** comment with `gh issue comment` that starts with `⛔ **Blocked: this ticket isn't ready to plan**`, lists exactly what is missing, one `- ❌ ` bullet each, and ends with this line:
 
 ```
 <!-- krispy:result=blocked -->
@@ -48,27 +48,39 @@ Plan ID: `p$ARGUMENTS-<YYYYMMDDHHmm>` (UTC).
 Use this structure:
 
 ```
-## Plan <id>
+## 🗺️ Plan <id>
 
-**What this is about** — 3–5 plain sentences, no jargon or code names: what is missing or broken today, why it matters, and what will be different when this ships. Write it so Kristi can pick the ticket back up cold after a few days away. Don't restate the acceptance list.
+> [!NOTE]
+> **What this is about** — 3–5 plain sentences, no jargon or code names: what is missing or broken today, why it matters, and what will be different when this ships. Write it so Kristi can pick the ticket back up cold after a few days away. Don't restate the acceptance list.
 
-**Acceptance mapping**
+### ✅ Acceptance mapping
+
 | Acceptance item | Step(s) | Verified by |
 |---|---|---|
 (one row per acceptance item, none skipped; "Verified by" = a named test, a check, or a manual step)
 
-**Steps** — numbered, each naming the files it touches.
+### 🪜 Steps
 
-**Tests** — what gets added or changed.
+Numbered. Each starts with a short **bold** action, then names the files it touches.
 
-**Decisions touched / risks**
+### 🧪 Tests
 
-**Questions** — only if needed. If a question blocks the plan, ask it instead of guessing.
+What gets added or changed.
+
+### ⚖️ Decisions touched / risks
+
+One bullet each. Put a risk that could break something or is hard to undo in a `> [!WARNING]` callout.
+
+### ❓ Questions
+
+Only if needed, in a `> [!IMPORTANT]` callout. If a question blocks the plan, ask it instead of guessing.
 
 <!-- krispy:plan id=<id> -->
 ```
 
 If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`.
+
+The callouts are GitHub's coloured boxes: every line in one starts with `> `, with a blank line after it. Keep the final marker line exactly as shown: on its own line, outside any callout, with no emoji. Use the heading emojis above and don't add more in the text.
 
 Style: short and concrete. No filler ("This plan outlines…", "In summary…"), no repeating the same point in two sections. Prefer one specific sentence to three general ones.
 

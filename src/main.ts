@@ -113,7 +113,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
-    log.info(`${signal} received: stopping`);
+    log.info(`${signal} received: stopping`, { mark: "stop" });
     let timer: ReturnType<typeof setTimeout> | undefined;
     const tooLong = new Promise<void>((resolve) => {
       timer = setTimeout(() => {
@@ -135,7 +135,12 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
 
   await launcher.start();
   if (!shuttingDown) {
-    log.info("launcher started", { projects: projects.map((project) => project.id), sources: config.sources, runner: config.runner });
+    log.info("launcher started", {
+      mark: "start",
+      projects: projects.map((project) => project.id),
+      sources: config.sources,
+      runner: config.runner,
+    });
   }
   return launcher;
 }

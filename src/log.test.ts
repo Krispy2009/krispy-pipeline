@@ -34,7 +34,62 @@ describe("redactSecrets", () => {
   });
 });
 
+describe("the terminal format", () => {
+  const ESC = "\u001b";
+  const now = (): Date => new Date(2026, 0, 2, 9, 5, 7);
+
+  it("writes a time, the mark's icon and key=value fields, without printing the mark or absent values", () => {
+    const { out, write } = lines();
+    createLogger({ write, now, format: "terminal", colour: false }).info("run started: build", {
+      mark: "build",
+      repo: "acme/widgets",
+      issue: 7,
+      pr: undefined,
+    });
+    expect(out).toEqual(["09:05:07 🔨 run started: build  repo=acme/widgets issue=7"]);
+  });
+
+  it("colours by mark, and a warning or an error by its level", () => {
+    const { out, write } = lines();
+    const log = createLogger({ write, now, format: "terminal", colour: true });
+    log.info("run finished", { mark: "done" });
+    log.error("lost", { mark: "alarm" });
+    log.warn("refused", { mark: "handback" });
+    expect(out[0]).toContain(`✅ ${ESC}[32mrun finished${ESC}[0m`);
+    expect(out[1]).toContain(`🚨 ${ESC}[31merror: lost${ESC}[0m`);
+    expect(out[2]).toContain(`🙋 ${ESC}[33mwarn: refused${ESC}[0m`);
+  });
+
+  it("masks tokens and strips escape sequences in the message and the fields", () => {
+    const { out, write } = lines();
+    createLogger({ write, now, format: "terminal", colour: false, secrets: ["s3cret-value"] }).warn(`a ${SHAPES[0]}\n${ESC}[31mb`, {
+      detail: `Bearer ${body}`,
+      nested: { token: SHAPES[5] },
+      error: new Error("bad s3cret-value"),
+    });
+    expect(out[0]).not.toContain(body);
+    expect(out[0]).not.toContain("s3cret-value");
+    expect(out[0]).not.toContain("\n");
+    expect(out[0]).not.toContain(ESC);
+    expect(out[0]).toContain("error=bad [redacted]");
+  });
+
+  it("survives a field that can't be serialised", () => {
+    const cyclic: Record<string, unknown> = {};
+    cyclic.self = cyclic;
+    const { out, write } = lines();
+    createLogger({ write, now, format: "terminal", colour: false }).info("x", { cyclic, issue: 7 });
+    expect(out).toEqual(["09:05:07 🔹 x  cyclic=? issue=7"]);
+  });
+});
+
 describe("createLogger", () => {
+  it("leaves the mark and any colour out of the journal format", () => {
+    const { out, write } = lines();
+    createLogger({ write, colour: true }).info("run started", { mark: "build", issue: 7 });
+    expect(out).toEqual(['<6>info: run started {"issue":7}']);
+  });
+
   it("masks a token-shaped string in the message and in fields", () => {
     const { out, write } = lines();
     const log = createLogger({ write });

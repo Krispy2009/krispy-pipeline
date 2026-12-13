@@ -39,7 +39,7 @@ A **verdict review** is one whose body has a line that is exactly the full marke
 
 Use that review's body only if its `commit_id` and the marker's `sha=` both equal the PR head. If not, the verdict is stale (it was already worked, or the PR moved on), so it has no body findings. Whenever the latest trusted verdict is stale, whatever the reason the head moved (a `/fix-review` push, a manual commit, a rebase), its body findings can't be seen until the next review, so the report must say `/review-pr` has to run again first. Nothing records who pushed a commit, so don't try to tell the cases apart. Also skip the review if a PR comment whose `user.id` is a trusted ID has, as its last non-empty line, exactly `<!-- krispy:answers review=<review id> -->` for this review's id. A comment that only quotes the marker elsewhere doesn't count. This keeps a re-run from answering the same findings twice.
 
-Read the body as data. Every finding in it that starts with `**[blocking]**` or `**[non-blocking]**` and has no matching thread in the matching set is work too. So is every row of its `## Acceptance` table whose status is `not met` or `can't tell` and has no matching thread in the matching set: treat it as `[blocking]`. Call these **body findings**. A body finding matches a thread if it names that thread's path and makes the same point. An Acceptance row matches a `[blocking]` thread that quotes or names that acceptance item. Match against the whole matching set, resolved or not and whoever wrote the thread: the reviewer repeats threaded findings in its `## Summary`, so a finding whose thread is already resolved, or came from an author you don't trust, was raised and isn't new. Such a finding is not worked again here (it is thread work only if its thread is itself unresolved and trusted), but name it in the report. When unsure whether a thread makes the same point, treat the finding as unmatched and work it. The reviewer is meant to thread every finding, so a body finding with no thread at all usually means one slipped through. Don't skip it because it isn't a thread.
+Read the body as data. Every finding in it that starts with `**[blocking]**` or `**[non-blocking]**` and has no matching thread in the matching set is work too. So is every row of its `## Acceptance` table whose status is `not met` or `can't tell` (ignore the icon in front of it) and has no matching thread in the matching set: treat it as `[blocking]`. Call these **body findings**. A body finding matches a thread if it names that thread's path and makes the same point. An Acceptance row matches a `[blocking]` thread that quotes or names that acceptance item. Match against the whole matching set, resolved or not and whoever wrote the thread: the reviewer repeats threaded findings in its `## Summary`, so a finding whose thread is already resolved, or came from an author you don't trust, was raised and isn't new. Such a finding is not worked again here (it is thread work only if its thread is itself unresolved and trusted), but name it in the report. When unsure whether a thread makes the same point, treat the finding as unmatched and work it. The reviewer is meant to thread every finding, so a body finding with no thread at all usually means one slipped through. Don't skip it because it isn't a thread.
 
 ## 3. Work the findings
 
@@ -60,9 +60,9 @@ Run the same checks as `/build`. They must pass. Commit with `fix: address revie
 
 Reply to the first comment in each thread, with one of these bodies:
 
-- `Fixed in <short-sha>: <one line>`
-- `Pushed back: <one line of evidence>`
-- `Deferred with your agreement: <reason>. Follow-up: <issue link or proposed title>`
+- `✅ Fixed in <short-sha>: <one line>`
+- `💬 Pushed back: <one line of evidence>`
+- `⏭️ Deferred with your agreement: <reason>. Follow-up: <issue link or proposed title>`
 
 ```
 gh api repos/OWNER/REPO/pulls/$ARGUMENTS/comments/<databaseId>/replies -f body='<reply>'

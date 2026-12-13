@@ -103,8 +103,8 @@ Run the command **exactly as shown and add nothing**: no `--jq`, `-q`, `--templa
 
 - The event is always `COMMENT`. The PR is usually authored by the same GitHub user, and GitHub won't let that user approve or request changes on it.
 - **Every finding is an inline thread**, blocking or not. `/fix-review` works from threads, so a finding that only lives in the body can be missed. That includes every acceptance item marked `not met` or `can't tell`: each needs its own `**[blocking]**` thread.
-- Start every inline comment with `**[blocking]**` or `**[non-blocking]**`, and say what to change.
-- A finding with no natural line (a missing test, a missing file, a PR-wide concern) anchors on the most relevant changed line. Right after the tag, say `Anchored here: <reason>.`
+- Start every inline comment with `**[blocking]** 🔴` or `**[non-blocking]** 🟡`, and say what to change. The tag comes first, exactly as written, because `/fix-review` looks for it.
+- A finding with no natural line (a missing test, a missing file, a PR-wide concern) anchors on the most relevant changed line. Right after the tag and its icon, say `Anchored here: <reason>.`
 - If the API rejects an anchor, re-anchor the finding on another changed line. Only a PR with no changed text lines at all may put findings in the body, under `## Unthreaded findings`, each starting with its tag and path.
 
 The review body:
@@ -118,6 +118,7 @@ The review body:
 <only when step 6 will resolve something; otherwise leave this section out>
 
 ## Summary
+<✅ **Approved** or 🔁 **Changes requested**> · review <1–3> of 3
 <2–4 lines>
 
 ## Unthreaded findings
@@ -125,6 +126,8 @@ The review body:
 
 <!-- krispy:verdict=approve|changes sha=<headRefOid> -->
 ```
+
+In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown, with no emoji: later steps read them.
 
 `## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list and, on `approve`, every other unresolved thread of yours. On `approve` with new `[non-blocking]` threads in this review, add a last line: `and the N [non-blocking] threads in this review, resolved after posting` (their links don't exist until the review is posted). No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
 
