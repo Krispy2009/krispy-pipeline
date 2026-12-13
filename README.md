@@ -42,6 +42,8 @@ Then, in any repo with `gh` authenticated:
 
 Copy `.github/ISSUE_TEMPLATE/agent-task.md` into a repo to give its issues the contract shape.
 
+Every ticket, plan, PR description and review opens with **👀 Read this first**: what is being built and why, in plain words, for the person who approves it. The detail the agents work from sits below it and is the part that counts ([ADR 0004](docs/decisions/0004-ticket-is-the-contract.md)).
+
 ## Run the launcher
 
 The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.

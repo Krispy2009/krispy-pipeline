@@ -107,9 +107,38 @@ Run the command **exactly as shown and add nothing**: no `--jq`, `-q`, `--templa
 - A finding with no natural line (a missing test, a missing file, a PR-wide concern) anchors on the most relevant changed line. Right after the tag and its icon, say `Anchored here: <reason>.`
 - If the API rejects an anchor, re-anchor the finding on another changed line. Only a PR with no changed text lines at all may put findings in the body, under `## Unthreaded findings`, each starting with its tag and path.
 
+The review body opens with a section for a person. The rest is the record that later steps read; don't shorten it because the first section exists.
+
+**Read this first** is for the person who owns this work, not for an agent. They read it on a phone, haven't looked at the code for days, and use it to understand and talk about what is being built.
+
+- **Plain words.** No file names, function names or decision numbers. If a technical idea matters, name it once and explain it in the same sentence.
+- **The big picture.** Say which part of the system this is, what it talks to, and what is different for the people who use it.
+- **Layout, not paragraphs.** Use short bold labels with an emoji, small tables (three columns at most) and short bullets. No paragraph is longer than three sentences.
+- **A diagram when there is a flow, a before and after, or parts that talk to each other.** Draw it as plain text in its own code block, at most 45 characters wide, so it fits a phone.
+- **Match the size of the change.** A small fix gets two or three lines and no diagram. Leave out any label that has nothing to say.
+- **Honest.** Say what could go wrong and what isn't known. Don't sell the work.
+- **Never the only place for something.** A requirement, a risk or a question also goes in the detail below, which wins if the two disagree.
+- **No markers and no `[blocking]` or `[non-blocking]` tags in it.** Later steps read those.
+
+Write that section from the diff and what you verified, never by copying the PR's own "Read this first". If the PR's version says something the code doesn't do, or leaves out something a person would want to know, say so under **📣 The PR description**. That isn't a finding and gets no thread: a fix run can't edit the description. On a follow-up review, still describe the whole PR, because this may be the only review the person reads, and add one line on what changed since the last review.
+
 The review body:
 
 ```
+## 👀 Read this first
+
+**<✅ Approved or 🔁 Changes requested>** — the reason in one plain sentence.
+
+**💡 What this PR really does** — what is different once it merges, as the code shows it.
+
+**🔍 What I checked** — in plain words, and what I couldn't check.
+
+**⚠️ What to know** — each problem found and what it would mean in real use, or the main risk that remains.
+
+**📣 The PR description** — only when it is wrong or leaves out something important.
+
+---
+
 ## Acceptance
 | Item | Status | Evidence |
 |---|---|---|
@@ -127,11 +156,11 @@ The review body:
 <!-- krispy:verdict=approve|changes sha=<headRefOid> -->
 ```
 
-In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown, with no emoji: later steps read them.
+In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown: later steps read them. Only "Read this first" has an emoji in its heading.
 
 `## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list and, on `approve`, every other unresolved thread of yours. On `approve` with new `[non-blocking]` threads in this review, add a last line: `and the N [non-blocking] threads in this review, resolved after posting` (their links don't exist until the review is posted). No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
 
-The summary may only repeat findings that already have a thread (or, for a PR with no changed text lines, are under `## Unthreaded findings`). Never raise a new finding there.
+The summary may only repeat findings that already have a thread (or, for a PR with no changed text lines, are under `## Unthreaded findings`). Never raise a new finding there, or in "Read this first", apart from the note about the PR description.
 
 The verdict is `approve` only when every acceptance item is `met` or `n/a` and there are no blocking findings.
 

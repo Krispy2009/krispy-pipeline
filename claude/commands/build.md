@@ -54,10 +54,37 @@ Make small, focused commits with conventional-commit messages that reference `#$
 
 ## 6. Draft PR
 
+The body opens with a section for a person. The rest is the evidence for the reviewer; don't shorten it because the first section exists.
+
+**Read this first** is for the person who owns this work, not for an agent. They read it on a phone, haven't looked at the code for days, and use it to understand and talk about what is being built.
+
+- **Plain words.** No file names, function names or decision numbers. If a technical idea matters, name it once and explain it in the same sentence.
+- **The big picture.** Say which part of the system this is, what it talks to, and what is different for the people who use it.
+- **Layout, not paragraphs.** Use short bold labels with an emoji, small tables (three columns at most) and short bullets. No paragraph is longer than three sentences.
+- **A diagram when there is a flow, a before and after, or parts that talk to each other.** Draw it as plain text in its own code block, at most 45 characters wide, so it fits a phone.
+- **Match the size of the change.** A small fix gets two or three lines and no diagram. Leave out any label that has nothing to say.
+- **Honest.** Say what could go wrong and what isn't known. Don't sell the work.
+- **Never the only place for something.** A requirement, a risk or a question also goes in the detail below, which wins if the two disagree.
+- **No markers and no `[blocking]` or `[non-blocking]` tags in it.** Later steps read those.
+
 Write the body with `Write` to `.krispy/pr-body-$ARGUMENTS.md` in the working directory, then run `gh pr create --draft --title "<issue title> (#$ARGUMENTS)" --body-file .krispy/pr-body-$ARGUMENTS.md`. The body:
 
 ```
 Closes #$ARGUMENTS · Plan <id>
+
+## 👀 Read this first
+
+**💡 What this does** — what was missing or broken, and what is different now.
+
+**🗺️ How it works** — the parts involved and how they fit together, as built. The diagram goes here.
+
+**🔄 What changes for you** — before and after, as a small table.
+
+**⚠️ What could go wrong** — what to watch for, and how to undo it.
+
+**🙋 What you need to do** — any step a person must take, such as a setting, a migration or a restart, or "Nothing".
+
+---
 
 ## ✅ Acceptance
 - [x] <item> — evidence: <file:line / test name / check>
