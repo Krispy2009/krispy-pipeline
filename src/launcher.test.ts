@@ -838,6 +838,121 @@ describe("launcher", () => {
     });
   });
 
+  describe("a run that stops to ask something (#62)", () => {
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const approvedComment = { id: 5003, authorId: HUMAN, body: `✅ Approved interactively: plan ${PLAN}\n<!-- krispy:approve plan=${PLAN} -->` };
+    const question = (id: number, marker = "question") => ({
+      id,
+      authorId: HUMAN,
+      body: `❓ **I need a decision from you**\n\nWhich one?\n\n<!-- krispy:result=${marker} -->`,
+    });
+    const ask = { outcome: "question", marker: { kind: "result", value: "question" } } as const;
+    const reviewLedger = (): RunRecord[] => [
+      { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+      { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+    ];
+    /** An approved plan whose build is about to ask. The build's own approval comment is on the ticket, as `/build` posts it. */
+    const approvedPlan = async (extra: (typeof approvedComment)[] = []): Promise<Rig> => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, approvedComment, ...extra] }));
+      return r;
+    };
+    /** An open PR whose latest verdict asks for changes, so a `fix` starts. */
+    const fixing = async (extra: (typeof approvedComment)[] = []): Promise<Rig> => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve, ...extra], pr: prState({ reviews: [verdictReview(6001, "changes")] }) }));
+      r.ledger.runs.push(...reviewLedger());
+      r.runner.replies.set("review", { commentIds: [6001] });
+      return r;
+    };
+    const handbacks = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "handback");
+
+    it("a pickup that posted its question gets no extra comment", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { ...ask, commentIds: [5001] });
+      r.tracker.states.set(7, ticket({ comments: [question(5001, "blocked")] }));
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.ledger.runs.map((run) => [run.command, run.outcome])).toEqual([["pickup", "question"]]);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("a build that posted its question after its approval comment gets no extra comment", async () => {
+      const r = await approvedPlan([question(5004) as typeof approvedComment]);
+      r.runner.replies.set("build", { ...ask, commentIds: [5003, 5004] });
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "build"]);
+      expect(r.tracker.comments).toEqual([]);
+      expect(handbacks(r)).toEqual([]);
+    });
+
+    it("a fix that posted its question on the issue gets no extra comment", async () => {
+      const r = await fixing([question(5004) as typeof approvedComment]);
+      r.runner.replies.set("fix", { ...ask, commentIds: [5004] });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["review", "fix"]);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("a build whose only recorded comment is its approval is handed back on the issue, in fixed words", async () => {
+      const r = await approvedPlan();
+      r.runner.replies.set("build", { ...ask, commentIds: [5003] });
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(r.tracker.comments).toEqual([
+        {
+          number: 7,
+          body:
+            "🙋 **Handing this back to you:** the build run stopped to ask you something, but its question couldn't be posted. " +
+            "To start it again, remove and re-add your 👍 on the plan, or comment `/approve`.",
+        },
+      ]);
+      const handback = handbacks(r).at(-1);
+      expect(handback).toEqual(expect.objectContaining({ command: "handback", outcome: "done", commentIds: [7001] }));
+      expect(handback?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:build:/);
+      expect(handback).not.toHaveProperty("headSha");
+    });
+
+    it("a pickup that posted nothing is handed back on the issue, naming the plan", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { ...ask });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+      expect(r.tracker.comments[0]?.body).toContain("the plan run stopped to ask you something, but its question couldn't be posted");
+      expect(r.tracker.comments[0]?.body).toContain("remove and re-add the `agent:build` label");
+    });
+
+    it("a fix that posted nothing is handed back on the issue, not the PR", async () => {
+      const r = await fixing();
+      r.runner.replies.set("fix", { ...ask });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+      expect(r.tracker.comments[0]?.body).toContain("the fix run stopped to ask you something");
+    });
+
+    it("the same question is handed back once, however often the run is decided again", async () => {
+      const r = await approvedPlan();
+      r.runner.replies.set("build", { ...ask, commentIds: [5003] });
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(handbacks(r)).toHaveLength(1);
+      // A later event on the ticket finds the hand-back in the ledger and posts nothing more.
+      await r.sources[0]?.emit(commentEvent(5009, "thanks", "2026-12-04T11:00:00Z"));
+      await settle(r.launcher);
+      expect(handbacks(r)).toHaveLength(1);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+  });
+
   describe("after a review", () => {
     const approval = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
     const approved = (pr: Partial<PrState> = {}, over: Partial<TicketState> = {}): TicketState =>

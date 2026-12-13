@@ -40,13 +40,13 @@ Post this comment on the issue:
 
 ## 3. Implement
 
-Follow the plan's steps in order. If the plan turns out to be wrong in a way that changes scope or an acceptance item, **stop and explain**. Don't silently diverge. Record small deviations for the PR body.
+Follow the plan's steps in order. If the plan turns out to be wrong in a way that changes scope or an acceptance item, **stop and ask me** (see "If you stop to ask me something" below). Don't silently diverge. Record small deviations for the PR body.
 
 Write the tests listed in the plan.
 
 ## 4. Checks
 
-Run the project's checks. Use the ones listed in `CLAUDE.md` if there are any. Otherwise run whichever of the `typecheck`, `lint` and `test` scripts exist in `package.json`, using the repo's package manager (look at the lockfile). Everything must pass before you push. Fix failures. Don't skip or disable tests.
+Run the project's checks. Use the ones listed in `CLAUDE.md` if there are any. Otherwise run whichever of the `typecheck`, `lint` and `test` scripts exist in `package.json`, using the repo's package manager (look at the lockfile). Everything must pass before you push. Fix failures. Don't skip or disable tests. A check that can't pass is a reason to stop and ask me.
 
 ## 5. Commit and push
 
@@ -98,4 +98,34 @@ Comment on the issue with `🚀 **Draft PR ready:** <PR link>`, ending with `<!-
 
 In chat, give me the PR link and suggest `/review-pr <number>`.
 
-End that chat message with the same `<!-- krispy:result=pr pr=<number> -->` line, on a line of its own. If you stop to ask me something instead (the plan was wrong, or a check can't pass), end that message with `<!-- krispy:result=question -->`. A run with no person at the keyboard reads how it ended from that line.
+End that chat message with the same `<!-- krispy:result=pr pr=<number> -->` line, on a line of its own. A run with no person at the keyboard reads how it ended from that line.
+
+## If you stop to ask me something
+
+The plan was wrong, or a check can't pass. A run with no person at the keyboard has no chat, so **post the question on the issue before you stop**. It always goes on the issue, never on a PR.
+
+Write the question with `Write` to `.krispy/question-$ARGUMENTS.md` in the working directory, then run:
+
+```
+gh issue comment $ARGUMENTS --body-file .krispy/question-$ARGUMENTS.md
+```
+
+Run that command **exactly as shown and add nothing**: no `--jq`, `-q`, `--template`, `--silent`, no redirection. The launcher records the ID of every comment a run posts from GitHub's full reply, and a reshaped reply isn't recorded.
+
+The question, assuming no knowledge of the code:
+
+```
+❓ **I need a decision from you**
+
+**What I was doing** — one or two plain sentences.
+
+**The question** — in plain words.
+
+**Options** — each option, with the one I recommend marked.
+
+**What happens next** — for each option.
+
+<!-- krispy:result=question -->
+```
+
+Don't say that a reply will be picked up: nothing reads one yet. The marker is the last line of the comment. Then end your final chat message with the same `<!-- krispy:result=question -->` line, on a line of its own.

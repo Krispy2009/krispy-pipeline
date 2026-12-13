@@ -1414,10 +1414,10 @@ const failedRunRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "a run that asked a question → ignore",
+    name: "a run that asked a question and posted none → handback (see the question rows below)",
     event: finished({ command: "pickup", outcome: "question" }),
     state: ticket(),
-    expected: ignore,
+    expected: { action: "handback", failedRunId: "run:1" },
   },
   {
     name: "a failed run for another ticket → ignore",
@@ -1474,6 +1474,172 @@ const failedRunRows: Row[] = [
     event: checksEvent(SHA_A),
     state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1 }),
     history: [...reviewed(1), failureHandback()],
+    expected: { action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") },
+  },
+];
+
+// ---- A run that ended `question` (#62) ----
+
+const ASKED = 700;
+const APPROVED_COMMENT = 650;
+const asked = (id = ASKED, marker = "question", extra = ""): CommentState =>
+  comment(id, `❓ **I need a decision from you**\n\nWhich one?\n\n<!-- krispy:result=${marker} -->${extra}`);
+const approvedInteractively = comment(APPROVED_COMMENT, `✅ Approved interactively: plan ${PLAN1}\n<!-- krispy:approve plan=${PLAN1} -->`);
+const questionHandback = (id = "run:1"): RunRecord => run("handback", { commentIds: [801], failedRunId: id });
+const noQuestionHandback = (step: string): Row["expected"] => ({
+  action: "handback",
+  issue: ISSUE,
+  failedRunId: "run:1",
+  reason: `the ${step} run stopped to ask you something, but its question couldn't be posted. To start it again, ${
+    step === "plan"
+      ? "remove and re-add the `agent:build` label"
+      : step === "build"
+        ? "remove and re-add your 👍 on the plan, or comment `/approve`"
+        : "push a commit to the PR, which starts a new review"
+  }`,
+});
+
+const questionRows: Row[] = [
+  {
+    name: "a pickup that posted its question → ignore, no extra comment",
+    event: finished({ command: "pickup", outcome: "question", commentIds: [ASKED] }),
+    state: ticket({ comments: [asked()] }),
+    expected: { action: "ignore", reason: expect.stringContaining("has been told") },
+  },
+  {
+    name: "a pickup whose comment ends result=blocked → ignore",
+    event: finished({ command: "pickup", outcome: "question", commentIds: [ASKED] }),
+    state: ticket({ comments: [asked(ASKED, "blocked")] }),
+    expected: ignore,
+  },
+  {
+    name: "a build that posted its question after its approval comment → ignore",
+    event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT, ASKED] }),
+    state: planned([approvedInteractively, asked()]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a fix that posted its question on the issue → ignore",
+    event: finished({ command: "fix", outcome: "question", commentIds: [ASKED] }),
+    state: withPr([review(1, "changes", SHA_A)], {}, { comments: [planComment(500, PLAN1), approval, asked()] }),
+    history: reviewed(1),
+    expected: ignore,
+  },
+  {
+    name: "a build whose only recorded comment is the approval one → handback naming the build",
+    event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
+    state: planned([approvedInteractively]),
+    history: planLedger,
+    expected: noQuestionHandback("build"),
+  },
+  {
+    name: "a build that recorded no comment at all → handback",
+    event: finished({ command: "build", outcome: "question", commentIds: [] }),
+    state: planned([approvedInteractively]),
+    history: planLedger,
+    expected: noQuestionHandback("build"),
+  },
+  {
+    name: "a pickup that posted nothing → handback naming the plan step",
+    event: finished({ command: "pickup", outcome: "question", commentIds: [] }),
+    state: ticket(),
+    expected: noQuestionHandback("plan"),
+  },
+  {
+    name: "a fix that posted nothing → handback naming the fix, on the issue and not the PR",
+    event: finished({ command: "fix", outcome: "question", commentIds: [] }),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: reviewed(1),
+    expected: { ...noQuestionHandback("fix"), reason: expect.stringContaining("the fix run stopped to ask you something") },
+  },
+  {
+    name: "a question comment the run didn't post doesn't count → handback",
+    event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
+    state: planned([approvedInteractively, asked()]),
+    history: planLedger,
+    expected: noQuestionHandback("build"),
+  },
+  {
+    name: "a question comment that no longer exists → handback",
+    event: finished({ command: "pickup", outcome: "question", commentIds: [ASKED] }),
+    state: ticket({ comments: [] }),
+    expected: noQuestionHandback("plan"),
+  },
+  {
+    name: "a marker that is not the comment's last one doesn't count → handback",
+    event: finished({ command: "pickup", outcome: "question", commentIds: [ASKED] }),
+    state: ticket({ comments: [asked(ASKED, "question", `\n<!-- krispy:plan id=${PLAN1} -->`)] }),
+    expected: noQuestionHandback("plan"),
+  },
+  {
+    name: "a marker inside a code fence doesn't count → handback",
+    event: finished({ command: "build", outcome: "question", commentIds: [ASKED] }),
+    state: planned([comment(ASKED, "```\n<!-- krispy:result=question -->\n```")]),
+    history: planLedger,
+    expected: noQuestionHandback("build"),
+  },
+  {
+    name: "a comment that is not a question marker (a pr result) doesn't count → handback",
+    event: finished({ command: "build", outcome: "question", commentIds: [ASKED] }),
+    state: planned([comment(ASKED, "🚀 **Draft PR ready**\n<!-- krispy:result=pr pr=3 -->")]),
+    history: planLedger,
+    expected: noQuestionHandback("build"),
+  },
+  {
+    name: "the same run reported again → ignore, so no second comment",
+    event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
+    state: planned([approvedInteractively]),
+    history: [...planLedger, questionHandback()],
+    expected: { action: "ignore", reason: expect.stringContaining("already handed back") },
+  },
+  {
+    name: "a different run of the same step gets its own comment → handback",
+    event: finished({ id: "run:2", command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
+    state: planned([approvedInteractively]),
+    history: [...planLedger, questionHandback("run:1")],
+    expected: { action: "handback", failedRunId: "run:2" },
+  },
+  {
+    name: "a ticket that was /stopped still hears that its question wasn't posted → handback",
+    event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
+    state: planned([approvedInteractively, comment(600, "/stop")]),
+    history: planLedger,
+    expected: { action: "handback", failedRunId: "run:1" },
+  },
+  {
+    name: "a review that ended question isn't one that asks → ignore",
+    event: finished({ command: "review", outcome: "question" }),
+    state: withPr([]),
+    history: builtLedger,
+    expected: ignore,
+  },
+  {
+    name: "a question for another ticket → ignore",
+    event: finished({ command: "pickup", outcome: "question", issue: 99 }),
+    state: ticket(),
+    expected: ignore,
+  },
+  // The question hand-back isn't one of the "ran out" hand-overs other decisions look for (it has a failedRunId).
+  {
+    name: "a question hand-back doesn't count as the plan rounds having run out → handback when they do",
+    event: labelled(),
+    state: ticket(),
+    history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), planRun(3, PLAN1), questionHandback()],
+    expected: { action: "handback", reason: expect.stringContaining("plan rounds are used") },
+  },
+  {
+    name: "a question hand-back doesn't stop a relabel from starting a new plan → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [run("pickup", { outcome: "question" }), questionHandback()],
+    expected: pickup,
+  },
+  {
+    name: "a question hand-back doesn't hide an approved PR's unresolved thread → handback",
+    event: checksEvent(SHA_A),
+    state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1 }),
+    history: [...reviewed(1), questionHandback()],
     expected: { action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") },
   },
 ];
@@ -1688,6 +1854,7 @@ describe("decide", () => {
     ["comments posted by the launcher", launcherRows],
     ["handbacks", handbackRows],
     ["a run that failed or timed out (#54)", failedRunRows],
+    ["a run that ended question (#62)", questionRows],
     ["a plan no launcher run posted (#57)", handPlanRows],
     ["other events", otherRows],
   ];

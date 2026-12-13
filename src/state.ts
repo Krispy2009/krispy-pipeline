@@ -104,9 +104,10 @@ export interface RunRecord {
   /** The PR head a `review`, `fix`, `merge` or PR `handback` was for. A `merge` names the approved head it merged. */
   headSha?: string;
   /**
-   * On a `handback` that told a person a run failed or timed out (#54): the ID of the `run-finished` event for that run.
-   * It makes the comment once per run, and marks the handback as not one of the "rounds ran out" or "reviews ran out"
-   * hand-overs that other decisions look for.
+   * On a `handback` that told a person a run failed, timed out, or asked a question it never posted (#54, #62): the ID
+   * of the `run-finished` event for that run. The name is from the first use and stays, because existing ledgers hold
+   * it. It makes the comment once per run, and marks the handback as not one of the "rounds ran out" or "reviews ran
+   * out" hand-overs that other decisions look for.
    */
   failedRunId?: string;
   /**

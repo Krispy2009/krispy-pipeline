@@ -224,6 +224,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       issue,
       command,
       outcome,
+      commentIds: record.commentIds,
       ...(result?.usageLimit === true ? { usageLimit: true } : {}),
     };
     try {
