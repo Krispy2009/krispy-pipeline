@@ -1399,6 +1399,42 @@ describe("launcher", () => {
         expect(r.logs.some((line) => line.includes("the /answer comments held for it are dropped"))).toBe(true);
       });
 
+      it("two held /answer comments start the step once; the second is decided against the restarted step's record", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { ...ask });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        const comments = [cmd(6100, "/answer go with B"), cmd(6101, "/answer no, go with C")];
+        r.tracker.states.set(7, ticket({ comments }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer go with B"));
+        await r.sources[0]?.emit(commentEvent(6101, "/answer no, go with C", later));
+        release.open();
+        await settle(r.launcher);
+        // One restart, which reads the first answer. The second finds that restart done, so it gets a reply, not a run.
+        expect(r.runner.requests.map((q) => [q.command, q.answerCommentIds])).toEqual([
+          ["pickup", undefined],
+          ["pickup", [6100]],
+        ]);
+        const replies = r.tracker.comments.filter((c) => c.body.startsWith("💬"));
+        expect(replies.map((c) => c.body)).toEqual(["💬 there is no open question: the latest run on this ticket didn't stop to ask anything."]);
+      });
+
+      it("the plan-round cap holds for two held /answer comments: at most one more pickup", async () => {
+        const r = await rig();
+        r.ledger.runs.push(pickupRecord({ planId: "p7-202612040001" }), pickupRecord({ planId: "p7-202612040002" }));
+        const { started, release } = blockedPickup(r, { ...ask });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/answer A"), cmd(6101, "/answer B")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/answer A"));
+        await r.sources[0]?.emit(commentEvent(6101, "/answer B", later));
+        release.open();
+        await settle(r.launcher);
+        // The pickup that asked plus at most one restart: never a second restart from the same round count.
+        expect(r.runner.requests.filter((q) => q.command === "pickup").length).toBeLessThanOrEqual(2);
+        expect(r.ledger.runs.filter((run) => run.command === "pickup" && run.outcome === "done").length).toBeLessThanOrEqual(3);
+      });
+
       it("another ticket's step doesn't hold a command", async () => {
         const r = await rig();
         const { started, release } = blockedPickup(r, { outcome: "failed" });

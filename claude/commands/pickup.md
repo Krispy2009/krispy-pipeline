@@ -110,7 +110,7 @@ Only if needed, in a `> [!IMPORTANT]` callout. If a question blocks the plan, as
 <!-- krispy:plan id=<id> -->
 ```
 
-If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`.
+If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`. Under **What I need from you**, tell me to comment `/answer` followed by my choice (on this issue).
 
 The callouts are GitHub's coloured boxes: every line in one starts with `> `, with a blank line after it. Keep the final marker line exactly as shown: on its own line, outside any callout, with no emoji. Use the heading emojis above. Below the first section, don't add more in the text.
 

@@ -223,6 +223,11 @@ describe("the commands in claude/", () => {
       expect(text).toContain("tell me to comment `/answer` followed by my choice");
     });
 
+    it("tells a pickup that asks a blocking question to say how to answer it (#63)", () => {
+      const text = read("claude/commands/pickup.md");
+      expect(text).toContain("tell me to comment `/answer` followed by my choice");
+    });
+
     it.each(cases)("$file gives the layout: the opening line, the sections, and the marker as the last line", ({ file }) => {
       const block = layout(read(file));
       const lines = block.split("\n").filter((line) => line.trim() !== "");

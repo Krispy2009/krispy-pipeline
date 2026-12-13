@@ -96,9 +96,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   }
 
   /** The doorbell rang; what is true now comes from the tracker and the ledger, never from the event. */
-  async function decideAndAct(project: Project, event: LauncherEvent, issue: number, replayed = false): Promise<void> {
+  async function decideAndAct(project: Project, event: LauncherEvent, issue: number): Promise<void> {
     const state = await tracker.read(event.repo, issue);
-    if (!replayed && event.type === "comment" && holdWhileBusy(project, event, issue, state)) return;
+    // A replayed `/answer` is checked too: the first of several held answers queues a step and marks the ticket busy, so
+    // the next one is held again for that step instead of being decided against a ledger that doesn't have it yet.
+    if (event.type === "comment" && holdWhileBusy(project, event, issue, state)) return;
     const history = await ledger.load();
     const decision = decide(event, state, history, project);
     log.info(`${decision.action}: ${decision.reason}`, { mark: decision.action, repo: event.repo, issue, event: event.id });
@@ -108,8 +110,16 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   /** Decides a held event again, on the event chain so it is handled one at a time like any other. Dedupe is skipped. */
   function replay(project: Project, event: LauncherEvent, issue: number): void {
     const work = chain.then(async () => {
-      if (stopping !== undefined) return;
-      await decideAndAct(project, event, issue, true);
+      if (stopping !== undefined) {
+        // The source delivered this event already and won't send it again, so say it is gone.
+        log.error("the launcher is stopping, so a held event is dropped; if it was an /answer, type it again", {
+          repo: event.repo,
+          issue,
+          event: event.id,
+        });
+        return;
+      }
+      await decideAndAct(project, event, issue);
     });
     chain = work.catch((error: unknown) => {
       log.error("couldn't decide a held event again after the plan run; it is dropped", { repo: event.repo, issue, event: event.id, error });
