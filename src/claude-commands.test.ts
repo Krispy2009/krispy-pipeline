@@ -207,6 +207,8 @@ describe("the commands in claude/", () => {
     it("gives every prompt that writes a page the same writing rules", () => {
       const rules = WRITERS.map((file) => /^\*\*Read this first\*\* is for the person[^]*?Later steps read those\.$/m.exec(read(file))?.[0]);
       expect(rules[0]?.length).toBeGreaterThan(500);
+      // `/fix-review` takes text that starts with one of these tags as a finding to work.
+      expect(rules[0]).toContain("**No markers and no `[blocking]` or `[non-blocking]` tags in it.**");
       expect(rules[1]).toBe(rules[0]);
       expect(rules[2]).toBe(rules[0]);
     });
@@ -248,6 +250,8 @@ describe("the commands in claude/", () => {
       const reviewer = read("claude/agents/pr-reviewer.md");
       expect(reviewer).toMatch(/Write that section from the diff and what you verified, never by copying the PR's own/);
       expect(reviewer).toMatch(/If the PR's version says something the code doesn't do/);
+      // A follow-up grades only the new diff, but a person may read only the last review.
+      expect(reviewer).toMatch(/On a follow-up review, still describe the whole PR/);
     });
 
     it("opens the issue template, and a ticket that uses it still parses", () => {

@@ -120,7 +120,7 @@ The review body opens with a section for a person. The rest is the record that l
 - **Never the only place for something.** A requirement, a risk or a question also goes in the detail below, which wins if the two disagree.
 - **No markers and no `[blocking]` or `[non-blocking]` tags in it.** Later steps read those.
 
-Write that section from the diff and what you verified, never by copying the PR's own "Read this first". If the PR's version says something the code doesn't do, or leaves out something a person would want to know, say so under **📣 The PR description**. That isn't a finding and gets no thread: a fix run can't edit the description. On a follow-up review, write about what changed since the last review.
+Write that section from the diff and what you verified, never by copying the PR's own "Read this first". If the PR's version says something the code doesn't do, or leaves out something a person would want to know, say so under **📣 The PR description**. That isn't a finding and gets no thread: a fix run can't edit the description. On a follow-up review, still describe the whole PR, because this may be the only review the person reads, and add one line on what changed since the last review.
 
 The review body:
 
