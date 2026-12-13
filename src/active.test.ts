@@ -1,0 +1,215 @@
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { activePath, ActiveStoreError, checkClaim, createActiveStore, requeue } from "./active.js";
+import type { Claim } from "./state.js";
+
+let dir: string;
+let file: string;
+beforeEach(async () => {
+  dir = await mkdtemp(join(tmpdir(), "krispy-active-"));
+  file = join(dir, "nested", "active.json");
+});
+afterEach(() => rm(dir, { recursive: true, force: true }));
+
+const SHA = "a".repeat(40);
+const claim = (over: Partial<Claim> = {}): Claim => ({
+  runId: "run-1",
+  key: "acme/widgets:7:pickup::",
+  repo: "acme/widgets",
+  issue: 7,
+  command: "pickup",
+  state: "queued",
+  attempt: 1,
+  machine: "box",
+  queuedAt: "2026-12-13T10:00:00.000Z",
+  ...over,
+});
+/** A claim with every field a claim can hold. */
+const full = (): Claim =>
+  claim({
+    runId: "6f1c2d9e-5a77-4b0e-9d1b-0a1f2c3d4e5f",
+    command: "build",
+    state: "running",
+    attempt: 2,
+    resumed: true,
+    startedAt: "2026-12-13T10:01:00.000Z",
+    triggerCommentId: 5002,
+    triggerReactionId: 4001,
+    retryCommentId: 6100,
+    answerCommentIds: [6050, 6100],
+    seenCommentId: 5001,
+    planId: "p7-202612041906",
+    pr: 30,
+    headSha: SHA,
+    process: { pgid: 4242, identity: "linux:boot:12345" },
+  });
+
+describe("the active store", () => {
+  it("is empty when there is no file yet", async () => {
+    await expect(createActiveStore(file).list()).resolves.toEqual([]);
+  });
+
+  it("round-trips a claim with every field, creating the directory", async () => {
+    await createActiveStore(file).claim(full());
+    expect(await createActiveStore(file).list()).toEqual([full()]);
+  });
+
+  it("keeps claims in the order they were made, even when the calls overlap", async () => {
+    const store = createActiveStore(file);
+    const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.claim(claim({ runId: `run-${n}`, key: `key-${n}`, issue: n }))));
+    expect(results).toEqual([true, true, true, true, true]);
+    expect((await store.list()).map((held) => held.issue)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it("says no, and writes nothing, for a step that is already claimed", async () => {
+    const store = createActiveStore(file);
+    expect(await store.claim(claim())).toBe(true);
+    const before = await readFile(file, "utf8");
+    expect(await store.claim(claim({ runId: "run-2" }))).toBe(false);
+    expect(await store.claim(claim({ key: "another" }))).toBe(false);
+    expect(await readFile(file, "utf8")).toBe(before);
+    expect(await store.list()).toHaveLength(1);
+  });
+
+  it("replaces a claim in the same place in the order, under a new run ID if it has one", async () => {
+    const store = createActiveStore(file);
+    await store.claim(claim({ runId: "run-1", key: "k1", issue: 1 }));
+    await store.claim(claim({ runId: "run-2", key: "k2", issue: 2 }));
+    await store.claim(claim({ runId: "run-3", key: "k3", issue: 3 }));
+    await store.replace("run-2", claim({ runId: "run-9", key: "k2", issue: 2, state: "running", startedAt: "2026-12-13T10:05:00.000Z" }));
+    expect((await store.list()).map((held) => [held.runId, held.state])).toEqual([
+      ["run-1", "queued"],
+      ["run-9", "running"],
+      ["run-3", "queued"],
+    ]);
+  });
+
+  it("refuses to replace a claim that isn't there", async () => {
+    await expect(createActiveStore(file).replace("nope", claim())).rejects.toBeInstanceOf(ActiveStoreError);
+  });
+
+  it("finishes a claim, and finishing one that is gone is not an error", async () => {
+    const store = createActiveStore(file);
+    await store.claim(claim({ runId: "run-1", key: "k1" }));
+    await store.claim(claim({ runId: "run-2", key: "k2" }));
+    await store.finish("run-1");
+    await store.finish("run-1");
+    await store.finish("never-there");
+    expect((await store.list()).map((held) => held.runId)).toEqual(["run-2"]);
+  });
+
+  it("a step that was finished can be claimed again", async () => {
+    const store = createActiveStore(file);
+    await store.claim(claim());
+    await store.finish("run-1");
+    expect(await store.claim(claim({ runId: "run-2" }))).toBe(true);
+  });
+
+  it("writes through a temp file that is gone afterwards, readable only by the owner, in a private directory", async () => {
+    await createActiveStore(file).claim(claim());
+    expect(await readdir(join(dir, "nested"))).toEqual(["active.json"]);
+    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect((await stat(join(dir, "nested"))).mode & 0o777).toBe(0o700);
+  });
+
+  it("puts active.json in the state dir", () => {
+    expect(activePath({ XDG_STATE_HOME: "/state" })).toBe("/state/krispy-pipeline/active.json");
+  });
+
+  describe("a file that can't be used is an error, never an empty store", () => {
+    it("not JSON", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, "{ not json");
+      const store = createActiveStore(file);
+      await expect(store.list()).rejects.toThrow(/not valid JSON; fix or move the file/);
+      await expect(store.claim(claim({ runId: "run-2", key: "k2" }))).rejects.toBeInstanceOf(ActiveStoreError);
+      await expect(store.finish("run-1")).rejects.toBeInstanceOf(ActiveStoreError);
+      expect(await readFile(file, "utf8")).toBe("{ not json");
+    });
+
+    it("the wrong shape", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, JSON.stringify({ version: 1, claims: [{ repo: "acme/widgets" }] }));
+      await expect(createActiveStore(file).list()).rejects.toThrow(/don't match the expected shape/);
+    });
+
+    it("a claim with a field it doesn't know", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, JSON.stringify({ version: 1, claims: [{ ...claim(), token: "ghp_x" }] }));
+      await expect(createActiveStore(file).list()).rejects.toBeInstanceOf(ActiveStoreError);
+    });
+
+    it("another version", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, JSON.stringify({ version: 2, claims: [] }));
+      await expect(createActiveStore(file).list()).rejects.toBeInstanceOf(ActiveStoreError);
+    });
+
+    it("a path that can't be read as a file", async () => {
+      await createActiveStore(file).claim(claim());
+      await expect(createActiveStore(join(dir, "nested")).list()).rejects.toThrow(/could not read the active claims/);
+    });
+
+    it("the message names the file and never what was in it", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, '{"version":1,"claims":[{"repo":"SECRET-REPO"}]}');
+      const error = await createActiveStore(file).list().catch((caught: unknown) => caught);
+      expect(error).toBeInstanceOf(ActiveStoreError);
+      expect((error as Error).message).toContain(file);
+      expect((error as Error).message).not.toContain("SECRET");
+    });
+  });
+
+  describe("refuses to write a claim that doesn't match the shape, and a later write still works", () => {
+    it.each([
+      ["a repo that isn't lowercase", { repo: "Acme/Widgets" }],
+      ["an issue that isn't positive", { issue: 0 }],
+      ["a command the runner can't carry out", { command: "merge" as unknown as Claim["command"] }],
+      ["a state that isn't one", { state: "done" as unknown as Claim["state"] }],
+      ["a head that isn't a SHA", { headSha: "main" }],
+      ["a time that isn't a time", { queuedAt: "yesterday" }],
+      ["an answer that isn't an ID", { answerCommentIds: [0] }],
+      ["a process with no identity", { process: { pgid: 5, identity: "" } }],
+      ["a process group of 0", { process: { pgid: 0, identity: "x" } }],
+      ["an empty run ID", { runId: "" }],
+    ])("%s", async (_name, over) => {
+      const store = createActiveStore(file);
+      await expect(store.claim(claim(over))).rejects.toBeInstanceOf(ActiveStoreError);
+      expect(await store.claim(claim())).toBe(true);
+      await expect(store.replace("run-1", claim(over))).rejects.toBeInstanceOf(ActiveStoreError);
+      expect(await store.list()).toEqual([claim()]);
+    });
+  });
+});
+
+describe("checkClaim", () => {
+  it("returns a claim the file could hold, and throws for one it couldn't", () => {
+    expect(checkClaim(full())).toEqual(full());
+    expect(() => checkClaim({ ...claim(), repo: "nope" })).toThrow(ActiveStoreError);
+  });
+});
+
+describe("requeue", () => {
+  it("keeps what the step was decided from, drops what belongs to the attempt that was cut off, and starts it waiting", () => {
+    const next = requeue(full(), { runId: "run-new", attempt: 3 });
+    expect(next).toEqual({ ...full(), runId: "run-new", attempt: 3, state: "queued", startedAt: undefined, process: undefined });
+    expect(next).not.toHaveProperty("startedAt");
+    expect(next).not.toHaveProperty("process");
+    expect(checkClaim(next)).toEqual(next);
+  });
+
+  it("a change of `undefined` removes the field, and one with a value sets it", () => {
+    const next = requeue(full(), { runId: "run-new", answerCommentIds: undefined, planId: "p7-202612050000" });
+    expect(next).not.toHaveProperty("answerCommentIds");
+    expect(next.planId).toBe("p7-202612050000");
+    expect(next.triggerCommentId).toBe(5002);
+  });
+
+  it("doesn't change the claim it was given", () => {
+    const before = full();
+    requeue(before, { runId: "run-new" });
+    expect(before).toEqual(full());
+  });
+});
