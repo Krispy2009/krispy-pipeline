@@ -3,6 +3,7 @@
 //
 // FAKE_CLAUDE_SCENARIO: path to a JSON file describing what to do. A scenario with `byPrompt` is a table from the exact
 // prompt (the `-p` argument, e.g. "/pickup 7") to a scenario of the shape below, so one file can script a whole ticket:
+//   git:           git commands run first, in order, each a list of arguments (["switch", "-c", "x"])
 //   events:        objects printed to stdout, one JSON line each (a stream-json run)
 //   exitCode:      exit code (default 0)
 //   hang:          keep running after the events, until killed
@@ -52,6 +53,7 @@ if (scenario.spawnChild) {
   save();
 }
 
+for (const args of scenario.git ?? []) execFileSync("git", args, { stdio: "ignore" });
 if (scenario.stderr) process.stderr.write(scenario.stderr);
 if (scenario.printToken && token) process.stderr.write(`token is ${token}\n`);
 for (const event of scenario.events ?? []) process.stdout.write(`${JSON.stringify(event)}\n`);

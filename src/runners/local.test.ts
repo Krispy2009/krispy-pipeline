@@ -27,6 +27,7 @@ const ALLOWED = ["Read", "Grep", "Bash(gh issue view:*)", "Bash(gh issue comment
 const SHA = "a".repeat(40);
 
 interface Scenario {
+  git?: readonly (readonly string[])[];
   events?: readonly unknown[];
   exitCode?: number;
   hang?: boolean;
@@ -290,6 +291,100 @@ describe("LocalRunner", () => {
       writeFileSync(join(worktreePath(repo.workdir, 12), "leftover.txt"), "x");
       scenario({ events: [init, result(planText)] });
       expect((await runner().run(pickup(), never)).outcome).toBe("done");
+    });
+  });
+
+  describe("a branch the run created (#60)", () => {
+    const NAME = "krispy/13-gears";
+    const commit = ["commit", "--allow-empty", "-m", "gears"];
+    const push = ["push", "-u", "origin", "HEAD"];
+    const prOpened = result("PR opened.\n<!-- krispy:result=pr pr=33 -->");
+    const build13 = (): RunRequest => build({ ticket: 13 });
+    const fix13 = (): RunRequest => fix({ ticket: 13, pr: 33, branch: { kind: "existing", name: NAME } });
+    const branches = (): string[] => git(repo.workdir, "for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads").split("\n");
+
+    // The shared afterEach removes worktrees; these also leave a branch on origin, and some keep one in the clone.
+    afterEach(() => {
+      rmSync(worktreePath(repo.workdir, 13), { recursive: true, force: true });
+      git(repo.workdir, "worktree", "prune");
+      for (const name of branches().filter((branch) => branch !== "trunk")) git(repo.workdir, "branch", "-D", name);
+      for (const name of [NAME, "mine"]) {
+        try {
+          git(repo.workdir, "push", "origin", "--delete", name);
+        } catch {
+          // Not every test pushes one.
+        }
+      }
+    });
+
+    it("a build that pushes its PR branch, then a fix on that branch in the same clone, works at the PR's head", async () => {
+      scenario({ git: [["switch", "-c", NAME], commit, push], events: [init, prOpened] });
+      expect((await runner().run(build13(), never)).outcome).toBe("done");
+      const head = git(repo.origin, "rev-parse", NAME);
+      expect(head).not.toBe(repo.trunkSha);
+      expect(branches()).toEqual(["trunk"]);
+
+      scenario({ events: [init, result("Fixed.")] });
+      expect((await runner().run(fix13(), never)).outcome).toBe("done");
+      expect(seen()).toMatchObject({ branch: NAME, head, upstream: `origin/${NAME}` });
+      expect(logs).toEqual([]);
+    });
+
+    it("is kept, and the log says so, when it has commits that aren't on origin", async () => {
+      scenario({ git: [["switch", "-c", NAME], commit, push, commit], events: [init, prOpened] });
+      await runner().run(build13(), never);
+      expect(branches()).toEqual([NAME, "trunk"]);
+      expect(logs).toEqual([expect.stringMatching(/kept the local branch krispy\/13-gears .*commits that aren't on origin/)]);
+    });
+
+    it("is kept, and the log says so, when origin has no such branch to check against", async () => {
+      scenario({ git: [["switch", "-c", NAME], commit], events: [init, prOpened] });
+      await runner().run(build13(), never);
+      expect(branches()).toContain(NAME);
+      expect(logs).toEqual([expect.stringMatching(/kept the local branch .*couldn't be checked against origin/)]);
+    });
+
+    it("a local branch that was there before the run is kept, though the run switched to it and it is pushed", async () => {
+      git(repo.workdir, "branch", "mine");
+      git(repo.workdir, "push", "origin", "mine");
+      scenario({ git: [["switch", "mine"]], events: [init, prOpened] });
+      await runner().run(build13(), never);
+      expect(branches()).toEqual(["mine", "trunk"]);
+    });
+
+    it.each([
+      ["asked a question", { events: [init, result("Which?\n<!-- krispy:result=question -->")] }, "question"],
+      ["failed", { exitCode: 1 }, "failed"],
+    ])("after a build that %s, the next run removes its branch if it is fully pushed", async (_name, end, outcome) => {
+      scenario({ git: [["switch", "-c", NAME], commit, push], ...end });
+      expect((await runner().run(build13(), never)).outcome).toBe(outcome);
+      expect(branches()).toContain(NAME);
+
+      scenario({ events: [init, result("Fixed.")] });
+      expect((await runner().run(fix13(), never)).outcome).toBe("done");
+      expect(branches()).toEqual(["trunk"]);
+    });
+
+    it("after a build that failed, the next run keeps its branch if it isn't fully pushed", async () => {
+      scenario({ git: [["switch", "-c", NAME], commit, push, commit], exitCode: 1 });
+      await runner().run(build13(), never);
+      const tip = git(repo.workdir, "rev-parse", NAME);
+
+      scenario({ events: [init, result("Fixed.")] });
+      expect((await runner().run(fix13(), never)).outcome).toBe("failed");
+      expect(git(repo.workdir, "rev-parse", NAME)).toBe(tip);
+    });
+
+    it("a branch a person makes in a kept worktree is not deleted by the next run", async () => {
+      scenario({ git: [["switch", "-c", NAME], commit, push], exitCode: 1 });
+      await runner().run(build13(), never);
+      const kept = worktreePath(repo.workdir, 13);
+      git(kept, "switch", "-c", "mine");
+      git(kept, "push", "origin", "mine");
+
+      scenario({ events: [init, result(planText)] });
+      await runner().run(pickup({ ticket: 13 }), never);
+      expect(branches()).toEqual(["mine", "trunk"]);
     });
   });
 
