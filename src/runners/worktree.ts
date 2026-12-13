@@ -39,6 +39,9 @@ async function git(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv)
   }
 }
 
+/** Receives a line about a branch the cleanup kept, and why. */
+export type Log = (message: string) => void;
+
 /** The path of a ticket's worktree. One per ticket, so a later run of the same ticket works in the same directory. */
 export function worktreePath(workdir: string, ticket: number): string {
   return join(resolve(workdir), WORKTREE_DIR, `issue-${ticket}`);
@@ -102,12 +105,13 @@ export async function createWorktree(
   ticket: number,
   branch: RunBranch,
   env: NodeJS.ProcessEnv,
+  log: Log = () => undefined,
 ): Promise<Worktree> {
   if (branch.kind === "existing" && (!/^[A-Za-z0-9._/-]+$/.test(branch.name) || branch.name.startsWith("-"))) {
     throw new WorktreeError("unsafe branch name");
   }
   const path = worktreePath(workdir, ticket);
-  await removeWorktree(workdir, ticket, env);
+  await removeWorktree(workdir, ticket, env, log);
   await excludeWorktreeDir(workdir, env);
   await git(workdir, ["fetch", "--quiet", "origin"], env);
   const base = branch.kind === "new" ? await defaultBranch(workdir, env) : branch.name;
@@ -131,14 +135,92 @@ function branchKey(ticket: number): string {
   return `krispy.branch-${ticket}`;
 }
 
+/** The git config key that lists the local branches a ticket's runs created themselves. It can hold several values. */
+function runCreatedKey(ticket: number): string {
+  return `krispy.run-created-${ticket}`;
+}
+
+/** Every local branch in the clone. Taken before a run starts, it tells a branch the run creates from one that was there. */
+export async function localBranches(workdir: string, env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> {
+  return new Set((await git(workdir, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], env)).split("\n"));
+}
+
 /**
- * Removes a ticket's worktree and the local branch `createWorktree` made for it, and nothing else: the branch is the one
- * recorded in the clone's git config when it was made (the runner's own, or a PR's head branch that `createWorktree`
- * refused to take over from the clone). It is not whichever branch the worktree happens to have checked out, because a
- * run, or a person looking at a kept worktree, may have switched to a branch of their own. Quiet when there is nothing
- * to remove.
+ * Called once, when a run ends: records the branch checked out in its worktree if the run created it (it isn't in
+ * `before`), so `removeWorktree` can delete it. `/build` makes the PR's branch this way, and left in the clone it would
+ * block the next `fix` run (#60). It is recorded now, not worked out at cleanup, because a person may switch branches in
+ * a worktree that was kept.
  */
-export async function removeWorktree(workdir: string, ticket: number, env: NodeJS.ProcessEnv): Promise<void> {
+export async function recordRunBranch(
+  workdir: string,
+  ticket: number,
+  before: ReadonlySet<string>,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  // Fails on a detached HEAD or a missing worktree: no branch to record.
+  const name = await git(worktreePath(workdir, ticket), ["symbolic-ref", "--quiet", "--short", "HEAD"], env).catch(() => "");
+  if (name === "" || before.has(name)) return;
+  await git(workdir, ["config", "--local", "--add", runCreatedKey(ticket), name], env);
+}
+
+/** Why deleting the local branch `name` could lose work, or `undefined` when origin's branch of that name has all of it. */
+async function unsafeToDelete(workdir: string, name: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const remote = `refs/remotes/origin/${name}`;
+  try {
+    // Asks origin now: the last known state may be out of date, after a force-push say.
+    await git(workdir, ["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${name}:${remote}`], env);
+  } catch {
+    return "it couldn't be checked against origin";
+  }
+  try {
+    await git(workdir, ["merge-base", "--is-ancestor", `refs/heads/${name}`, remote], env);
+    return undefined;
+  } catch {
+    return "it has commits that aren't on origin";
+  }
+}
+
+/**
+ * Deletes the branches `recordRunBranch` listed, each only when all its commits are on origin. One that is kept stays on
+ * the list, so the next cleanup of this ticket checks it again.
+ */
+async function removeRunBranches(workdir: string, ticket: number, env: NodeJS.ProcessEnv, log: Log): Promise<void> {
+  const key = runCreatedKey(ticket);
+  const listed = await git(workdir, ["config", "--local", "--get-all", key], env).catch(() => "");
+  for (const name of new Set(listed.split("\n").filter((line) => line !== ""))) {
+    if (await localBranchExists(workdir, name, env)) {
+      let kept = await unsafeToDelete(workdir, name, env);
+      if (kept === undefined) {
+        kept = await git(workdir, ["branch", "-D", "--", name], env).then(
+          () => undefined,
+          (err: unknown) => (err instanceof Error ? err.message : "git couldn't delete it"),
+        );
+      }
+      if (kept !== undefined) {
+        log(`kept the local branch ${name} that a run of #${ticket} created: ${kept}`);
+        continue;
+      }
+    }
+    await git(workdir, ["config", "--local", "--fixed-value", "--unset-all", key, name], env).catch(() => undefined);
+  }
+}
+
+/**
+ * Removes a ticket's worktree and the local branches the pipeline made for it, and nothing else:
+ * - the branch `createWorktree` made, recorded in the clone's git config (the runner's own, or a PR's head branch that
+ *   `createWorktree` refused to take over from the clone);
+ * - a branch a run created itself (`recordRunBranch`), only when all its commits are on origin. Otherwise it is kept and
+ *   `log` says why.
+ *
+ * It never goes by whichever branch the worktree happens to have checked out, because a run, or a person looking at a
+ * kept worktree, may have switched to a branch of their own. Quiet when there is nothing to remove.
+ */
+export async function removeWorktree(
+  workdir: string,
+  ticket: number,
+  env: NodeJS.ProcessEnv,
+  log: Log = () => undefined,
+): Promise<void> {
   const path = worktreePath(workdir, ticket);
   const root = join(resolve(workdir), WORKTREE_DIR) + sep;
   if (!path.startsWith(root)) throw new WorktreeError("worktree path escapes the workdir");
@@ -150,4 +232,5 @@ export async function removeWorktree(workdir: string, ticket: number, env: NodeJ
     if (name !== undefined && name !== "") await git(workdir, ["branch", "-D", name], env).catch(() => undefined);
   }
   await git(workdir, ["config", "--local", "--unset", branchKey(ticket)], env).catch(() => undefined);
+  await removeRunBranches(workdir, ticket, env, log);
 }

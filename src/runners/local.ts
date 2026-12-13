@@ -4,7 +4,7 @@ import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
 import { promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
-import { createWorktree, originMatches, originUrl, removeWorktree, WorktreeError } from "./worktree.js";
+import { createWorktree, localBranches, originMatches, originUrl, recordRunBranch, removeWorktree, WorktreeError } from "./worktree.js";
 
 /**
  * `LocalRunner` (ADR 0008): runs Claude Code headless on this machine, in a git worktree under the project's workdir.
@@ -218,11 +218,13 @@ export class LocalRunner implements Runner {
     };
 
     let worktree;
+    let branchesBefore;
     try {
-      worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv);
+      worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv, log);
+      branchesBefore = await localBranches(project.workdir, baseEnv);
     } catch (err) {
       log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : "unexpected error"}`);
-      await removeWorktree(project.workdir, request.ticket, baseEnv).catch(() => undefined);
+      await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch(() => undefined);
       return finish("failed");
     }
 
@@ -269,10 +271,14 @@ export class LocalRunner implements Runner {
       log(`${request.command} #${request.ticket} failed${exit.code === null ? "" : ` (exit ${exit.code})`}${detail === undefined ? "" : `: ${detail}`}`);
     }
 
+    await recordRunBranch(project.workdir, request.ticket, branchesBefore, baseEnv).catch((err: unknown) => {
+      log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
+    });
+
     // A run that asked a question or failed keeps its worktree so a person can look at it. The next run of the same
     // ticket replaces it.
     if (outcome !== "question" && outcome !== "failed") {
-      await removeWorktree(project.workdir, request.ticket, baseEnv).catch((err: unknown) => {
+      await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch((err: unknown) => {
         log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
     }
