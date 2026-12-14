@@ -181,6 +181,11 @@ describe("the commands in claude/", () => {
       expect(section(6)).toMatch(/a blocker you can neither fix nor push back on, end that message with `<!-- krispy:result=question -->`/);
     });
 
+    it("names the exact push command in step 4 (#71)", () => {
+      // A bare `git push` isn't on the allowlist, so the step has to say which command to run.
+      expect(commandsIn(section(4))).toContain("git push origin HEAD");
+    });
+
     it("names the config key it trusts, which the project schema and the example config both have", () => {
       expect(section(2)).toContain("`reviewerBotUserId`");
       expect(readFileSync(join(root, "claude/agents/pr-reviewer.md"), "utf8")).toContain("`reviewerBotUserId`");

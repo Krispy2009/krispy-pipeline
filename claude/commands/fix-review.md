@@ -100,7 +100,7 @@ Under **What happens next**, tell me to comment `/answer` followed by my choice 
 
 ## 4. Checks, commit, push
 
-Run the same checks as `/build`. They must pass. Commit with `fix: address review (#<issue>)`, then push.
+Run the same checks as `/build`. They must pass. Commit with `fix: address review (#<issue>)`, then run `git push origin HEAD`.
 
 ## 5. Reply on each thread
 
