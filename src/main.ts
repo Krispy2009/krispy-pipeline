@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
+import { activePath, createActiveStore, type ActiveStore } from "./active.js";
 import { awaitingApproval } from "./awaiting.js";
 import { configDir, loadProjects, type Project } from "./config.js";
 import type { EventSource } from "./events.js";
@@ -48,6 +49,8 @@ export interface MainDeps {
   /** Builds the tracker, runner and sources. Tests replace it; the default builds the concrete ones. */
   build?: (context: BuildContext) => Parts;
   ledger?: Ledger;
+  /** The steps taken on and not yet recorded (#64). Defaults to `active.json` in the state dir. */
+  active?: ActiveStore;
   /** Registers a shutdown handler. Defaults to `process.once`. */
   onSignal?: (signal: "SIGTERM" | "SIGINT", handler: () => void) => void;
   /** Defaults to `process.exit`. */
@@ -104,11 +107,12 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
     onSourceError: (repo, error) => late.launcher?.reportSourceError(repo, error),
     ledger,
   });
-  const launcher = createLauncher({ sources, tracker, runner, ledger, projects, log });
+  const active = deps.active ?? createActiveStore(activePath(env));
+  const launcher = createLauncher({ sources, tracker, runner, ledger, active, projects, log });
   late.launcher = launcher;
 
-  // Registered before `start()`: it waits for the first full poll, and runs can begin during it. A signal in that
-  // window must still cancel the run and write its ledger entry, not take Node's default action.
+  // Registered before `start()`: it waits for recovery and the first full poll, and runs can begin during it. A signal in
+  // that window must still stop the run and write its ledger entry, not take Node's default action.
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
     if (shuttingDown) return;

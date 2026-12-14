@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Project } from "./config.js";
 import { markerSchema } from "./markers.js";
-import type { History, RunOutcome } from "./state.js";
+import type { History, ProcessRef, RunOutcome } from "./state.js";
 
 /**
  * The runner plug point (ADR 0008): where Claude Code runs. `decide()` picks a step, a `Runner` carries it out and
@@ -76,13 +76,38 @@ export const RunResult = z.strictObject({
 });
 export type RunResult = z.output<typeof RunResult>;
 
+/**
+ * What `stopLeftover` found (#64):
+ * - `gone`: nothing of that run is left, or the number now belongs to a different process, which was left alone;
+ * - `stopped`: the run was still going, and it and everything in its group is now stopped;
+ * - `unknown`: it couldn't be settled (the process can't be told from another, or something is left that couldn't be
+ *   stopped). The launcher hands the step back instead of starting a second run beside a possible first.
+ */
+export type LeftoverResult = "gone" | "stopped" | "unknown";
+
+/** Hooks a caller may give `run()`. */
+export interface RunHooks {
+  /**
+   * Called once, as soon as the run's process exists, with what `stopLeftover` needs to find it again. The run waits for
+   * it. If it rejects, the run is stopped and ends `failed`: a process nobody has a record of is one that a restart
+   * could not find.
+   */
+  onProcess?(process: ProcessRef): Promise<void>;
+}
+
 export interface Runner {
   /**
    * Carries out one command and resolves when the run ends. Aborting `signal` stops the run with `cancelled`; running
    * past the project's `runMinutes` stops it with `timeout`. It rejects only when the request can't be run at all
    * (a bad config, say), never to report a run that went wrong: that is `outcome: "failed"`.
    */
-  run(request: RunRequest, signal: AbortSignal): Promise<RunResult>;
+  run(request: RunRequest, signal: AbortSignal, hooks?: RunHooks): Promise<RunResult>;
+  /**
+   * Stops what an earlier launcher left running (#64), given the `ProcessRef` that run reported to `onProcess`. It must
+   * check that the process is still the run it was, and never signal one that merely has the same number. A runner that
+   * never reports a process doesn't need it: its claims never hold one.
+   */
+  stopLeftover?(process: ProcessRef): Promise<LeftoverResult>;
 }
 
 // Keeps `RunOutcome` in the ledger and the runner's enum in step: neither can gain a value without the other.

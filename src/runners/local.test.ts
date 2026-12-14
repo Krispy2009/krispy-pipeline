@@ -6,6 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { projectSchema, type Project } from "../config.js";
 import type { TokenProvider } from "../github/token.js";
 import type { RunRequest } from "../runner.js";
+import type { ProcessRef } from "../state.js";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { bashRuleMatches } from "../testing/tool-rules.js";
 import {
@@ -828,6 +829,64 @@ describe("LocalRunner", () => {
       expect(existsSync(recordPath)).toBe(false);
       expect(logs.join("\n")).toContain("worktree");
     });
+  });
+});
+
+describe("LocalRunner reports its process (#64)", () => {
+  it("onProcess gets the child's group ID and an identity that stopLeftover then uses to stop that run", async () => {
+    scenario({ hang: true, events: [init] });
+    const reported: ProcessRef[] = [];
+    const abort = new AbortController();
+    const running = runner().run(pickup(), abort.signal, {
+      onProcess: async (ref) => {
+        reported.push(ref);
+      },
+    });
+    await until(() => reported.length > 0 && existsSync(recordPath));
+    const child = seen().pid;
+    expect(reported).toHaveLength(1);
+    expect(reported[0]?.pgid).toBe(child);
+    expect(reported[0]?.identity).toEqual(expect.any(String));
+    expect(live(child)).toBe(true);
+
+    // What a restart does with the claim: ask the runner to stop what that claim names.
+    await expect(runner().stopLeftover(reported[0] as ProcessRef)).resolves.toBe("stopped");
+    await until(() => !live(child));
+    expect((await running).outcome).toBe("failed");
+    await expect(runner().stopLeftover(reported[0] as ProcessRef)).resolves.toBe("gone");
+  });
+
+  it("an identity that isn't the run's stops nothing", async () => {
+    scenario({ hang: true, events: [init] });
+    const reported: ProcessRef[] = [];
+    const abort = new AbortController();
+    const running = runner().run(pickup(), abort.signal, {
+      onProcess: async (ref) => {
+        reported.push(ref);
+      },
+    });
+    await until(() => reported.length > 0 && existsSync(recordPath));
+    const child = seen().pid;
+    const stranger: ProcessRef = { pgid: child, identity: `${reported[0]?.identity ?? ""}-not-this-one` };
+    expect(await runner().stopLeftover(stranger)).not.toBe("stopped");
+    expect(live(child)).toBe(true);
+    abort.abort();
+    expect((await running).outcome).toBe("cancelled");
+  });
+
+  it("when onProcess rejects, the child is stopped and the run ends failed", async () => {
+    scenario({ hang: true, events: [init] });
+    let child: number | null = null;
+    const result = await runner().run(pickup(), never, {
+      onProcess: async (ref) => {
+        child = ref.pgid;
+        throw new Error("disk full");
+      },
+    });
+    expect(result.outcome).toBe("failed");
+    expect(child).not.toBeNull();
+    await until(() => !live(child));
+    expect(logs.join("\n")).toContain("could not record the run's process");
   });
 });
 

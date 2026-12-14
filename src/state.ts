@@ -121,6 +121,11 @@ export interface RunRecord {
    * blocks a `/retry` of this run, so a `/stop` from before a relabel doesn't. Absent when there was none.
    */
   seenCommentId?: number;
+  /**
+   * The run this record ends (#64): the `runId` of the claim in the active store. A claim whose `runId` is on a record
+   * here (other than a `cancelled` one) is finished work and is dropped, never run again.
+   */
+  runId?: string;
   /** Comments and reviews the run created. A verdict is trusted only if its ID is listed here (ADR 0003). */
   commentIds: number[];
   /** The Claude session the run used, so a later run can resume it (see `sessionToResume`). */
@@ -156,3 +161,51 @@ export interface RunRecord {
 }
 
 export type History = readonly RunRecord[];
+
+/**
+ * A process a runner started, as the launcher keeps it in a claim (#64): the process group the run leads, and an
+ * identity only the runner that made it can read. The identity is what tells the run from a different process that was
+ * given the same number later, so a stale group ID is never killed.
+ */
+export interface ProcessRef {
+  pgid: number;
+  identity: string;
+}
+
+/**
+ * A step the launcher has taken on and not yet recorded (#64): "this is mine". It is written when the step is queued,
+ * updated when it starts, and removed once the ledger holds the run's record. It is not a ledger record and never
+ * counts as a finished run: nothing that reads the ledger sees it. Data only, no GitHub text and no token.
+ *
+ * `state` says how far the step got: `queued` (waiting), or `running` (the runner had been started, so the step may have
+ * done something). `attempt` is 1 for a first run and 2 for the one retry after an interruption.
+ */
+export interface Claim {
+  /** Unique per attempt. The ledger record that ends the attempt carries it too. */
+  runId: string;
+  /** Names the step; two claims never share one, which is what keeps a repeated doorbell from starting it twice. */
+  key: string;
+  repo: string;
+  issue: number;
+  command: "pickup" | "build" | "review" | "fix";
+  state: "queued" | "running";
+  attempt: number;
+  /** True when this claim replaced the claim of an earlier run of the same step (a clean stop): something may have run. */
+  resumed?: boolean;
+  /** The machine that claimed it. Unused today; it is what a shared store would need to say whose it is. */
+  machine: string;
+  queuedAt: string;
+  startedAt?: string;
+  /** What the step was decided from, as `Decision` carries it. IDs only. */
+  triggerCommentId?: number;
+  triggerReactionId?: number;
+  retryCommentId?: number;
+  answerCommentIds?: number[];
+  /** `pickup`: the newest issue comment when it was decided, so a `/stop` before it can be told from one after. */
+  seenCommentId?: number;
+  planId?: string;
+  pr?: number;
+  headSha?: string;
+  /** Set once the runner reported its process. */
+  process?: ProcessRef;
+}

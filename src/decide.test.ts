@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { decide, type Decision, type DecideConfig, type DecideEvent, type RunFinished } from "./decide.js";
+import { checkResume, decide, interruptedReason, type Decision, type DecideConfig, type DecideEvent, type RunFinished } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -10,7 +10,7 @@ import {
   reactionEventId,
   type LauncherEvent,
 } from "./events.js";
-import type { CommentState, History, PrState, ReactionState, ReviewState, RunRecord, TicketState } from "./state.js";
+import type { Claim, CommentState, History, PrState, ReactionState, ReviewState, RunRecord, TicketState } from "./state.js";
 
 const REPO = "acme/widgets";
 const ISSUE = 12;
@@ -1818,6 +1818,20 @@ const handPlanRows: Row[] = [
     history: [...planLedger, reminded()],
     expected: { action: "build", planId: PLAN1, triggerCommentId: 901 },
   },
+  {
+    name: "a plan from before the launcher's own latest plan (a run died after posting it, #64) → ignore",
+    event: handEvent(),
+    state: ticket({ comments: [handPlan(), planComment(500, PLAN1)] }),
+    history: planLedger,
+    expected: { action: "ignore", reason: expect.stringContaining("later plan from a launcher run") },
+  },
+  {
+    name: "a plan from after the launcher's own latest plan still gets its reminder → remind",
+    event: handEvent(),
+    state: ticket({ comments: [planComment(500, PLAN1), handPlan()] }),
+    history: planLedger,
+    expected: { action: "remind" },
+  },
 ];
 
 // ---- /retry and /answer (#63) ----
@@ -2597,6 +2611,337 @@ describe("decide", () => {
   it("gives the same answer for the same inputs", () => {
     const state = planned([comment(600, "/approve")]);
     expect(decide(commentEvent(600), state, planLedger, config)).toEqual(decide(commentEvent(600), state, planLedger, config));
+  });
+});
+
+// ---- A claim left behind (#64) ----
+
+describe("checkResume: does a step left behind still make sense?", () => {
+  const claimOf = (command: Claim["command"], over: Partial<Claim> = {}): Claim => ({
+    runId: "run-1",
+    key: `${REPO}:${ISSUE}:${command}::`,
+    repo: REPO,
+    issue: ISSUE,
+    command,
+    state: "running",
+    attempt: 1,
+    machine: "box",
+    queuedAt: "2026-12-13T10:00:00.000Z",
+    ...over,
+  });
+  const buildClaim = (over: Partial<Claim> = {}): Claim => claimOf("build", { planId: PLAN1, triggerCommentId: 501, ...over });
+  const reviewClaim = (over: Partial<Claim> = {}): Claim => claimOf("review", { pr: PR, headSha: SHA_A, ...over });
+  const fixClaim = (over: Partial<Claim> = {}): Claim => claimOf("fix", { pr: PR, headSha: SHA_A, ...over });
+  const two = [planRun(500, PLAN1), planRun(502, PLAN2)];
+
+  interface ResumeRow {
+    name: string;
+    claim: Claim;
+    state: TicketState;
+    history?: History;
+    expected: { action: "run" | "drop" | "handback"; reason?: unknown; [key: string]: unknown };
+  }
+  const rows: ResumeRow[] = [
+    // Every command
+    { name: "an issue that is closed → drop", claim: claimOf("pickup"), state: ticket({ open: false }), expected: { action: "drop", reason: expect.stringContaining("closed") } },
+    { name: "a claim for another ticket → drop", claim: claimOf("pickup", { issue: 99 }), state: ticket(), expected: { action: "drop" } },
+    {
+      name: "a trigger label that is gone → drop, whatever the step",
+      claim: claimOf("pickup"),
+      state: ticket({ labels: [] }),
+      expected: { action: "drop", reason: expect.stringContaining("trigger label") },
+    },
+    // pickup
+    { name: "pickup: nothing has changed → run", claim: claimOf("pickup"), state: ticket(), expected: { action: "run", answerCommentIds: [] } },
+    {
+      name: "pickup: a /stop after the step was decided → drop",
+      claim: claimOf("pickup", { seenCommentId: 700 }),
+      state: ticket({ comments: [comment(700, "a note"), comment(701, "/stop")] }),
+      expected: { action: "drop", reason: expect.stringContaining("/stop") },
+    },
+    {
+      name: "pickup: a /stop from before it was decided doesn't count (the label was added again) → run",
+      claim: claimOf("pickup", { seenCommentId: 701 }),
+      state: ticket({ comments: [comment(700, "/stop"), comment(701, "a note")] }),
+      expected: { action: "run" },
+    },
+    {
+      name: "pickup: any /stop counts when nothing was on the ticket yet → drop",
+      claim: claimOf("pickup"),
+      state: ticket({ comments: [comment(700, "/stop")] }),
+      expected: { action: "drop" },
+    },
+    {
+      name: "pickup: a PR is open now → drop",
+      claim: claimOf("pickup"),
+      state: ticket({ pr: pr() }),
+      expected: { action: "drop", reason: expect.stringContaining("PR is already open") },
+    },
+    {
+      name: "pickup: a plan a finished pickup posted since → drop",
+      claim: claimOf("pickup"),
+      state: ticket({ comments: [planComment(500, PLAN1)] }),
+      history: planLedger,
+      expected: { action: "drop", reason: expect.stringContaining(`newer plan, ${PLAN1}`) },
+    },
+    {
+      name: "pickup: a plan that was already there when it was decided isn't newer → run",
+      claim: claimOf("pickup", { seenCommentId: 501 }),
+      state: ticket({ comments: [planComment(500, PLAN1), comment(501, "/changes more")] }),
+      history: planLedger,
+      expected: { action: "run" },
+    },
+    {
+      name: "pickup: a plan comment no finished pickup recorded (the run died after posting it) isn't newer → run",
+      claim: claimOf("pickup"),
+      state: ticket({ comments: [planComment(500, PLAN1)] }),
+      history: [run("pickup", { outcome: "cancelled", commentIds: [500] })],
+      expected: { action: "run" },
+    },
+    {
+      name: "pickup: the plan rounds are used up → drop",
+      claim: claimOf("pickup"),
+      state: ticket(),
+      history: threeRounds,
+      expected: { action: "drop", reason: expect.stringContaining("plan rounds are used") },
+    },
+    {
+      name: "pickup: an /answer that no longer stands is left out, one that does is kept → run",
+      claim: claimOf("pickup", { answerCommentIds: [600, 601, 602] }),
+      state: ticket({ comments: [comment(600, "/answer yes"), comment(602, "just text")] }),
+      expected: { action: "run", answerCommentIds: [600] },
+    },
+    // build
+    {
+      name: "build: the /approve still stands → run on it",
+      claim: buildClaim({ state: "queued" }),
+      state: planned([approval]),
+      history: planLedger,
+      expected: { action: "run", triggerCommentId: 501 },
+    },
+    {
+      name: "build: only a 👍 on the plan stands → run on the reaction, not the comment",
+      claim: buildClaim({ triggerCommentId: undefined, triggerReactionId: THUMB }),
+      state: ticket({ comments: [withReactions(planComment(500, PLAN1), thumb())] }),
+      history: planLedger,
+      expected: { action: "run", triggerReactionId: THUMB },
+    },
+    {
+      name: "build: the approval was deleted → drop",
+      claim: buildClaim(),
+      state: planned(),
+      history: planLedger,
+      expected: { action: "drop", reason: expect.stringContaining("no approval that still stands") },
+    },
+    {
+      name: "build: the approval is from an ID that isn't allowlisted → drop",
+      claim: buildClaim(),
+      state: planned([comment(501, `/approve ${PLAN1}`, STRANGER)]),
+      history: planLedger,
+      expected: { action: "drop" },
+    },
+    {
+      name: "build: changes were asked for since → drop",
+      claim: buildClaim(),
+      state: planned([approval, comment(502, "/changes please")]),
+      history: planLedger,
+      expected: { action: "drop", reason: expect.stringContaining("changes were requested") },
+    },
+    {
+      name: "build: a newer plan was posted → drop",
+      claim: buildClaim(),
+      state: ticket({ comments: [planComment(500, PLAN1), approval, planComment(502, PLAN2)] }),
+      history: two,
+      expected: { action: "drop", reason: expect.stringContaining(`the latest is ${PLAN2}`) },
+    },
+    {
+      name: "build: no plan from a launcher run → drop",
+      claim: buildClaim(),
+      state: ticket({ comments: [approval] }),
+      expected: { action: "drop", reason: expect.stringContaining("no plan") },
+    },
+    {
+      name: "build: a /stop after the plan → drop",
+      claim: buildClaim(),
+      state: planned([approval, comment(502, "/stop")]),
+      history: planLedger,
+      expected: { action: "drop", reason: expect.stringContaining("/stop") },
+    },
+    {
+      name: "build: the plan was already built → drop",
+      claim: buildClaim(),
+      state: planned([approval]),
+      history: builtLedger,
+      expected: { action: "drop", reason: expect.stringContaining("already built") },
+    },
+    {
+      name: "build: a PR is open and the build had started → handback, not built again",
+      claim: buildClaim({ state: "running" }),
+      state: planned([approval], { pr: pr() }),
+      history: planLedger,
+      expected: { action: "handback", reason: expect.stringContaining("cut off after it opened its PR") },
+    },
+    {
+      name: "build: a PR is open and the build was stopped cleanly earlier → handback",
+      claim: buildClaim({ state: "queued", resumed: true }),
+      state: planned([approval], { pr: pr() }),
+      history: planLedger,
+      expected: { action: "handback" },
+    },
+    {
+      name: "build: a PR is open and the build never started → drop",
+      claim: buildClaim({ state: "queued" }),
+      state: planned([approval], { pr: pr() }),
+      history: planLedger,
+      expected: { action: "drop", reason: expect.stringContaining("PR is already open") },
+    },
+    {
+      name: "build: a stopped ticket with an open PR is the person's → drop, not a handback",
+      claim: buildClaim({ state: "running" }),
+      state: planned([approval, comment(502, "/stop")], { pr: pr() }),
+      history: planLedger,
+      expected: { action: "drop" },
+    },
+    // review
+    { name: "review: nothing has changed → run", claim: reviewClaim(), state: withPr([]), history: builtLedger, expected: { action: "run", answerCommentIds: [] } },
+    { name: "review: no PR → drop", claim: reviewClaim(), state: planned([approval]), history: builtLedger, expected: { action: "drop", reason: expect.stringContaining("no open PR") } },
+    {
+      name: "review: the PR was closed → drop",
+      claim: reviewClaim(),
+      state: withPr([], { open: false }),
+      history: builtLedger,
+      expected: { action: "drop", reason: expect.stringContaining("no open PR") },
+    },
+    {
+      name: "review: the head moved → drop",
+      claim: reviewClaim({ headSha: SHA_B }),
+      state: withPr([]),
+      history: builtLedger,
+      expected: { action: "drop", reason: expect.stringContaining("head moved") },
+    },
+    {
+      name: "review: another PR → drop",
+      claim: reviewClaim({ pr: PR + 1 }),
+      state: withPr([]),
+      history: builtLedger,
+      expected: { action: "drop" },
+    },
+    {
+      name: "review: this head was already reviewed → drop",
+      claim: reviewClaim(),
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: reviewed(1),
+      expected: { action: "drop", reason: expect.stringContaining("already reviewed") },
+    },
+    {
+      name: "review: a cancelled review of this head doesn't count → run",
+      claim: reviewClaim(),
+      state: withPr([]),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome: "cancelled" })],
+      expected: { action: "run" },
+    },
+    {
+      name: "review: the review cap is used up → drop",
+      claim: reviewClaim(),
+      state: withPr([review(1, "changes", SHA_B), review(2, "changes", SHA_C), review(3, "changes", SHA_A)]),
+      history: [...builtLedger, reviewRun([1], SHA_B), reviewRun([2], SHA_C), reviewRun([3], SHA_A, { outcome: "failed" })],
+      expected: { action: "drop", reason: expect.stringContaining("agent reviews are used") },
+    },
+    {
+      name: "review: a /stop after the approval the build ran on → drop",
+      claim: reviewClaim(),
+      state: withPr([], {}, { comments: [planComment(500, PLAN1), approval, comment(502, "/stop")] }),
+      history: builtLedger,
+      expected: { action: "drop", reason: expect.stringContaining("/stop") },
+    },
+    // fix
+    {
+      name: "fix: the latest verdict for this head asks for changes → run",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: reviewed(1),
+      expected: { action: "run" },
+    },
+    {
+      name: "fix: the latest verdict approves → drop",
+      claim: fixClaim(),
+      state: withPr([review(1, "approve", SHA_A)]),
+      history: reviewed(1),
+      expected: { action: "drop", reason: expect.stringContaining("doesn't ask for changes") },
+    },
+    {
+      name: "fix: the head moved → drop",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_B)], { headSha: SHA_B }),
+      history: reviewed(1),
+      expected: { action: "drop", reason: expect.stringContaining("head moved") },
+    },
+    {
+      name: "fix: this head was already fixed → drop",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: [...reviewed(1), run("fix", { headSha: SHA_A })],
+      expected: { action: "drop", reason: expect.stringContaining("already fixed") },
+    },
+    {
+      name: "fix: its own cancelled record doesn't block it → run",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: [...reviewed(1), run("fix", { headSha: SHA_A, outcome: "cancelled" })],
+      expected: { action: "run" },
+    },
+    {
+      name: "fix: the PR was closed → drop",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_A)], { open: false }),
+      history: reviewed(1),
+      expected: { action: "drop" },
+    },
+    {
+      name: "fix: the ticket was stopped → drop",
+      claim: fixClaim(),
+      state: withPr([review(1, "changes", SHA_A)], {}, { labels: [] }),
+      history: reviewed(1),
+      expected: { action: "drop", reason: expect.stringContaining("trigger label") },
+    },
+    {
+      name: "fix: an /answer that stands is kept → run with it",
+      claim: fixClaim({ answerCommentIds: [600] }),
+      state: withPr([review(1, "changes", SHA_A)], {}, { comments: [planComment(500, PLAN1), approval, comment(600, "/answer use B")] }),
+      history: reviewed(1),
+      expected: { action: "run", answerCommentIds: [600] },
+    },
+  ];
+
+  it.each(rows.map((row) => [row.name, row] as const))("%s", (_name, row) => {
+    const resume = checkResume(row.claim, row.state, row.history ?? [], config);
+    expect(resume).toMatchObject(row.expected);
+    if (resume.action !== "run") expect(resume.reason).not.toBe("");
+  });
+
+  it("a review is never handed an answer to read", () => {
+    const resume = checkResume(
+      reviewClaim({ answerCommentIds: [600] }),
+      withPr([], {}, { comments: [planComment(500, PLAN1), approval, comment(600, "/answer x")] }),
+      builtLedger,
+      config,
+    );
+    expect(resume).toEqual({ action: "run", answerCommentIds: [] });
+  });
+
+  it("another ticket's ledger records don't count", () => {
+    const resume = checkResume(claimOf("pickup"), ticket(), threeRounds.map((record) => ({ ...record, issue: 77 })), config);
+    expect(resume.action).toBe("run");
+  });
+
+  it("what it says about a run that was cut off is fixed words that copy nothing", () => {
+    for (const why of ["twice", "process"] as const) {
+      for (const command of ["pickup", "build", "review", "fix"] as const) {
+        const text = interruptedReason(command, why);
+        expect(text).toContain("/retry");
+        expect(text).not.toMatch(/[{}<>]|undefined/);
+      }
+    }
   });
 });
 

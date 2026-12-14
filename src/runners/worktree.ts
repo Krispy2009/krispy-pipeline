@@ -140,6 +140,48 @@ function runCreatedKey(ticket: number): string {
   return `krispy.run-created-${ticket}`;
 }
 
+/** The git config key that holds the branches the clone had when a ticket's run started, until the run's end is recorded. */
+function startedWithKey(ticket: number): string {
+  return `krispy.branches-at-start-${ticket}`;
+}
+
+/** Stands for "no branches" in the saved list, since git config can't hold a list with nothing in it. No branch can be named this. */
+const NO_BRANCH = ".";
+
+/**
+ * Writes down the branches the clone has as a run starts (#64). `recordRunBranch` works from the same list in memory when
+ * the run ends, but a launcher that dies mid-run never gets there: the branch the run made would stay in the clone and,
+ * if it is a PR's branch, block that PR's next `fix` (#60). `removeWorktree` reads this list for the run that never ended.
+ */
+export async function rememberBranches(
+  workdir: string,
+  ticket: number,
+  before: ReadonlySet<string>,
+  env: NodeJS.ProcessEnv,
+): Promise<void> {
+  const key = startedWithKey(ticket);
+  await git(workdir, ["config", "--local", "--unset-all", key], env).catch(() => undefined);
+  await git(workdir, ["config", "--local", "--add", key, NO_BRANCH], env);
+  for (const name of before) {
+    if (name !== "") await git(workdir, ["config", "--local", "--add", key, name], env);
+  }
+}
+
+/**
+ * For a run that was cut off: the branch its worktree has checked out, if it isn't one the clone already had when the run
+ * started, goes on the list `removeRunBranches` works through, which deletes it only when origin has all of its commits.
+ * Quiet when there is no saved list, which is every run that ended normally.
+ */
+async function recordInterruptedBranch(workdir: string, ticket: number, env: NodeJS.ProcessEnv): Promise<void> {
+  const key = startedWithKey(ticket);
+  const saved = await git(workdir, ["config", "--local", "--get-all", key], env).catch(() => undefined);
+  if (saved === undefined) return;
+  const before = new Set(saved.split("\n"));
+  const name = await git(worktreePath(workdir, ticket), ["symbolic-ref", "--quiet", "--short", "HEAD"], env).catch(() => "");
+  if (name !== "" && !before.has(name)) await git(workdir, ["config", "--local", "--add", runCreatedKey(ticket), name], env);
+  await git(workdir, ["config", "--local", "--unset-all", key], env).catch(() => undefined);
+}
+
 /** Every local branch in the clone. Taken before a run starts, it tells a branch the run creates from one that was there. */
 export async function localBranches(workdir: string, env: NodeJS.ProcessEnv): Promise<ReadonlySet<string>> {
   return new Set((await git(workdir, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], env)).split("\n"));
@@ -159,6 +201,8 @@ export async function recordRunBranch(
 ): Promise<void> {
   // Fails on a detached HEAD or a missing worktree: no branch to record.
   const name = await git(worktreePath(workdir, ticket), ["symbolic-ref", "--quiet", "--short", "HEAD"], env).catch(() => "");
+  // The run ended, so the list saved at its start has done its job.
+  await git(workdir, ["config", "--local", "--unset-all", startedWithKey(ticket)], env).catch(() => undefined);
   if (name === "" || before.has(name)) return;
   await git(workdir, ["config", "--local", "--add", runCreatedKey(ticket), name], env);
 }
@@ -224,6 +268,8 @@ export async function removeWorktree(
   const path = worktreePath(workdir, ticket);
   const root = join(resolve(workdir), WORKTREE_DIR) + sep;
   if (!path.startsWith(root)) throw new WorktreeError("worktree path escapes the workdir");
+  // Before the worktree goes: a run that was cut off left its branch there and no record of it (#64).
+  await recordInterruptedBranch(workdir, ticket, env).catch(() => undefined);
   const made = await git(workdir, ["config", "--local", "--get", branchKey(ticket)], env).catch(() => undefined);
   await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
   await rm(path, { recursive: true, force: true });

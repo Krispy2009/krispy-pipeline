@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createActiveStore } from "./active.js";
 import { createLedger } from "./ledger.js";
 import { computeStats, type Stats } from "./metrics.js";
 import type { RunRecord } from "./state.js";
@@ -227,6 +228,30 @@ describe("runStats", () => {
     await runStats(["--json"], env, NOW, capture().io);
     expect(await readFile(ledgerFile, "utf8")).toBe(before);
     expect(await readdir(join(dir, "krispy-pipeline"))).toEqual(["runs.json"]);
+  });
+
+  it("the claims a launcher holds change no number, and `active.json` is never read (#64)", async () => {
+    await writeLedger(LEDGER);
+    const before = capture();
+    await runStats(["--json"], env, NOW, before.io);
+    const active = join(dir, "krispy-pipeline", "active.json");
+    // Real claims, for a step that is running and one that waits.
+    const store = createActiveStore(active);
+    const base = { repo: "acme/widgets", state: "queued" as const, attempt: 1, machine: "box", queuedAt: "2026-12-07T11:00:00.000Z" };
+    await store.claim({ ...base, runId: "run-a", key: "k-a", issue: 7, command: "build", state: "running", startedAt: "2026-12-07T11:01:00.000Z" });
+    await store.claim({ ...base, runId: "run-b", key: "k-b", issue: 8, command: "pickup" });
+    const withClaims = capture();
+    expect(await runStats(["--json"], env, NOW, withClaims.io)).toBe(0);
+    expect(withClaims.out.join("")).toBe(before.out.join(""));
+    const text = capture();
+    await runStats([], env, NOW, text.io);
+    expect(text.out.join("")).not.toContain("run-a");
+    // Not read at all: a file that isn't even JSON changes nothing either, and isn't touched.
+    await writeFile(active, "{ not even json");
+    const garbage = capture();
+    expect(await runStats(["--json"], env, NOW, garbage.io)).toBe(0);
+    expect(garbage.out.join("")).toBe(before.out.join(""));
+    expect(await readFile(active, "utf8")).toBe("{ not even json");
   });
 
   it("makes no network call and reads no token", async () => {

@@ -2,9 +2,29 @@ import { spawn } from "node:child_process";
 import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
-import { areCommentIds, promptFor, RunResult, type RunnerCommand, type RunRequest, type Runner } from "../runner.js";
+import {
+  areCommentIds,
+  promptFor,
+  RunResult,
+  type LeftoverResult,
+  type RunHooks,
+  type RunnerCommand,
+  type RunRequest,
+  type Runner,
+} from "../runner.js";
+import type { ProcessRef } from "../state.js";
+import { processIdentity, stopLeftover } from "./process.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
-import { createWorktree, localBranches, originMatches, originUrl, recordRunBranch, removeWorktree, WorktreeError } from "./worktree.js";
+import {
+  createWorktree,
+  localBranches,
+  originMatches,
+  originUrl,
+  recordRunBranch,
+  removeWorktree,
+  rememberBranches,
+  WorktreeError,
+} from "./worktree.js";
 
 /**
  * `LocalRunner` (ADR 0008): runs Claude Code headless on this machine, in a git worktree under the project's workdir.
@@ -174,7 +194,12 @@ export class LocalRunner implements Runner {
     this.#options = options;
   }
 
-  async run(request: RunRequest, signal: AbortSignal): Promise<RunResult> {
+  /** Stops what an earlier launcher left running, if it is still that run (#64). Never signals any other process. */
+  stopLeftover(process: ProcessRef): Promise<LeftoverResult> {
+    return stopLeftover(process, this.#options.killGraceMs ?? 5000);
+  }
+
+  async run(request: RunRequest, signal: AbortSignal, hooks: RunHooks = {}): Promise<RunResult> {
     const { project } = request;
     this.#checkRequest(request);
     validateAllowedTools(project.allowedTools);
@@ -222,6 +247,8 @@ export class LocalRunner implements Runner {
     try {
       worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv, log);
       branchesBefore = await localBranches(project.workdir, baseEnv);
+      // Kept on disk, so a branch the run makes is found even if the launcher dies before the run ends (#64).
+      await rememberBranches(project.workdir, request.ticket, branchesBefore, baseEnv);
     } catch (err) {
       log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : "unexpected error"}`);
       await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch(() => undefined);
@@ -257,6 +284,8 @@ export class LocalRunner implements Runner {
       graceMs: this.#options.killGraceMs ?? 5000,
       signal,
       redactText: (text) => stripControl(redact(text, [token])),
+      ...(hooks.onProcess === undefined ? {} : { onProcess: hooks.onProcess }),
+      log,
     });
 
     let outcome: RunResult["outcome"];
@@ -305,8 +334,8 @@ export class LocalRunner implements Runner {
 }
 
 interface Execution {
-  /** Why the run was stopped, if it was. */
-  stopped?: "timeout" | "cancelled";
+  /** Why the run was stopped, if it was. `failed`: its process couldn't be recorded (#64). */
+  stopped?: "timeout" | "cancelled" | "failed";
   code: number | null;
   spawnError?: string;
   stderrTail: string;
@@ -323,6 +352,8 @@ interface ExecuteOptions {
   graceMs: number;
   signal: AbortSignal;
   redactText: (text: string) => string;
+  onProcess?: (process: ProcessRef) => Promise<void>;
+  log: (message: string) => void;
 }
 
 function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -353,7 +384,7 @@ function execute(options: ExecuteOptions): Promise<Execution> {
     });
     const pid = child.pid;
 
-    const stop = (reason: "timeout" | "cancelled"): void => {
+    const stop = (reason: "timeout" | "cancelled" | "failed"): void => {
       if (stopped !== undefined || settled) return;
       stopped = reason;
       killGroup(pid, "SIGTERM");
@@ -364,6 +395,21 @@ function execute(options: ExecuteOptions): Promise<Execution> {
     options.signal.addEventListener("abort", onAbort, { once: true });
     if (options.signal.aborted) onAbort();
 
+    // Tells the caller which process this is, so a restart can find it (#64). A process that is already gone has nothing
+    // to find. One that can't be recorded is stopped: a restart couldn't tell that it is still running.
+    const reporting: Promise<void> =
+      options.onProcess === undefined || pid === undefined
+        ? Promise.resolve()
+        : (async (): Promise<void> => {
+            try {
+              const identity = await processIdentity(pid);
+              if (identity !== null) await options.onProcess?.({ pgid: pid, identity });
+            } catch (err) {
+              options.log(`could not record the run's process: ${err instanceof Error ? err.message : "unexpected error"}`);
+              stop("failed");
+            }
+          })();
+
     const settle = (): void => {
       if (settled) return;
       settled = true;
@@ -372,13 +418,15 @@ function execute(options: ExecuteOptions): Promise<Execution> {
       options.signal.removeEventListener("abort", onAbort);
       // Anything the run left behind in its group is stopped with it.
       killGroup(pid, "SIGKILL");
-      resolve({
+      const finished: Execution = {
         ...(stopped === undefined ? {} : { stopped }),
         code,
         ...(spawnError === undefined ? {} : { spawnError }),
         stderrTail: options.redactText(stderrTail),
         summary: reader.end(),
-      });
+      };
+      // Not before the process is recorded, so the caller never sees the run end with a record still being written.
+      void reporting.then(() => resolve(finished));
     };
 
     child.stdout.setEncoding("utf8");

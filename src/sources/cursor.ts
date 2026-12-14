@@ -1,7 +1,8 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { z } from "zod";
+import { writeStateFile } from "../state-file.js";
 
 const APP_DIR = "krispy-pipeline";
 const FILE_NAME = "cursor.json";
@@ -86,10 +87,7 @@ export async function loadCursor(path: string): Promise<Cursor> {
 
 /** Writes the cursor atomically (temp file, then rename), owner-only: directory 0700, file 0600. */
 export async function saveCursor(path: string, cursor: Cursor): Promise<void> {
-  await mkdir(dirname(path), { recursive: true, mode: 0o700 });
-  const temp = `${path}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(cursor, null, 2)}\n`, { mode: 0o600 });
-  await rename(temp, path);
+  await writeStateFile(path, `${JSON.stringify(cursor, null, 2)}\n`, { dirMode: 0o700 });
 }
 
 function isNotFound(err: unknown): boolean {

@@ -2,7 +2,17 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
-import { createWorktree, originMatches, originUrl, removeWorktree, runBranch, worktreePath } from "./worktree.js";
+import {
+  createWorktree,
+  localBranches,
+  originMatches,
+  originUrl,
+  recordRunBranch,
+  rememberBranches,
+  removeWorktree,
+  runBranch,
+  worktreePath,
+} from "./worktree.js";
 
 const env = { PATH: process.env.PATH ?? "", HOME: "/nonexistent", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
@@ -179,6 +189,59 @@ describe("removeWorktree", () => {
     expect(git(repo.workdir, "branch", "--list", runBranch(12))).toBe("");
     expect(git(repo.workdir, "worktree", "list", "--porcelain")).not.toContain("issue-12");
     await expect(removeWorktree(repo.workdir, 12, env)).resolves.toBeUndefined();
+  });
+});
+
+describe("a run that was cut off (#64)", () => {
+  /** Starts a run the way `LocalRunner` does: the worktree, then the branches the clone has, saved. */
+  async function startRun(branch: Parameters<typeof createWorktree>[2]): Promise<string> {
+    const tree = await createWorktree(repo.workdir, 12, branch, env);
+    await rememberBranches(repo.workdir, 12, await localBranches(repo.workdir, env), env);
+    return tree.path;
+  }
+
+  it("a branch the run made, already on origin, is removed by the next createWorktree, so a fix on it can start", async () => {
+    const path = await startRun({ kind: "new" });
+    git(path, "switch", "-c", "krispy/12-widgets", "origin/krispy/12-widgets");
+    // The launcher died here: no `recordRunBranch`. The next run of the ticket starts a fix on that PR's branch.
+    const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    expect(tree.branch).toBe("krispy/12-widgets");
+    expect(git(tree.path, "rev-parse", "HEAD")).toBe(repo.prSha);
+  });
+
+  it("the same branch with commits that aren't on origin is kept, and the log says why", async () => {
+    const path = await startRun({ kind: "new" });
+    git(path, "switch", "-c", "krispy/12-widgets", "origin/krispy/12-widgets");
+    git(path, "commit", "--allow-empty", "-m", "work that exists nowhere else");
+    const lines: string[] = [];
+    await removeWorktree(repo.workdir, 12, env, (line) => lines.push(line));
+    expect(git(repo.workdir, "log", "-1", "--format=%s", "krispy/12-widgets")).toBe("work that exists nowhere else");
+    expect(lines.join("\n")).toMatch(/kept the local branch krispy\/12-widgets.*aren't on origin/);
+  });
+
+  it("a branch that existed before the run and is checked out in the worktree is never put on the list", async () => {
+    git(repo.workdir, "branch", "keep-me", "origin/krispy/12-widgets");
+    const path = await startRun({ kind: "new" });
+    git(path, "switch", "keep-me");
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "keep-me")).toContain("keep-me");
+    expect(() => git(repo.workdir, "config", "--local", "--get-all", "krispy.run-created-12")).toThrow();
+  });
+
+  it("after a normal end the saved list is gone, and a later cleanup records nothing", async () => {
+    const path = await startRun({ kind: "new" });
+    git(path, "switch", "-c", "krispy/12-widgets", "origin/krispy/12-widgets");
+    await recordRunBranch(repo.workdir, 12, await localBranches(repo.workdir, env).then((all) => new Set([...all].filter((n) => n !== "krispy/12-widgets"))), env);
+    expect(() => git(repo.workdir, "config", "--local", "--get-all", "krispy.branches-at-start-12")).toThrow();
+    await removeWorktree(repo.workdir, 12, env);
+    expect(git(repo.workdir, "branch", "--list", "krispy/12-widgets")).toBe("");
+    expect(() => git(repo.workdir, "config", "--local", "--get-all", "krispy.branches-at-start-12")).toThrow();
+  });
+
+  it("a run that ended normally leaves nothing for a cleanup to add", async () => {
+    await createWorktree(repo.workdir, 12, { kind: "new" }, env);
+    await removeWorktree(repo.workdir, 12, env);
+    expect(() => git(repo.workdir, "config", "--local", "--get-all", "krispy.run-created-12")).toThrow();
   });
 });
 

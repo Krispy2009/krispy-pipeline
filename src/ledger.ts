@@ -1,8 +1,9 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 import { stateDir } from "./sources/cursor.js";
 import type { RunRecord } from "./state.js";
+import { writeStateFile } from "./state-file.js";
 
 /**
  * The run ledger (`runs.json` in the state dir): what the launcher did, per ticket. `decide()` reads it to know which
@@ -38,6 +39,9 @@ const runRecordSchema = z.strictObject({
   retryCommentId: id.optional(),
   answerCommentIds: z.array(id).optional(),
   seenCommentId: id.optional(),
+  // #64: the run this record is the end of, so a claim left in `active.json` can be matched to it. An older launcher
+  // refuses a ledger that holds one (the file schema is strict).
+  runId: z.string().min(1).max(100).optional(),
   commentIds: z.array(id),
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),
@@ -102,10 +106,7 @@ export function createLedger(file: string = ledgerPath()): Ledger {
         const checked = runRecordSchema.safeParse(record);
         if (!checked.success) throw new LedgerError("refusing to write a run record that doesn't match the ledger's shape");
         const runs = [...(await read()), checked.data];
-        await mkdir(dirname(file), { recursive: true });
-        const temp = `${file}.${process.pid}.tmp`;
-        await writeFile(temp, `${JSON.stringify({ version: 1, runs })}\n`, { mode: 0o600 });
-        await rename(temp, file);
+        await writeStateFile(file, `${JSON.stringify({ version: 1, runs })}\n`);
       }),
   };
 }
