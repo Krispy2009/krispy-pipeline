@@ -2442,6 +2442,31 @@ describe("interrupted work (#64)", () => {
       expect(abortedWhenSourceStopped).toBe(true);
     });
 
+    it("a step still waiting isn't started, or recorded, while a stop waits for a poll to finish", async () => {
+      const r = await rig();
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      const started = gate();
+      r.runner.replies.set("pickup", untilStopped(started));
+      await r.sources[0]?.emit(labelled(7));
+      await r.sources[0]?.emit(labelled(8));
+      await started.promise;
+      const waiting = structuredClone(r.active.claims.find((claim) => claim.issue === 8));
+      expect(waiting).toBeDefined();
+      const source = r.sources[0];
+      if (source === undefined) throw new Error("the rig has a source");
+      // The poll in flight outlasts the run that was cut short, which is when the next step could slip through.
+      const poll = gate();
+      source.stop = () => poll.promise;
+      const stopped = r.launcher.stop();
+      await vi.waitFor(() => expect(r.ledger.runs).toHaveLength(1));
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      poll.open();
+      await stopped;
+      expect(r.ledger.runs.map((run) => [run.issue, run.outcome])).toEqual([[7, "cancelled"]]);
+      expect(r.runner.requests.map((q) => q.ticket)).toEqual([7]);
+      expect(r.active.claims.find((claim) => claim.issue === 8)).toEqual(waiting);
+    });
+
     it("steps still waiting when the launcher stops keep their place, and run in order after the next start", async () => {
       const r = await rig();
       r.tracker.states.set(8, ticket({ issue: 8 }));

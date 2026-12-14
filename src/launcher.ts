@@ -714,10 +714,13 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   async function stop(): Promise<void> {
     clearTimeout(retryTimer);
     retryTimer = undefined;
-    // First, so a run in flight is cut short by the launcher before a stop signal to the unit can end it as a failure.
+    // Closed before the abort, so when the run in flight ends, no waiting step is started and recorded as a run that never
+    // was. Their claims stay as they are, for the next start.
+    queue.close();
+    // Before waiting for the sources, so a run in flight is cut short by the launcher before a stop signal to the unit can
+    // end it as a failure.
     abort.abort();
     await Promise.allSettled(sources.map((source) => source.stop()));
-    queue.close();
     await queue.idle();
     await chain;
   }
