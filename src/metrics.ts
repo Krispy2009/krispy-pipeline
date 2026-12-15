@@ -1,5 +1,5 @@
 import { RUNNER_COMMANDS } from "./runner.js";
-import type { RunOutcome, RunRecord } from "./state.js";
+import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from "./state.js";
 
 /**
  * Metrics over the run ledger (#39). Pure functions of `RunRecord[]` and a time window: no I/O, no clock, no GitHub.
@@ -51,6 +51,11 @@ export interface Metrics {
   humanWait: { n: number; open: number; p50Hours: number | null; p90Hours: number | null; totalHours: number };
   /** Counts per command string as found in the ledger, then per outcome. */
   outcomes: Record<string, Record<RunOutcome, number>>;
+  /**
+   * `failed` Claude runs by the reason the runner gave (#74), in the order of the list; only codes that occur are listed.
+   * `unrecorded` is the failed runs with no code: older records, and failures the runner couldn't name.
+   */
+  failures: { byCode: Partial<Record<FailureCode, number>>; unrecorded: number };
   cost: {
     /** Over runs that reported a cost. */
     totalUsd: number;
@@ -168,6 +173,7 @@ function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[]): M
     humanTouch: humanTouch(byTicket),
     humanWait: humanWait(runs, ledger),
     outcomes: outcomes(runs),
+    failures: failures(runs),
     cost: cost(runs),
     merged: merged(runs, ledger),
   };
@@ -268,6 +274,16 @@ function outcomes(runs: readonly RunRecord[]): Metrics["outcomes"] {
     row[run.outcome]++;
   }
   return table;
+}
+
+function failures(runs: readonly RunRecord[]): Metrics["failures"] {
+  const failed = runs.filter((run) => isClaudeRun(run) && run.outcome === "failed");
+  const byCode: Metrics["failures"]["byCode"] = {};
+  for (const code of FAILURE_CODES) {
+    const count = failed.filter((run) => run.failureCode === code).length;
+    if (count > 0) byCode[code] = count;
+  }
+  return { byCode, unrecorded: failed.filter((run) => run.failureCode === undefined).length };
 }
 
 function cost(runs: readonly RunRecord[]): Metrics["cost"] {

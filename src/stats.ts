@@ -116,6 +116,13 @@ function leadTimeLine(label: string, lead: LeadTime, from: string): string {
   return `${label}p50 ${hours(lead.p50Hours)}, p90 ${hours(lead.p90Hours)} over ${plural(lead.n, "ticket")}${missing}`;
 }
 
+/** Failed Claude runs by reason, then the ones with no reason on record. */
+function failureLine(m: Metrics): string {
+  const parts = Object.entries(m.failures.byCode).map(([code, count]) => `${code} ${count}`);
+  if (m.failures.unrecorded > 0) parts.push(`no reason recorded ${m.failures.unrecorded}`);
+  return parts.length === 0 ? "none" : parts.join(", ");
+}
+
 function block(title: string, m: Metrics): string[] {
   const pad = (label: string): string => `  ${label.padEnd(24)}`;
   const rounds = Object.entries(m.reviewRounds.distribution)
@@ -133,6 +140,7 @@ function block(title: string, m: Metrics): string[] {
     ...worst.map((t) => `${pad("")}  ${t.ticket}: ${percent(t.rate)} of ${hours(t.totalHours)}`),
     `${pad("human touch rate")}${percent(m.humanTouch.rate)} (${m.humanTouch.touched} of ${plural(m.humanTouch.tickets, "ticket")} needed a person)`,
     `${pad("human wait")}p50 ${hours(m.humanWait.p50Hours)}, p90 ${hours(m.humanWait.p90Hours)}, total ${hours(m.humanWait.totalHours)} over ${plural(m.humanWait.n, "wait")}, ${m.humanWait.open} open`,
+    `${pad("failures")}${failureLine(m)}`,
     `${pad("cost")}${usd(m.cost.totalUsd)} over ${plural(m.cost.knownRuns, "run")} (mean ${usd(m.cost.meanUsd)}); ${plural(m.cost.unknownCostRuns, "run")} with unknown cost`,
     ...dear.map((t) => `${pad("")}  ${t.ticket}: ${usd(t.usd)}`),
     `${pad("merged tickets")}${m.merged.tickets}`,
