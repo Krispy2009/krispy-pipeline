@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import {
+  BranchInTheWayError,
   createWorktree,
   localBranches,
   originMatches,
@@ -12,6 +13,7 @@ import {
   removeWorktree,
   runBranch,
   worktreePath,
+  WorktreeError,
 } from "./worktree.js";
 
 const env = { PATH: process.env.PATH ?? "", HOME: "/nonexistent", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
@@ -93,18 +95,25 @@ describe("createWorktree", () => {
   ])("refuses to take over a local branch of that name that is %s", async (_name, arrange) => {
     git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
     arrange();
-    await expect(createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env)).rejects.toThrow(
-      /already has a local branch krispy\/12-widgets/,
-    );
+    const refusal = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env).catch((e: unknown) => e);
+    expect(refusal).toBeInstanceOf(BranchInTheWayError);
+    expect(refusal).toBeInstanceOf(WorktreeError);
+    expect((refusal as Error).message).toMatch(/already has a local branch krispy\/12-widgets/);
     expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
   });
 
   it.each(["-x", "--upload-pack=x", "a b", "a;b", "$(id)", ""])("refuses the branch name %j", async (name) => {
-    await expect(createWorktree(repo.workdir, 12, { kind: "existing", name }, env)).rejects.toThrow(/unsafe branch name/);
+    const refusal = await createWorktree(repo.workdir, 12, { kind: "existing", name }, env).catch((e: unknown) => e);
+    expect((refusal as Error).message).toMatch(/unsafe branch name/);
+    // Not the old-branch refusal: that one has its own comment.
+    expect(refusal).not.toBeInstanceOf(BranchInTheWayError);
   });
 
-  it("fails clearly when the branch doesn't exist", async () => {
-    await expect(createWorktree(repo.workdir, 12, { kind: "existing", name: "nope" }, env)).rejects.toThrow(/worktree|invalid|not a|unknown/i);
+  it("fails clearly when the branch doesn't exist, and that isn't the old-branch refusal", async () => {
+    const failure = await createWorktree(repo.workdir, 12, { kind: "existing", name: "nope" }, env).catch((e: unknown) => e);
+    expect((failure as Error).message).toMatch(/worktree|invalid|not a|unknown/i);
+    expect(failure).toBeInstanceOf(WorktreeError);
+    expect(failure).not.toBeInstanceOf(BranchInTheWayError);
   });
 
   it("replaces the worktree an earlier run of the same ticket left", async () => {

@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 import { stateDir } from "./sources/cursor.js";
-import type { RunRecord } from "./state.js";
+import { FAILURE_CODES, type RunRecord } from "./state.js";
 import { writeStateFile } from "./state-file.js";
 
 /**
@@ -47,6 +47,9 @@ const runRecordSchema = z.strictObject({
   planId: z.string().min(1).optional(),
   headSha: sha.optional(),
   failedRunId: z.string().min(1).optional(),
+  // #74: why a run ended `failed`, from a closed list. An older launcher refuses a ledger that holds one (the file schema
+  // is strict).
+  failureCode: z.enum(FAILURE_CODES).optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   mergeCommitSha: sha.optional(),
   costUsd: z.number().finite().nonnegative().optional(),

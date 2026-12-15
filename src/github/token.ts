@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { FailureCode } from "../state.js";
 
 /** Supplies the token for each GitHub request. Injected so tests never need a real one. */
 export interface TokenProvider {
@@ -16,6 +17,8 @@ export const PROVIDER_TOKEN_MESSAGE = "could not get a GitHub token from the tok
  */
 export class TokenUnavailableError extends Error {
   override name = "TokenUnavailableError";
+  /** Read by the launcher through `failureCodeOf`, so it can say why a step couldn't start without this class (#74). */
+  readonly failureCode: FailureCode = "no-token";
 
   constructor(message: string = GH_TOKEN_MESSAGE) {
     super(message);

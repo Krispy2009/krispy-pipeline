@@ -331,6 +331,58 @@ describe("human wait", () => {
   });
 });
 
+describe("failures by reason (#74)", () => {
+  const failed = (command: string, issue: number, over: Partial<RunRecord> = {}): RunRecord =>
+    run(command, issue, issue, issue + 1, { outcome: "failed", ...over });
+
+  it("counts failed Claude runs per code, in the order of the list, and leaves out codes that never occur", () => {
+    const m = overall([
+      failed("fix", 1, { failureCode: "usage-limit" }),
+      failed("fix", 2, { failureCode: "branch-in-the-way" }),
+      failed("build", 3, { failureCode: "usage-limit" }),
+      failed("pickup", 4, { failureCode: "crashed" }),
+    ]);
+    expect(m.failures.byCode).toEqual({ "branch-in-the-way": 1, "usage-limit": 2, crashed: 1 });
+    expect(Object.keys(m.failures.byCode)).toEqual(["branch-in-the-way", "usage-limit", "crashed"]);
+    expect(m.failures.unrecorded).toBe(0);
+  });
+
+  it("counts a failed run with no code as unrecorded, never as one of the codes", () => {
+    const m = overall([failed("pickup", 1), failed("build", 2, { failureCode: "setup" }), failed("review", 3)]);
+    expect(m.failures).toEqual({ byCode: { setup: 1 }, unrecorded: 2 });
+  });
+
+  it("leaves out runs that didn't fail, and the launcher's own records", () => {
+    const m = overall([
+      run("pickup", 1, 0, 1),
+      run("build", 2, 1, 2, { outcome: "timeout" }),
+      run("review", 3, 2, 3, { outcome: "cancelled" }),
+      run("fix", 4, 3, 4, { outcome: "question" }),
+      run("merge", 5, 4, 5, { outcome: "failed" }),
+      run("handback", 6, 5, 6),
+    ]);
+    expect(m.failures).toEqual({ byCode: {}, unrecorded: 0 });
+  });
+
+  it("only counts runs in the window, per repo", () => {
+    const stats = computeStats(
+      [
+        failed("fix", 1, { failureCode: "crashed" }),
+        failed("fix", 2, { failureCode: "crashed", repo: "acme/gadgets" }),
+        run("fix", 3, -5000, -4990, { outcome: "failed", failureCode: "crashed" }),
+      ],
+      WINDOW,
+    );
+    expect(stats.overall.failures.byCode).toEqual({ crashed: 2 });
+    expect(stats.perRepo["acme/widgets"]?.failures.byCode).toEqual({ crashed: 1 });
+    expect(stats.perRepo["acme/gadgets"]?.failures.byCode).toEqual({ crashed: 1 });
+  });
+
+  it("an empty ledger has none", () => {
+    expect(overall([]).failures).toEqual({ byCode: {}, unrecorded: 0 });
+  });
+});
+
 describe("outcomes per command", () => {
   it("counts every outcome per command, with zeros, and gives a command it doesn't know its own row", () => {
     const ledger = [

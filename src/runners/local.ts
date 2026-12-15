@@ -12,10 +12,11 @@ import {
   type RunRequest,
   type Runner,
 } from "../runner.js";
-import type { ProcessRef } from "../state.js";
+import type { FailureCode, ProcessRef } from "../state.js";
 import { processIdentity, stopLeftover } from "./process.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import {
+  BranchInTheWayError,
   createWorktree,
   localBranches,
   originMatches,
@@ -41,6 +42,8 @@ import {
 
 export class RunnerConfigError extends Error {
   override name = "RunnerConfigError";
+  /** Read by the launcher through `failureCodeOf`, so it can say why a step couldn't start without this class (#74). */
+  readonly failureCode: FailureCode = "setup";
 }
 
 /**
@@ -206,15 +209,20 @@ export class LocalRunner implements Runner {
     const now = this.#options.now ?? Date.now;
     const started = now();
     const baseEnv = this.#options.env ?? process.env;
-    const finish = (outcome: RunResult["outcome"], summary?: StreamSummary, marker: Marker | null = null): RunResult =>
+    const finish = (
+      outcome: RunResult["outcome"],
+      summary?: StreamSummary,
+      marker: Marker | null = null,
+      failureCode?: FailureCode,
+    ): RunResult =>
       RunResult.parse({
         outcome,
         marker,
         sessionId: summary?.sessionId ?? null,
         commentIds: summary?.commentIds ?? [],
         durationMs: Math.max(0, Math.round(now() - started)),
-        // A flag for the handback wording (#54), set only for a failed run. The message itself goes no further.
-        ...(outcome === "failed" && summary !== undefined && usageLimitHit(summary.resultText) ? { usageLimit: true } : {}),
+        // Why a run failed (#74), a code from a closed list, set only for a failed run. No text goes with it.
+        ...(outcome === "failed" && failureCode !== undefined ? { failureCode } : {}),
         // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
         ...(summary?.costUsd === undefined ? {} : { costUsd: summary.costUsd }),
         ...(summary?.numTurns === undefined ? {} : { numTurns: summary.numTurns }),
@@ -250,9 +258,9 @@ export class LocalRunner implements Runner {
       // Kept on disk, so a branch the run makes is found even if the launcher dies before the run ends (#64).
       await rememberBranches(project.workdir, request.ticket, branchesBefore, baseEnv);
     } catch (err) {
-      log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : "unexpected error"}`);
+      log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`);
       await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch(() => undefined);
-      return finish("failed");
+      return finish("failed", undefined, null, err instanceof BranchInTheWayError ? "branch-in-the-way" : "workspace");
     }
 
     const args = [
@@ -290,10 +298,13 @@ export class LocalRunner implements Runner {
 
     let outcome: RunResult["outcome"];
     let marker: Marker | null = null;
+    let failureCode: FailureCode | undefined;
     if (exit.stopped !== undefined) {
       outcome = exit.stopped;
+      // Stopped as `failed` only when the run's process couldn't be recorded: it never got to finish.
+      if (outcome === "failed") failureCode = whyFailed(exit, false);
     } else {
-      ({ outcome, marker } = classify(request.command, exit));
+      ({ outcome, marker, failureCode } = classify(request.command, exit));
     }
     if (outcome === "failed") {
       const detail = exit.spawnError ?? (exit.stderrTail.trim() === "" ? undefined : exit.stderrTail.trim());
@@ -311,7 +322,7 @@ export class LocalRunner implements Runner {
         log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
     }
-    return finish(outcome, exit.summary, marker);
+    return finish(outcome, exit.summary, marker, failureCode);
   }
 
   #checkRequest(request: RunRequest): void {
@@ -449,22 +460,40 @@ function execute(options: ExecuteOptions): Promise<Execution> {
   });
 }
 
+/** A system error's code (`ENOSPC`), for the log line, when an error isn't one of the worktree's own. Never its message. */
+function describeUnexpected(err: unknown): string {
+  const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
+  return typeof code === "string" && /^[A-Z][A-Z0-9_]{1,30}$/.test(code) ? `unexpected error (${code})` : "unexpected error";
+}
+
+/**
+ * Why a run that started ended `failed` (#74), first match wins: Claude Code couldn't be started; it said it hit a usage
+ * limit (a yes or no, the text goes no further); it ended cleanly but without the marker that says what it produced; or
+ * it stopped with an error or without a final result.
+ */
+function whyFailed(exit: Execution, clean: boolean): FailureCode {
+  if (exit.spawnError !== undefined) return "could-not-start";
+  if (usageLimitHit(exit.summary.resultText)) return "usage-limit";
+  return clean ? "no-result" : "crashed";
+}
+
 /** Decides how a run that wasn't stopped ended, from its exit and what it printed. */
 function classify(
   command: RunRequest["command"],
   exit: Execution,
-): { outcome: RunResult["outcome"]; marker: Marker | null } {
+): { outcome: RunResult["outcome"]; marker: Marker | null; failureCode?: FailureCode } {
   const marker = parseMarkers(exit.summary.resultText).at(-1) ?? null;
   const clean = exit.code === 0 && exit.spawnError === undefined && exit.summary.finished && !exit.summary.isError;
-  if (!clean) return { outcome: "failed", marker };
+  if (!clean) return { outcome: "failed", marker, failureCode: whyFailed(exit, false) };
   if (marker?.kind === "result" && (marker.value === "question" || marker.value === "blocked")) {
     return { outcome: "question", marker };
   }
+  const missing = { outcome: "failed", marker, failureCode: whyFailed(exit, true) } as const;
   switch (command) {
     case "pickup":
-      return { outcome: marker?.kind === "plan" ? "done" : "failed", marker };
+      return marker?.kind === "plan" ? { outcome: "done", marker } : missing;
     case "build":
-      return { outcome: marker?.kind === "result" && marker.value === "pr" ? "done" : "failed", marker };
+      return marker?.kind === "result" && marker.value === "pr" ? { outcome: "done", marker } : missing;
     case "review":
     case "fix":
       return { outcome: "done", marker };

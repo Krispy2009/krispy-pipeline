@@ -3,7 +3,7 @@ import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
 import { scrubbedEnv } from "../github/token.js";
-import type { RunBranch } from "../runner.js";
+import { isSafeBranchName, type RunBranch } from "../runner.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -12,6 +12,11 @@ export const WORKTREE_DIR = ".krispy/worktrees";
 
 export class WorktreeError extends Error {
   override name = "WorktreeError";
+}
+
+/** The clone has a local branch of the PR's name that the run didn't make, and won't take over (#74). */
+export class BranchInTheWayError extends WorktreeError {
+  override name = "BranchInTheWayError";
 }
 
 export interface Worktree {
@@ -107,7 +112,7 @@ export async function createWorktree(
   env: NodeJS.ProcessEnv,
   log: Log = () => undefined,
 ): Promise<Worktree> {
-  if (branch.kind === "existing" && (!/^[A-Za-z0-9._/-]+$/.test(branch.name) || branch.name.startsWith("-"))) {
+  if (branch.kind === "existing" && !isSafeBranchName(branch.name)) {
     throw new WorktreeError("unsafe branch name");
   }
   const path = worktreePath(workdir, ticket);
@@ -118,7 +123,7 @@ export async function createWorktree(
   await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
   if (branch.kind === "existing") {
     if (await localBranchExists(workdir, branch.name, env)) {
-      throw new WorktreeError(`the clone already has a local branch ${branch.name}; move it away so the run can use its own copy`);
+      throw new BranchInTheWayError(`the clone already has a local branch ${branch.name}; move it away so the run can use its own copy`);
     }
     await git(workdir, ["worktree", "add", "--quiet", "--track", "-b", branch.name, path, `refs/remotes/origin/${base}`], env);
     await git(workdir, ["config", "--local", branchKey(ticket), branch.name], env);

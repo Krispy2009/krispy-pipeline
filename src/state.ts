@@ -83,6 +83,30 @@ export interface TicketState {
 export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready" | "remind" | "reply";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
+/**
+ * Why a run ended `failed` (#74): a closed list, so a reason can cross from the runner to `decide()` without any text
+ * going with it. The runner picks the code; `decide()` turns it into fixed sentences.
+ * - `branch-in-the-way`: the clone has a local branch the run won't take over;
+ * - `workspace`: the copy of the repo couldn't be prepared (a failed fetch, a missing branch, a full disk);
+ * - `no-token`: the GitHub token couldn't be read;
+ * - `setup`: the project's settings on the launcher machine need fixing;
+ * - `could-not-start`: Claude Code couldn't be started;
+ * - `usage-limit`: Claude Code hit its usage limit;
+ * - `crashed`: Claude Code stopped with an error or without a final result;
+ * - `no-result`: a `pickup` or `build` ended cleanly, but without the marker that says what it produced.
+ */
+export const FAILURE_CODES = [
+  "branch-in-the-way",
+  "workspace",
+  "no-token",
+  "setup",
+  "could-not-start",
+  "usage-limit",
+  "crashed",
+  "no-result",
+] as const;
+export type FailureCode = (typeof FAILURE_CODES)[number];
+
 /** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */
 export interface RunTokens {
   input?: number;
@@ -141,6 +165,12 @@ export interface RunRecord {
    * out" hand-overs that other decisions look for.
    */
   failedRunId?: string;
+  /**
+   * Why a run ended `failed` (#74), from a closed list. Absent on a run that didn't fail, and on one that failed before
+   * this field existed or for a reason the runner couldn't name. An older launcher refuses a ledger that holds one (the
+   * file schema is strict).
+   */
+  failureCode?: FailureCode;
   /**
    * On a `pickup`: `bodyHash()` of the issue body the plan was written from. Set only when the body was the same before
    * and after the run, so a plan written while the body changed never counts as written from it.

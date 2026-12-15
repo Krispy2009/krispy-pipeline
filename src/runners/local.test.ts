@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { projectSchema, type Project } from "../config.js";
-import type { TokenProvider } from "../github/token.js";
-import type { RunRequest } from "../runner.js";
+import { TokenUnavailableError, type TokenProvider } from "../github/token.js";
+import { failureCodeOf, type RunRequest } from "../runner.js";
 import type { ProcessRef } from "../state.js";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { bashRuleMatches } from "../testing/tool-rules.js";
@@ -415,28 +415,122 @@ describe("LocalRunner", () => {
     describe("a usage limit (#54)", () => {
       const limitMessage = "You've hit your weekly limit · resets 10pm";
 
-      it("flags a failed run whose final message is the limit message from #53, and passes on only the flag", async () => {
+      it("gives a failed run whose final message is the limit message from #53 the usage-limit code, and passes on only the code", async () => {
         scenario({ events: [init, result(limitMessage, { is_error: true })], exitCode: 1 });
         const outcome = await runner().run(build(), never);
-        expect(outcome).toMatchObject({ outcome: "failed", usageLimit: true });
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "usage-limit" });
         expect(JSON.stringify(outcome)).not.toContain("weekly");
         expect(JSON.stringify(outcome)).not.toContain("10pm");
       });
 
-      it("doesn't flag a run that failed for another reason", async () => {
+      it("doesn't give it to a run that failed for another reason", async () => {
         scenario({ events: [init, result("API Error: 500 Internal server error", { is_error: true })], exitCode: 1 });
-        expect(await runner().run(build(), never)).not.toHaveProperty("usageLimit");
+        expect(await runner().run(build(), never)).toMatchObject({ failureCode: "crashed" });
       });
 
-      it("doesn't flag a run with no final message", async () => {
+      it("doesn't give it to a run with no final message", async () => {
         scenario({ events: [init], exitCode: 1 });
-        expect(await runner().run(build(), never)).not.toHaveProperty("usageLimit");
+        expect(await runner().run(build(), never)).toMatchObject({ failureCode: "crashed" });
       });
 
-      it("doesn't flag a run that finished, even if its message says so", async () => {
+      it("doesn't give it to a run that finished, even if its message says so", async () => {
         scenario({ events: [init, result(`${limitMessage}\n${planText}`)] });
         expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "done" });
-        expect(await runner().run(pickup(), never)).not.toHaveProperty("usageLimit");
+        expect(await runner().run(pickup(), never)).not.toHaveProperty("failureCode");
+      });
+    });
+
+    describe("why a run failed (#74)", () => {
+      it("a program that can't be started is could-not-start", async () => {
+        const outcome = await runner({ claudeBin: join(repo.root, "no-such-claude") }).run(pickup(), never);
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "could-not-start" });
+      });
+
+      it.each([
+        ["a nonzero exit", { events: [init, result(planText)], exitCode: 2 }],
+        ["an error result", { events: [init, result(planText, { is_error: true })] }],
+        ["no result event", { events: [init] }],
+        ["a crash before any output", { exitCode: 1 }],
+      ] as const)("%s is crashed", async (_name, shape) => {
+        scenario(shape);
+        expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "failed", failureCode: "crashed" });
+      });
+
+      it.each([
+        ["a pickup with no plan marker", pickup, { events: [init, result("I did stuff.")] }],
+        ["a build with no PR marker", build, { events: [init, result(planText)] }],
+      ] as const)("%s ended cleanly, so it is no-result", async (_name, make, shape) => {
+        scenario(shape);
+        expect(await runner().run(make(), never)).toMatchObject({ outcome: "failed", failureCode: "no-result" });
+      });
+
+      it("the usage limit wins over the other reasons for the same failure", async () => {
+        scenario({ events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1 });
+        expect(await runner().run(pickup(), never)).toMatchObject({ failureCode: "usage-limit" });
+      });
+
+      it.each([
+        ["done", pickup, { events: [init, result(planText)] }],
+        ["question", pickup, { events: [init, result("Which?\n<!-- krispy:result=question -->")] }],
+        ["a review that posts no verdict", review, { events: [init, result("capped: 3 of 3 used")] }],
+      ] as const)("a run that ends %s has no code", async (_name, make, shape) => {
+        scenario(shape);
+        expect(await runner().run(make(), never)).not.toHaveProperty("failureCode");
+      });
+
+      it("a timeout and a cancelled run have no code: their outcome is the reason", async () => {
+        scenario({ events: [init], hang: true });
+        expect(await runner({ timeoutMs: 400 }).run(pickup(), never)).not.toHaveProperty("failureCode");
+        scenario({ events: [init, result(planText)] });
+        expect(await runner().run(pickup(), AbortSignal.abort())).not.toHaveProperty("failureCode");
+      });
+
+      it("a refused PR branch is branch-in-the-way, with real git, and starts nothing", async () => {
+        scenario({ events: [init, result("Fixed.")] });
+        git(repo.workdir, "branch", "krispy/12-widgets", "origin/krispy/12-widgets");
+        try {
+          const outcome = await runner().run(fix(), never);
+          expect(outcome).toMatchObject({ outcome: "failed", failureCode: "branch-in-the-way" });
+          expect(existsSync(recordPath)).toBe(false);
+        } finally {
+          git(repo.workdir, "branch", "-D", "krispy/12-widgets");
+        }
+      });
+
+      it("a worktree that can't be prepared for another reason is workspace, with real git", async () => {
+        scenario({ events: [init, result("Fixed.")] });
+        // The PR's branch isn't on origin, so fetching it into a worktree fails.
+        const outcome = await runner().run(fix({ branch: { kind: "existing", name: "krispy/99-missing" } }), never);
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "workspace" });
+        expect(existsSync(recordPath)).toBe(false);
+      });
+
+      it("a branch name git wouldn't accept is workspace too", async () => {
+        scenario({ events: [init, result("Fixed.")] });
+        const outcome = await runner().run(fix({ branch: { kind: "existing", name: "-bad" } }), never);
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "workspace" });
+      });
+
+      it("an error thrown for a bad setting carries the setup code, and a missing token the no-token code", async () => {
+        const bad = await runner().run(pickup({ project: project({ allowedTools: [] }) }), never).catch((e: unknown) => e);
+        expect(bad).toBeInstanceOf(RunnerConfigError);
+        expect(failureCodeOf(bad)).toBe("setup");
+        const failing: TokenProvider = { getToken: async () => Promise.reject(new TokenUnavailableError()) };
+        const noToken = await runner({ tokens: failing }).run(pickup({ ticket: 13 }), never).catch((e: unknown) => e);
+        expect(failureCodeOf(noToken)).toBe("no-token");
+      });
+
+      it("a result holds the code and nothing else about why: no message, path or stderr", async () => {
+        scenario({ events: [init, result("PLANTED-FINAL /home/someone/PLANTED-PATH", { is_error: true })], exitCode: 1, stderr: "PLANTED-STDERR\n" });
+        const outcome = await runner().run(pickup(), never);
+        expect(outcome).toMatchObject({ failureCode: "crashed" });
+        expect(JSON.stringify(outcome)).not.toMatch(/PLANTED|\/home\//);
+      });
+
+      it("the log line for a worktree failure says what git reported, since the comment sends people there", async () => {
+        scenario({ events: [init, result("Fixed.")] });
+        await runner().run(fix({ branch: { kind: "existing", name: "krispy/99-missing" } }), never);
+        expect(logs.join("\n")).toMatch(/could not prepare a worktree: git /);
       });
     });
 

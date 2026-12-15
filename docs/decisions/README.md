@@ -13,6 +13,6 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 | [0005](0005-human-merges.md) | A human merges, always | Superseded by 0007 |
 | [0006](0006-ci-without-secrets.md) | CI on GitHub Actions, without secrets | Accepted |
 | [0007](0007-supervised-merge.md) | A human merges, or explicitly asks for the merge | Superseded by 0010 |
-| [0008](0008-pluggable-sources-and-runners.md) | Pluggable event sources and runners | Accepted, amended 2026-11-29 (delivery; dedupe by object); rule 4 amended by 0010; amended 2026-12-13 (`/answer` ids; claims for in-progress work) |
+| [0008](0008-pluggable-sources-and-runners.md) | Pluggable event sources and runners | Accepted, amended 2026-11-29 (delivery; dedupe by object); rule 4 amended by 0010; amended 2026-12-13 (`/answer` ids; claims for in-progress work); amended 2026-12-15 (failure codes) |
 | [0009](0009-review-budget.md) | Three agent reviews per PR, follow-ups review only the new diff | Accepted |
 | [0010](0010-launcher-merges.md) | The launcher merges an approved, green PR | Accepted, supersedes 0007 |

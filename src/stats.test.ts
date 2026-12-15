@@ -120,6 +120,7 @@ describe("runStats", () => {
         "loop tax",
         "human touch rate",
         "human wait",
+        "failures",
         "cost",
         "merged tickets",
         "lead time (pickup)",
@@ -137,6 +138,31 @@ describe("runStats", () => {
     expect(text).toContain("count that pickup twice");
     // The run from 90 days ago is outside the default window, so its $50 isn't in the cost.
     expect(text).not.toContain("$50");
+  });
+
+  it("lists failed runs by the reason they gave, and says how many gave none (#74)", async () => {
+    await writeLedger([
+      run("fix", 7, 2, 1, { outcome: "failed", failureCode: "branch-in-the-way" }),
+      run("fix", 7, 1.9, 1, { outcome: "failed", failureCode: "branch-in-the-way" }),
+      run("build", 8, 1.8, 1, { outcome: "failed", failureCode: "usage-limit" }),
+      run("pickup", 9, 1.7, 1, { outcome: "failed" }),
+      run("pickup", 10, 1.6, 1, { outcome: "timeout" }),
+      run("pickup", 11, 1.5, 1),
+    ]);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    expect(text.out.join("")).toMatch(/failures\s+branch-in-the-way 2, usage-limit 1, no reason recorded 1\n/);
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    expect(stats.overall.failures).toEqual({ byCode: { "branch-in-the-way": 2, "usage-limit": 1 }, unrecorded: 1 });
+  });
+
+  it("says none when nothing failed", async () => {
+    await writeLedger([run("pickup", 7, 2, 1)]);
+    const { out, io } = capture();
+    expect(await runStats([], env, NOW, io)).toBe(0);
+    expect(out.join("")).toMatch(/failures\s+none\n/);
   });
 
   it("--json has the same numbers as the text", async () => {

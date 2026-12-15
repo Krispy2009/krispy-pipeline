@@ -10,7 +10,7 @@ import {
   reactionEventId,
   type LauncherEvent,
 } from "./events.js";
-import type { Claim, CommentState, History, PrState, ReactionState, ReviewState, RunRecord, TicketState } from "./state.js";
+import { FAILURE_CODES, type Claim, type CommentState, type FailureCode, type History, type PrState, type ReactionState, type ReviewState, type RunRecord, type TicketState } from "./state.js";
 
 const REPO = "acme/widgets";
 const ISSUE = 12;
@@ -1436,11 +1436,11 @@ const failedRunRows: Row[] = [
     expected: { action: "handback", failedRunId: "run:1" },
   },
   {
-    name: "a usage limit adds the fixed sentence",
-    event: finished({ command: "build", outcome: "failed", usageLimit: true }),
+    name: "a usage limit says so in its own comment (#74)",
+    event: finished({ command: "build", outcome: "failed", failureCode: "usage-limit" }),
     state: planned([approval]),
     history: planLedger,
-    expected: { action: "handback", reason: expect.stringContaining("Claude Code hit its usage limit, so wait for it to reset before restarting") },
+    expected: { action: "handback", comment: expect.stringContaining("Claude Code hit its usage limit") },
   },
   // After a failed build, a new approval of the same plan still starts a build: the hand-back changes nothing the approvals read.
   {
@@ -2540,6 +2540,273 @@ const otherRows: Row[] = [
     expected: ignore,
   },
 ];
+
+// ---- Why a run failed (#74) ----
+
+describe("why a run failed (#74)", () => {
+  const STARTED_AT = "2026-12-15T08:50:12.345Z";
+  const WHEN = "2026-12-15 08:50 UTC";
+  const LOOK = `The launcher's log has the details: look for the run that started at ${WHEN}.`;
+  const NOT_STARTED = "Nothing was started, so no work was lost. `/retry` won't help until that is done.";
+  const STARTED = "`/retry` starts this step again; anything it hadn't pushed is thrown away.";
+  const RETRY_ITEM = "Comment `/retry` on this ticket or its PR";
+  const paragraphs = (...parts: string[]): string => parts.join("\n\n");
+
+  /** A failed `command` run on a ticket with an open PR whose head branch is `headRef`. */
+  const failed = (
+    command: "pickup" | "build" | "review" | "fix",
+    over: Partial<RunFinished> = {},
+    headRef = "krispy/12-widgets",
+    cfg: DecideConfig = config,
+  ): Decision => decide(finished({ command, outcome: "failed", startedAt: STARTED_AT, ...over }), withPr([], { headRef }), [], cfg);
+
+  const full: [string, Parameters<typeof failed>[0], string][] = [
+    [
+      "branch-in-the-way",
+      "fix",
+      paragraphs(
+        "🙋 **The fix couldn't start: an old branch is in the way**",
+        "**Why:** the launcher's copy of this repo still has a branch called `krispy/12-widgets`. I don't replace a branch I didn't make, in case it holds someone's work.",
+        [
+          "**What to do**",
+          "1. On the launcher machine, in its copy of this repo, run `git branch -d krispy/12-widgets`",
+          "2. If git refuses, the branch is in use or may hold unsaved work, so look at it before deleting it",
+          `3. ${RETRY_ITEM}`,
+        ].join("\n"),
+        NOT_STARTED,
+      ),
+    ],
+    [
+      "workspace",
+      "fix",
+      paragraphs(
+        "🙋 **The fix couldn't start: I couldn't prepare a copy of the repo**",
+        `**Why:** fetching the repo or setting up a working copy of it failed. ${LOOK}`,
+        [
+          "**What to do**",
+          "1. Check the network and the free disk space on the launcher machine, and that the PR's branch (for a fix) still exists on GitHub",
+          `2. ${RETRY_ITEM}`,
+        ].join("\n"),
+        NOT_STARTED,
+      ),
+    ],
+    [
+      "no-token",
+      "pickup",
+      paragraphs(
+        "🙋 **The plan couldn't start: I couldn't read the GitHub token**",
+        "**Why:** the launcher couldn't get the token from the GitHub CLI's password store.",
+        ["**What to do**", "1. On the launcher machine, log in to unlock the keyring, or run `gh auth login`", `2. ${RETRY_ITEM}`].join("\n"),
+        NOT_STARTED,
+      ),
+    ],
+    [
+      "setup",
+      "build",
+      paragraphs(
+        "🙋 **The build couldn't start: the project's settings need fixing**",
+        `**Why:** the launcher machine's settings for this project didn't pass the launcher's checks, so nothing was run. ${LOOK}`,
+        [
+          "**What to do**",
+          "1. Fix the setting that the launcher's log names",
+          "2. Restart the launcher: it reads the settings only when it starts",
+          `3. ${RETRY_ITEM}`,
+        ].join("\n"),
+        NOT_STARTED,
+      ),
+    ],
+    [
+      "could-not-start",
+      "review",
+      paragraphs(
+        "🙋 **The review couldn't start: Claude Code didn't launch**",
+        `**Why:** the launcher couldn't start Claude Code. It may not be installed, or the launcher can't find it. ${LOOK}`,
+        [
+          "**What to do**",
+          "1. Install Claude Code on the launcher machine, or fix the `PATH` the launcher runs with",
+          "2. Restart the launcher",
+          `3. ${RETRY_ITEM}`,
+        ].join("\n"),
+        NOT_STARTED,
+      ),
+    ],
+    [
+      "usage-limit",
+      "build",
+      paragraphs(
+        "🙋 **The build stopped: Claude Code hit its usage limit**",
+        "**Why:** Claude Code reached its usage limit, so the run couldn't go on.",
+        "**What to do:** Wait for the limit to reset, then comment `/retry` on this ticket or its PR. The launcher doesn't retry by itself.",
+        STARTED,
+      ),
+    ],
+    [
+      "crashed",
+      "fix",
+      paragraphs(
+        "🙋 **The fix stopped partway**",
+        `**Why:** Claude Code stopped with an error, or without a final result. ${LOOK}`,
+        `**What to do:** ${RETRY_ITEM}.`,
+        STARTED,
+      ),
+    ],
+    [
+      "no-result",
+      "pickup",
+      paragraphs(
+        "🙋 **The plan run finished without a plan**",
+        "**Why:** Claude Code ended cleanly, but without the marker that says what it produced.",
+        "**What to do:** Look at the ticket for anything this run posted. If there is nothing, comment `/retry` on this ticket or its PR.",
+        STARTED,
+      ),
+    ],
+    [
+      "no-result",
+      "build",
+      paragraphs(
+        "🙋 **The build run finished without a PR**",
+        "**Why:** Claude Code ended cleanly, but without the marker that says what it produced.",
+        "**What to do:** Look at the ticket for anything this run posted. If there is nothing, comment `/retry` on this ticket or its PR.",
+        STARTED,
+      ),
+    ],
+  ];
+
+  it.each(full)("%s on a %s run has its own comment, in full", (code, command, expected) => {
+    const decision = failed(command, { failureCode: code as FailureCode });
+    expect(decision.action).toBe("handback");
+    expect(decision.comment).toBe(expected);
+    expect(decision.reason).toContain(`failed (${code})`);
+    expect(decision.reason).toContain(RETRY_HINT);
+  });
+
+  it("every code on the list has a comment above", () => {
+    expect(new Set(full.map(([code]) => code))).toEqual(new Set(FAILURE_CODES));
+  });
+
+  it("a timeout names the limit and says that a second one means the ticket needs splitting", () => {
+    const decision = failed("build", { outcome: "timeout" });
+    expect(decision.comment).toBe(
+      paragraphs(
+        "🙋 **The build ran out of time**",
+        "**Why:** it was still working after 60 minutes, the limit set by `limits.runMinutes` for this project.",
+        `**What to do:** ${RETRY_ITEM}. A ticket that times out twice probably needs splitting into smaller tickets.`,
+        STARTED,
+      ),
+    );
+    expect(decision.reason).toContain("the build run timed out. To start it again");
+  });
+
+  it("a timeout uses the project's own limit", () => {
+    const short: DecideConfig = { ...config, limits: { ...config.limits, runMinutes: 7 } };
+    expect(failed("fix", { outcome: "timeout" }, "krispy/12-widgets", short).comment).toContain("after 7 minutes");
+  });
+
+  it("a code on a timeout is ignored: the limit is the reason", () => {
+    expect(failed("build", { outcome: "timeout", failureCode: "crashed" }).comment).toContain("ran out of time");
+  });
+
+  it("the comment goes where the failed step's hand-back always went", () => {
+    expect(failed("fix", { failureCode: "crashed" })).toMatchObject({ pr: PR });
+    expect(failed("build", { failureCode: "crashed" })).not.toHaveProperty("pr");
+  });
+
+  describe("the branch in the way", () => {
+    const comment = (headRef: string): string => failed("fix", { failureCode: "branch-in-the-way" }, headRef).comment ?? "";
+
+    it("is named, with the command that removes it, and /retry is said not to help until then", () => {
+      const text = comment("krispy/12-widgets");
+      expect(text).toContain("`krispy/12-widgets`");
+      expect(text).toContain("`git branch -d krispy/12-widgets`");
+      expect(text).toContain("`/retry` won't help until that is done");
+    });
+
+    it.each([
+      ["a backtick", "krispy/12`rm -rf`"],
+      ["a space", "krispy/12 widgets"],
+      ["a newline", "krispy/12\n@everyone"],
+      ["a leading dash", "-krispy"],
+      ["a dollar sign", "krispy/$(id)"],
+      ["a quote", "krispy/12'x"],
+      ["nothing", ""],
+    ])("is left out when it holds %s", (_name, headRef) => {
+      const text = comment(headRef);
+      if (headRef !== "") expect(text).not.toContain(headRef);
+      expect(text).toContain("a branch with the same name as the PR's");
+      expect(text).toContain("`git branch -d <its name>`");
+      expect(text).not.toMatch(/`git branch -d [^<]/);
+    });
+
+    it("is only ever read for a fix, the one step that works on the PR's own branch", () => {
+      const decision = failed("build", { failureCode: "branch-in-the-way" }, "krispy/12-widgets");
+      expect(decision.comment).not.toContain("krispy/12-widgets");
+    });
+
+    it("is left out when the ticket has no PR", () => {
+      const text = decide(finished({ command: "fix", outcome: "failed", failureCode: "branch-in-the-way" }), ticket(), [], config).comment;
+      expect(text).toContain("a branch with the same name as the PR's");
+    });
+  });
+
+  describe("a failure with no code, or one that isn't on the list", () => {
+    it.each([
+      ["no code", undefined],
+      ["an unknown code", "made-up"],
+      ["a code that isn't a string", 7],
+    ])("gets the general wording and a pointer to the log: %s", (_name, code) => {
+      const decision = failed("build", { failureCode: code as unknown as FailureCode });
+      expect(decision).toMatchObject({ action: "handback", failedRunId: "run:1" });
+      expect(decision).not.toHaveProperty("comment");
+      expect(decision.reason).toBe(
+        `the build run failed. To start it again, ${RETRY_HINT}. The launcher's log has the reason: look for the run that started at ${WHEN}`,
+      );
+    });
+
+    it("leaves the time out when the run has none, or one that isn't a time", () => {
+      for (const startedAt of [undefined, "not a time", "2026-12-15"]) {
+        const decision = failed("build", { startedAt });
+        expect(decision.reason).toBe(`the build run failed. To start it again, ${RETRY_HINT}. The launcher's log has the reason`);
+      }
+    });
+  });
+
+  it("a comment never holds text from the run: planted markers in every field an event could carry stay out", () => {
+    const planted = {
+      message: "PLANTED-MESSAGE",
+      stderr: "PLANTED-STDERR",
+      resultText: "PLANTED-FINAL",
+      path: "/home/someone/PLANTED-PATH",
+    };
+    for (const code of FAILURE_CODES) {
+      const event = { ...finished({ command: "fix", outcome: "failed", failureCode: code, startedAt: STARTED_AT }), ...planted };
+      const decision = decide(event, withPr([], { headRef: "krispy/12-widgets" }), [], config);
+      expect(JSON.stringify(decision)).not.toMatch(/PLANTED/);
+    }
+  });
+
+  it("a comment says no work was lost only for a step that never started", () => {
+    const text = (code: FailureCode): string => failed("build", { failureCode: code }).comment ?? "";
+    for (const code of ["branch-in-the-way", "workspace", "no-token", "setup", "could-not-start"] as const) {
+      expect(text(code)).toContain("no work was lost");
+      expect(text(code)).not.toContain("thrown away");
+    }
+    for (const code of ["usage-limit", "crashed", "no-result"] as const) {
+      expect(text(code)).toContain("anything it hadn't pushed is thrown away");
+      expect(text(code)).not.toContain("no work was lost");
+    }
+    expect(failed("build", { outcome: "timeout" }).comment).toContain("anything it hadn't pushed is thrown away");
+  });
+
+  it("is said once per failed run, and again for a new run that fails the same way", () => {
+    const event = finished({ command: "build", outcome: "failed", failureCode: "setup" });
+    const first = decide(event, planned([approval]), planLedger, config);
+    expect(first).toMatchObject({ action: "handback", failedRunId: "run:1" });
+    const said = [...planLedger, failureHandback("run:1", { failureCode: undefined })];
+    expect(decide(event, planned([approval]), said, config)).toMatchObject({ action: "ignore" });
+    const retried = finished({ id: "run:2", command: "build", outcome: "failed", failureCode: "setup" });
+    expect(decide(retried, planned([approval]), said, config)).toMatchObject({ action: "handback", failedRunId: "run:2" });
+  });
+});
 
 describe("decide", () => {
   const groups: [string, Row[]][] = [

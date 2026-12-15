@@ -1,9 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
+import { TokenUnavailableError } from "./github/token.js";
 import { createLauncher, type Launcher, type LauncherDeps } from "./launcher.js";
 import { createLogger } from "./log.js";
 import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
+import { RunnerConfigError } from "./runners/local.js";
 import type { Claim, PrState, RunRecord, TicketState } from "./state.js";
 import { FakeRunner, FakeSource, FakeTracker, gate, MemoryActiveStore, MemoryLedger } from "./testing/launcher-fakes.js";
 
@@ -78,6 +80,8 @@ const verdictReview = (id: number, value: "approve" | "changes", sha = SHA_A): P
   commitId: sha,
   body: `Review\n\n<!-- krispy:verdict=${value} sha=${sha} -->`,
 });
+
+const UNLIKELY = "PLANTED-SECRET-/home/someone/.config/widgets.yaml";
 
 interface Rig {
   tracker: FakeTracker;
@@ -695,8 +699,8 @@ describe("launcher", () => {
       await settle(r.launcher);
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(7);
-      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the plan run timed out" : "the plan run failed");
-      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "The plan ran out of time" : "the plan run failed");
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "`/retry` on this ticket or its PR" : `To start it again, ${RETRY_HINT}`);
       const handback = r.ledger.runs.at(-1);
       expect(handback).toEqual(expect.objectContaining({ command: "handback", outcome: "done", commentIds: [7001] }));
       expect(handback?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:pickup:/);
@@ -711,8 +715,8 @@ describe("launcher", () => {
       await settle(r.launcher);
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.number).toBe(7);
-      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "the build run timed out" : "the build run failed");
-      expect(r.tracker.comments[0]?.body).toContain(`To start it again, ${RETRY_HINT}`);
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "The build ran out of time" : "the build run failed");
+      expect(r.tracker.comments[0]?.body).toContain(outcome === "timeout" ? "`/retry` on this ticket or its PR" : `To start it again, ${RETRY_HINT}`);
     });
 
     it("a failed build doesn't count as built: a new /approve on the same plan starts another", async () => {
@@ -814,13 +818,17 @@ describe("launcher", () => {
 
     it("says in fixed words that a usage limit was hit, and copies none of the run's text", async () => {
       const r = await rig();
-      r.runner.replies.set("pickup", { outcome: "failed", usageLimit: true });
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "usage-limit" });
       await r.sources[0]?.emit(labelled());
       await settle(r.launcher);
       expect(r.tracker.comments).toHaveLength(1);
       expect(r.tracker.comments[0]?.body).toBe(
-        "🙋 **Handing this back to you:** the plan run failed. Claude Code hit its usage limit, so wait for it to reset before restarting. " +
-          `To start it again, ${RETRY_HINT}.`,
+        [
+          "🙋 **The plan stopped: Claude Code hit its usage limit**",
+          "**Why:** Claude Code reached its usage limit, so the run couldn't go on.",
+          `**What to do:** Wait for the limit to reset, then ${RETRY_HINT}. The launcher doesn't retry by itself.`,
+          "`/retry` starts this step again; anything it hadn't pushed is thrown away.",
+        ].join("\n\n"),
       );
     });
 
@@ -845,6 +853,221 @@ describe("launcher", () => {
       await started.promise;
       await r.launcher.stop();
       expect(r.tracker.comments).toEqual([]);
+    });
+  });
+
+  describe("why a step failed (#74)", () => {
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const later = "2026-12-04T11:00:00Z";
+    const planDone: RunRecord = { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY };
+    const buildDone: RunRecord = { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 };
+    const lastOf = (r: Rig, command: RunRecord["command"]): RunRecord | undefined => r.ledger.runs.filter((run) => run.command === command).at(-1);
+    const prDone = { outcome: "done", marker: { kind: "result", value: "pr", pr: 30 } } as const;
+    const reactionEvent: LauncherEvent = {
+      type: "reaction",
+      repo: REPO,
+      id: "reaction:5001:4001",
+      issue: 7,
+      commentId: 5001,
+      reactionId: 4001,
+      userId: HUMAN,
+      content: "+1",
+      createdAt: AT,
+    };
+
+    it("a fix that finds an old branch in the way says so, naming the PR's branch and the command that removes it", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ reviews: [verdictReview(6001, "changes")] }) }));
+      r.ledger.runs.push(planDone, buildDone);
+      r.runner.replies.set("review", { commentIds: [6001] });
+      r.runner.replies.set("fix", { outcome: "failed", failureCode: "branch-in-the-way" });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(30);
+      const body = r.tracker.comments[0]?.body ?? "";
+      expect(body).toContain(`🙋 **The fix couldn't start: an old branch is in the way**`);
+      expect(body).toContain(`a branch called \`${HEAD_REF}\``);
+      expect(body).toContain(`\`git branch -d ${HEAD_REF}\``);
+      expect(body).toContain("`/retry` won't help until that is done");
+      expect(lastOf(r, "fix")).toEqual(expect.objectContaining({ outcome: "failed", failureCode: "branch-in-the-way" }));
+      expect(lastOf(r, "handback")?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:fix:/);
+    });
+
+    it("a failed run's code is in its ledger record and in the 'run finished' log line", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "crashed" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ outcome: "failed", failureCode: "crashed" }));
+      expect(r.logs.some((line) => line.includes("run finished: pickup failed") && line.includes('"failureCode":"crashed"'))).toBe(true);
+    });
+
+    it("the comment tells where to look in the log: the time the run started, in UTC", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "crashed" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      const started = lastOf(r, "pickup")?.startedAt ?? "";
+      expect(started).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/);
+      const when = `${started.slice(0, 10)} ${started.slice(11, 16)} UTC`;
+      expect(r.tracker.comments[0]?.body).toContain(`look for the run that started at ${when}`);
+    });
+
+    it("a run that didn't fail has no code, even if the runner sent one", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "timeout", failureCode: "crashed" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ outcome: "timeout" }));
+      expect(lastOf(r, "pickup")).not.toHaveProperty("failureCode");
+      const ok = await rig();
+      ok.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+      await ok.sources[0]?.emit(labelled());
+      await settle(ok.launcher);
+      expect(lastOf(ok, "pickup")).not.toHaveProperty("failureCode");
+    });
+
+    it("a code that isn't on the list is left out and logged, and the comment gets the general wording", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "made-up" as never });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ outcome: "failed" }));
+      expect(lastOf(r, "pickup")).not.toHaveProperty("failureCode");
+      expect(r.logs.some((line) => line.includes("isn't on the list"))).toBe(true);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.body).toContain("the plan run failed");
+      expect(r.tracker.comments[0]?.body).toContain("The launcher's log has the reason");
+    });
+
+    it("a failed run that gave no code gets the general wording and a pointer to the log", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed" });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(lastOf(r, "pickup")).not.toHaveProperty("failureCode");
+      expect(r.tracker.comments[0]?.body).toContain(`the plan run failed. To start it again, ${RETRY_HINT}. The launcher's log has the reason`);
+    });
+
+    it("the same failure event twice posts one comment", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "crashed" });
+      await r.sources[0]?.emit(labelled());
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.ledger.runs.filter((run) => run.command === "handback")).toHaveLength(1);
+    });
+
+    describe("a step that couldn't start leaves its trigger unused, and says why", () => {
+      const errors: [string, () => Error, string][] = [
+        ["no-token", () => new TokenUnavailableError(`${UNLIKELY} token`), "I couldn't read the GitHub token"],
+        ["setup", () => new RunnerConfigError(`${UNLIKELY} setting`), "the project's settings need fixing"],
+      ];
+
+      /** What every one of these cases checks, whichever trigger started the step. */
+      const saysWhy = (r: Rig, command: "pickup" | "build", code: string, why: string): void => {
+        const step = command === "pickup" ? "plan" : "build";
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.number).toBe(7);
+        const body = r.tracker.comments[0]?.body ?? "";
+        expect(body.startsWith(`🙋 **The ${step} couldn't start: ${why}**`)).toBe(true);
+        expect(body).toContain("Nothing was started, so no work was lost.");
+        // Neither the error's message nor a path it carried reaches GitHub, or the ledger.
+        expect(body).not.toMatch(/PLANTED|\/home\//);
+        expect(JSON.stringify(r.ledger.runs)).not.toMatch(/PLANTED|\/home\//);
+        const record = lastOf(r, command);
+        expect(record).toEqual(expect.objectContaining({ outcome: "failed", failureCode: code }));
+        expect(record).not.toHaveProperty("triggerCommentId");
+        expect(record).not.toHaveProperty("triggerReactionId");
+        expect(record).not.toHaveProperty("retryCommentId");
+      };
+
+      describe.each(errors)("%s", (code, make, why) => {
+        it("an /approve", async () => {
+          const r = await rig();
+          r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+          await r.sources[0]?.emit(labelled());
+          await settle(r.launcher);
+          r.tracker.comments.length = 0;
+          r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+          r.runner.replies.set("build", async () => Promise.reject(make()));
+          await r.sources[0]?.emit(commentEvent(5002, approve.body));
+          await settle(r.launcher);
+          saysWhy(r, "build", code, why);
+          // Once it is fixed, the same comment, edited, starts the build.
+          r.runner.replies.set("build", prDone);
+          await r.sources[0]?.emit(commentEvent(5002, approve.body, later));
+          await settle(r.launcher);
+          expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "build", "build"]);
+          expect(lastOf(r, "build")).toEqual(expect.objectContaining({ outcome: "done", triggerCommentId: 5002 }));
+        });
+
+        it("a 👍", async () => {
+          const r = await rig();
+          r.ledger.runs.push(planDone);
+          r.tracker.states.set(7, ticket({ comments: [{ ...planComment, reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }));
+          r.runner.replies.set("build", async () => Promise.reject(make()));
+          await r.sources[0]?.emit(reactionEvent);
+          await settle(r.launcher);
+          saysWhy(r, "build", code, why);
+          // A launcher that starts again, with the fault fixed, builds from the same 👍.
+          await r.launcher.stop();
+          const source = new FakeSource();
+          const launcher = createLauncher({
+            sources: [source],
+            tracker: r.tracker,
+            runner: r.runner,
+            ledger: r.ledger,
+            active: r.active,
+            projects: [project()],
+            log: createLogger({ write: () => undefined }),
+          });
+          await launcher.start();
+          r.runner.replies.set("build", prDone);
+          await source.emit(reactionEvent);
+          await settle(launcher);
+          expect(r.runner.requests.map((q) => q.command)).toEqual(["build", "build"]);
+          expect(lastOf(r, "build")).toEqual(expect.objectContaining({ outcome: "done", triggerReactionId: 4001 }));
+        });
+
+        it("a /retry", async () => {
+          const r = await rig();
+          r.tracker.states.set(7, ticket({ comments: [{ id: 6100, authorId: HUMAN, body: "/retry" }] }));
+          r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "failed", commentIds: [] });
+          r.runner.replies.set("pickup", async () => Promise.reject(make()));
+          await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+          await settle(r.launcher);
+          saysWhy(r, "pickup", code, why);
+          r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+          await r.sources[0]?.emit(commentEvent(6100, "/retry", later));
+          await settle(r.launcher);
+          expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+          expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ outcome: "done", retryCommentId: 6100 }));
+        });
+      });
+
+      it("an error that carries no code is still a failed run, with the general wording", async () => {
+        const r = await rig();
+        r.runner.replies.set("pickup", async () => Promise.reject(new Error(`${UNLIKELY} boom`)));
+        await r.sources[0]?.emit(labelled());
+        await settle(r.launcher);
+        expect(lastOf(r, "pickup")).toEqual(expect.objectContaining({ outcome: "failed" }));
+        expect(lastOf(r, "pickup")).not.toHaveProperty("failureCode");
+        expect(r.tracker.comments[0]?.body).toContain("The launcher's log has the reason");
+        expect(r.tracker.comments[0]?.body).not.toMatch(/PLANTED|\/home\//);
+      });
+
+      it("an error that names a code that isn't on the list is treated as one that carries none", async () => {
+        const r = await rig();
+        r.runner.replies.set("pickup", async () => Promise.reject(Object.assign(new Error("x"), { failureCode: `${UNLIKELY}` })));
+        await r.sources[0]?.emit(labelled());
+        await settle(r.launcher);
+        expect(lastOf(r, "pickup")).not.toHaveProperty("failureCode");
+        expect(r.tracker.comments[0]?.body).not.toMatch(/PLANTED|\/home\//);
+      });
     });
   });
 

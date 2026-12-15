@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Project } from "./config.js";
 import { markerSchema } from "./markers.js";
-import type { History, ProcessRef, RunOutcome } from "./state.js";
+import { FAILURE_CODES, type FailureCode, type History, type ProcessRef, type RunOutcome } from "./state.js";
 
 /**
  * The runner plug point (ADR 0008): where Claude Code runs. `decide()` picks a step, a `Runner` carries it out and
@@ -45,6 +45,28 @@ export function areCommentIds(ids: readonly unknown[]): ids is number[] {
 
 export const RunOutcomeSchema = z.enum(["done", "question", "failed", "timeout", "cancelled"]);
 
+/** Why a run failed (#74), from the closed list in `state.ts`. Anything outside it is refused. */
+export const FailureCodeSchema = z.enum(FAILURE_CODES);
+
+/**
+ * The failure code an error carries (#74), or `undefined`. A runner that throws because a step can't be run at all (a
+ * locked token store, a bad setting) puts a `failureCode` on the error, so the launcher can say why without importing
+ * the runner's error classes (ADR 0008). Only a value from the closed list counts; an error's message is never read.
+ */
+export function failureCodeOf(error: unknown): FailureCode | undefined {
+  if (typeof error !== "object" || error === null) return undefined;
+  const parsed = FailureCodeSchema.safeParse((error as { failureCode?: unknown }).failureCode);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * True for a branch name a run may work on: letters, digits, `.`, `_`, `/` and `-`, and not starting with `-`. This is
+ * what `createWorktree` accepts, and the only kind of branch name that may be written into a comment (#74).
+ */
+export function isSafeBranchName(name: string): boolean {
+  return /^[A-Za-z0-9._/-]+$/.test(name) && !name.startsWith("-");
+}
+
 /** How a run ended. Validated before a runner returns it, so a malformed result is an error, never a decision. */
 export const RunResult = z.strictObject({
   outcome: RunOutcomeSchema,
@@ -55,10 +77,11 @@ export const RunResult = z.strictObject({
   commentIds: z.array(z.number().int().positive()),
   durationMs: z.number().int().nonnegative(),
   /**
-   * Set only on a `failed` run whose final message said Claude Code hit a usage limit (#54). A flag, never the message:
-   * that text is untrusted, and the launcher only uses this to pick fixed wording for the handback comment.
+   * Set only on a `failed` run, and only when the runner knows why (#74; it replaces the `usageLimit` flag of #54). A
+   * code from a closed list, never text: a final message or an error is untrusted, and the launcher only uses this to pick
+   * fixed wording for the handback comment.
    */
-  usageLimit: z.literal(true).optional(),
+  failureCode: FailureCodeSchema.optional(),
   /**
    * What the run reported about its own cost (#39). Each is present only when the run reported a valid value; absent
    * means unknown, never zero. A run that was stopped or crashed before its final result has none.
@@ -114,6 +137,8 @@ export interface Runner {
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never;
 const outcomesMatch: Same<RunOutcome, z.output<typeof RunOutcomeSchema>> = true;
 void outcomesMatch;
+const failureCodesMatch: Same<FailureCode, z.output<typeof FailureCodeSchema>> = true;
+void failureCodesMatch;
 
 /**
  * The slash command (`claude/commands/`) and argument a request runs. A restarted step that has answers to read gets
