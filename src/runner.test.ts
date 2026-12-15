@@ -1,8 +1,18 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
-import { promptFor, RunOutcomeSchema, RunResult, sessionToResume, type RunRequest, type Runner } from "./runner.js";
-import type { History, RunRecord } from "./state.js";
+import {
+  failureCodeOf,
+  FailureCodeSchema,
+  isSafeBranchName,
+  promptFor,
+  RunOutcomeSchema,
+  RunResult,
+  sessionToResume,
+  type RunRequest,
+  type Runner,
+} from "./runner.js";
+import { FAILURE_CODES, type History, type RunRecord } from "./state.js";
 
 const SHA = "a".repeat(40);
 const valid = { outcome: "done", marker: null, sessionId: "abc-123", commentIds: [5, 6], durationMs: 1200 };
@@ -42,6 +52,70 @@ describe("RunResult", () => {
     ["an extra field", { token: "ghp_x" }],
   ])("rejects %s", (_name, over) => {
     expect(RunResult.safeParse({ ...valid, ...over }).success).toBe(false);
+  });
+});
+
+describe("why a run failed (#74)", () => {
+  const CODES = ["branch-in-the-way", "workspace", "no-token", "setup", "could-not-start", "usage-limit", "crashed", "no-result"];
+
+  it("the closed list is the one in the ledger's types, in the same order", () => {
+    expect(FailureCodeSchema.options).toEqual(CODES);
+    expect([...FAILURE_CODES]).toEqual(CODES);
+  });
+
+  it.each(CODES)("a failed result may carry the code %s", (failureCode) => {
+    expect(RunResult.parse({ ...valid, outcome: "failed", failureCode }).failureCode).toBe(failureCode);
+  });
+
+  it("a result needs no code", () => {
+    expect(RunResult.parse(valid)).not.toHaveProperty("failureCode");
+  });
+
+  it.each([
+    ["an unknown code", { failureCode: "boom" }],
+    ["free text", { failureCode: "the clone has a branch /home/someone/x" }],
+    ["an empty code", { failureCode: "" }],
+    ["a number", { failureCode: 3 }],
+    ["the old usage-limit flag, which the code replaces", { usageLimit: true }],
+  ])("rejects %s", (_name, over) => {
+    expect(RunResult.safeParse({ ...valid, outcome: "failed", ...over }).success).toBe(false);
+  });
+
+  describe("failureCodeOf", () => {
+    it.each(CODES)("reads %s off an error", (code) => {
+      expect(failureCodeOf(Object.assign(new Error("x"), { failureCode: code }))).toBe(code);
+    });
+
+    it.each([
+      ["an error with no code", new Error("could not get a GitHub token")],
+      ["an error with an unknown code", Object.assign(new Error("x"), { failureCode: "boom" })],
+      ["an error whose code is text it made up", Object.assign(new Error("x"), { failureCode: "PLANTED /home/x" })],
+      ["a code that isn't a string", { failureCode: 5 }],
+      ["a string", "setup"],
+      ["null", null],
+      ["undefined", undefined],
+      ["a number", 3],
+    ])("finds none on %s", (_name, thrown) => {
+      expect(failureCodeOf(thrown)).toBeUndefined();
+    });
+
+    it("never reads an error's message", () => {
+      expect(failureCodeOf(new Error("setup"))).toBeUndefined();
+      expect(failureCodeOf(new Error("no-token"))).toBeUndefined();
+    });
+  });
+
+  describe("isSafeBranchName", () => {
+    it.each(["krispy/12-widgets", "main", "release/1.2_x", "a.b/c-d"])("accepts %j", (name) => {
+      expect(isSafeBranchName(name)).toBe(true);
+    });
+
+    it.each(["", "-x", "--upload-pack=x", "a b", "a;b", "$(id)", "a`b`", "a\nb", "a'b", 'a"b', "a\\b", "ünï", "a@{1}"])(
+      "rejects %j",
+      (name) => {
+        expect(isSafeBranchName(name)).toBe(false);
+      },
+    );
   });
 });
 

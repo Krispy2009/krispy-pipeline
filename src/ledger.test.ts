@@ -182,6 +182,41 @@ describe("ledger", () => {
     await expect(createLedger(file).append(record(over))).rejects.toBeInstanceOf(LedgerError);
   });
 
+  describe("a failure code (#74)", () => {
+    it.each(["branch-in-the-way", "workspace", "no-token", "setup", "could-not-start", "usage-limit", "crashed", "no-result"] as const)(
+      "round-trips a failed run's code %s",
+      async (failureCode) => {
+        const failed = record({ command: "fix", outcome: "failed", failureCode });
+        await createLedger(file).append(failed);
+        const [loaded] = await createLedger(file).load();
+        expect(loaded).toEqual(failed);
+        expect(loaded?.failureCode).toBe(failureCode);
+      },
+    );
+
+    it("still loads a ledger written without it", async () => {
+      await createLedger(file).append(record({ outcome: "failed" }));
+      const [loaded] = await createLedger(file).load();
+      expect(loaded).not.toHaveProperty("failureCode");
+    });
+
+    it.each([
+      ["a code that isn't on the list", { failureCode: "boom" }],
+      ["free text in its place", { failureCode: "the clone has a branch /home/someone/x" }],
+      ["an empty code", { failureCode: "" }],
+    ])("refuses %s", async (_name, over) => {
+      await expect(createLedger(file).append(record(over as unknown as Partial<RunRecord>))).rejects.toBeInstanceOf(LedgerError);
+    });
+
+    it("refuses to load a file that holds a code from outside the list", async () => {
+      await createLedger(file).append(record({ outcome: "failed" }));
+      const text = JSON.parse(await readFile(file, "utf8")) as { runs: Record<string, unknown>[] };
+      text.runs[0] = { ...text.runs[0], failureCode: "boom" };
+      await writeFile(file, JSON.stringify(text));
+      await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+    });
+  });
+
   it("still loads a ledger written before #37, with its ready records", async () => {
     const legacy = { repo: "acme/widgets", issue: 7, command: "ready", outcome: "done", commentIds: [7001], headSha: "a".repeat(40) };
     await createLedger(file).append(record());

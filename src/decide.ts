@@ -2,7 +2,8 @@ import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import { lastMarker, parseMarkers } from "./markers.js";
-import type { Claim, History, PrState, RunCommand, RunOutcome, RunRecord, TicketState } from "./state.js";
+import { isSafeBranchName } from "./runner.js";
+import { FAILURE_CODES, type Claim, type FailureCode, type History, type PrState, type RunCommand, type RunOutcome, type RunRecord, type TicketState } from "./state.js";
 
 /**
  * The launcher's brain (ADR 0008): given an event, the ticket's current state and the run ledger, choose the one next
@@ -51,6 +52,11 @@ export interface Decision {
    * `run-finished` event it answers. The ledger records it so the comment is posted once.
    */
   failedRunId?: string;
+  /**
+   * `handback` about a failed run (#74): the whole comment, in fixed words, when one line isn't enough. `reason` stays the
+   * one sentence for the log. Without it the comment is `reason` in the usual hand-back wrapper.
+   */
+  comment?: string;
 }
 
 /** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
@@ -61,8 +67,13 @@ export interface RunFinished {
   issue: number;
   command: RunCommand;
   outcome: RunOutcome;
-  /** The run failed because Claude Code hit a usage limit. A flag only: the run's own text never gets here (#54). */
-  usageLimit?: boolean;
+  /**
+   * Why the run failed (#74; it replaces the `usageLimit` flag of #54): a code from a closed list. Absent when the runner
+   * didn't say. The run's own text never gets here, and a value outside the list is treated as absent.
+   */
+  failureCode?: FailureCode;
+  /** When the launcher started the run (ISO, UTC). The comment tells a person where to look in the log. */
+  startedAt?: string;
   /**
    * The IDs of the comments and reviews this run created, as the launcher recorded them. IDs only: the run's own text
    * never gets here. A run that ended `question` is checked against these (#62).
@@ -755,7 +766,7 @@ function onRunFinished(
   config: DecideConfig,
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
-  if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs);
+  if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   // A `review` run doesn't ask questions, so it keeps the path below.
   if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs);
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
@@ -772,14 +783,165 @@ function restartHint(command: RunCommand): string | undefined {
 
 const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: "build", review: "review", fix: "fix" };
 
+/** `YYYY-MM-DD HH:MM UTC` from an ISO time the launcher wrote, or `undefined` when it isn't one. */
+function utcTime(iso: string | undefined): string | undefined {
+  const match = iso === undefined ? null : /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(iso);
+  return match === null || match[1] === undefined || match[2] === undefined ? undefined : `${match[1]} ${match[2]} UTC`;
+}
+
+/** Where to look for the reason. The log has it; a comment never does (#74). */
+function logPointer(startedAt: string | undefined): string {
+  const when = utcTime(startedAt);
+  return when === undefined
+    ? "The launcher's log has the details."
+    : `The launcher's log has the details: look for the run that started at ${when}.`;
+}
+
+/** What one failure says, before it is laid out. Every string here is fixed, or a number or a checked branch name. */
+interface Explained {
+  head: string;
+  why: string;
+  /** One item is a sentence after the label; more are a numbered list. */
+  todo: readonly string[];
+  /** The run got going, so a retry throws away what it hadn't pushed. Otherwise nothing was started. */
+  started: boolean;
+  /** The reason is in the launcher's log, so the comment says when to look. */
+  log: boolean;
+}
+
+/** Capitalises the first letter, for a hint that starts a sentence. */
+const sentence = (text: string): string => text.charAt(0).toUpperCase() + text.slice(1);
+
+/**
+ * The words for each failure code (#74). `branch` is the PR's head branch from the ticket, already checked, or `undefined`.
+ * Nothing from the run or from an error comes in: the runner picked a code from a closed list, and these are the sentences
+ * for it.
+ */
+function explainFailure(code: FailureCode, step: string, command: RunCommand, retry: string, branch: string | undefined): Explained {
+  const couldntStart = `The ${step} couldn't start`;
+  switch (code) {
+    case "branch-in-the-way":
+      return {
+        head: `${couldntStart}: an old branch is in the way`,
+        why:
+          `the launcher's copy of this repo still has a branch ${branch === undefined ? "with the same name as the PR's" : `called \`${branch}\``}. ` +
+          "I don't replace a branch I didn't make, in case it holds someone's work.",
+        todo: [
+          branch === undefined
+            ? "On the launcher machine, in its copy of this repo, find that branch with `git branch` and remove it with `git branch -d <its name>`"
+            : `On the launcher machine, in its copy of this repo, run \`git branch -d ${branch}\``,
+          "If git refuses, the branch is in use or may hold unsaved work, so look at it before deleting it",
+          sentence(retry),
+        ],
+        started: false,
+        log: false,
+      };
+    case "workspace":
+      return {
+        head: `${couldntStart}: I couldn't prepare a copy of the repo`,
+        why: "fetching the repo or setting up a working copy of it failed.",
+        todo: [
+          "Check the network and the free disk space on the launcher machine, and that the PR's branch (for a fix) still exists on GitHub",
+          sentence(retry),
+        ],
+        started: false,
+        log: true,
+      };
+    case "no-token":
+      return {
+        head: `${couldntStart}: I couldn't read the GitHub token`,
+        why: "the launcher couldn't get the token from the GitHub CLI's password store.",
+        todo: ["On the launcher machine, log in to unlock the keyring, or run `gh auth login`", sentence(retry)],
+        started: false,
+        log: false,
+      };
+    case "setup":
+      return {
+        head: `${couldntStart}: the project's settings need fixing`,
+        why: "the launcher machine's settings for this project didn't pass the launcher's checks, so nothing was run.",
+        todo: [
+          "Fix the setting that the launcher's log names",
+          "Restart the launcher: it reads the settings only when it starts",
+          sentence(retry),
+        ],
+        started: false,
+        log: true,
+      };
+    case "could-not-start":
+      return {
+        head: `${couldntStart}: Claude Code didn't launch`,
+        why: "the launcher couldn't start Claude Code. It may not be installed, or the launcher can't find it.",
+        todo: ["Install Claude Code on the launcher machine, or fix the `PATH` the launcher runs with", "Restart the launcher", sentence(retry)],
+        started: false,
+        log: true,
+      };
+    case "usage-limit":
+      return {
+        head: `The ${step} stopped: Claude Code hit its usage limit`,
+        why: "Claude Code reached its usage limit, so the run couldn't go on.",
+        todo: [`Wait for the limit to reset, then ${retry}. The launcher doesn't retry by itself`],
+        started: true,
+        log: false,
+      };
+    case "crashed":
+      return {
+        head: `The ${step} stopped partway`,
+        why: "Claude Code stopped with an error, or without a final result.",
+        todo: [sentence(retry)],
+        started: true,
+        log: true,
+      };
+    case "no-result": {
+      const made = command === "pickup" ? "a plan" : command === "build" ? "a PR" : "a result";
+      return {
+        head: `The ${step} run finished without ${made}`,
+        why: "Claude Code ended cleanly, but without the marker that says what it produced.",
+        todo: [`Look at the ticket for anything this run posted. If there is nothing, ${retry}`],
+        started: true,
+        log: false,
+      };
+    }
+  }
+}
+
+/** Lays an explanation out: what happened, why, what to do, and whether any work was lost. */
+function failureComment(explained: Explained, startedAt: string | undefined): string {
+  const { head, why, todo, started, log } = explained;
+  const parts = [`🙋 **${head}**`, `**Why:** ${why}${log ? ` ${logPointer(startedAt)}` : ""}`];
+  parts.push(
+    todo.length === 1
+      ? `**What to do:** ${todo[0] ?? ""}.`
+      : `**What to do**\n${todo.map((item, index) => `${index + 1}. ${item}`).join("\n")}`,
+  );
+  parts.push(
+    started
+      ? "`/retry` starts this step again; anything it hadn't pushed is thrown away."
+      : "Nothing was started, so no work was lost. `/retry` won't help until that is done.",
+  );
+  return parts.join("\n\n");
+}
+
+/** The comment for a run that hit `limits.runMinutes`. */
+function timeoutComment(step: string, runMinutes: number, retry: string): string {
+  return [
+    `🙋 **The ${step} ran out of time**`,
+    `**Why:** it was still working after ${runMinutes} minutes, the limit set by \`limits.runMinutes\` for this project.`,
+    `**What to do:** ${sentence(retry)}. A ticket that times out twice probably needs splitting into smaller tickets.`,
+    "`/retry` starts this step again; anything it hadn't pushed is thrown away.",
+  ].join("\n\n");
+}
+
 /**
  * A `pickup`, `build`, `review` or `fix` run ended `failed` or `timeout` (#54): tell a person once, so the ticket doesn't
  * look like it is still working. The comment goes on the PR for a review or fix when there is an open one, else on the
- * issue. It is built only from the command, the outcome and fixed sentences; the run's own text is untrusted and never
- * reaches here, only the `usageLimit` flag that picks one extra sentence. It starts no step, so `/stop` doesn't matter.
- * `cancelled` isn't handled here: that is a person stopping the launcher.
+ * issue. It says why and what to do, from the failure code the runner picked (#74): a code from a closed list, turned into
+ * fixed sentences here. The run's own text and any error's message are untrusted and never reach this function; the only
+ * values from outside that appear are the step, `limits.runMinutes`, the run's start time and, for a refused branch, the
+ * PR's head branch, and only if it is a name a run could have worked on. A failure with no code, or one that isn't on
+ * the list, gets the general wording and a pointer to the log. It starts no step, so `/stop` doesn't matter. `cancelled`
+ * isn't handled here: that is a person stopping the launcher.
  */
-function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunRecord[]): Decision {
+function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
   const hint = restartHint(event.command);
   const step = STEP_NAME[event.command];
   if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
@@ -787,13 +949,36 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
     return ignore("this failed run was already handed back");
   }
   const onPr = (event.command === "review" || event.command === "fix") && state.pr?.open === true;
-  const limit = event.usageLimit === true ? ". Claude Code hit its usage limit, so wait for it to reset before restarting" : "";
-  return {
-    action: "handback",
-    reason: `the ${step} run ${event.outcome === "timeout" ? "timed out" : "failed"}${limit}. To start it again, ${hint}`,
+  const where = {
     issue: state.issue,
     failedRunId: event.id,
     ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+  };
+  if (event.outcome === "timeout") {
+    return {
+      action: "handback",
+      reason: `the ${step} run timed out. To start it again, ${hint}`,
+      comment: timeoutComment(step, config.limits.runMinutes, hint),
+      ...where,
+    };
+  }
+  const code = FAILURE_CODES.find((known) => known === event.failureCode);
+  if (code === undefined) {
+    const when = utcTime(event.startedAt);
+    return {
+      action: "handback",
+      reason: `the ${step} run failed. To start it again, ${hint}. The launcher's log has the reason${when === undefined ? "" : `: look for the run that started at ${when}`}`,
+      ...where,
+    };
+  }
+  // The PR's branch is a value from GitHub: it is used only for the step that works on it, and only if it is a safe name.
+  const head = event.command === "fix" ? state.pr?.headRef : undefined;
+  const branch = head !== undefined && isSafeBranchName(head) ? head : undefined;
+  return {
+    action: "handback",
+    reason: `the ${step} run failed (${code}). To start it again, ${hint}`,
+    comment: failureComment(explainFailure(code, step, event.command, hint, branch), event.startedAt),
+    ...where,
   };
 }
 

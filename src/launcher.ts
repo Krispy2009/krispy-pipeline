@@ -10,8 +10,17 @@ import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
 import { createQueue } from "./queue.js";
 import { recoverClaims } from "./recover.js";
-import { sessionToResume, type RunBranch, type Runner, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
-import type { Claim, RunRecord, TicketState } from "./state.js";
+import {
+  failureCodeOf,
+  FailureCodeSchema,
+  sessionToResume,
+  type RunBranch,
+  type Runner,
+  type RunnerCommand,
+  type RunRequest,
+  type RunResult,
+} from "./runner.js";
+import type { Claim, FailureCode, RunRecord, TicketState } from "./state.js";
 import type { MergeResult, Tracker } from "./tracker.js";
 
 /**
@@ -398,6 +407,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const startedAt = iso();
     log.info(`run started: ${command}`, { mark: command, repo, issue, pr: decision.pr });
     let result: RunResult | undefined;
+    // What a runner that threw says about why (#74): a code on the error, never its message.
+    let thrown: unknown;
     try {
       // Written before Claude starts: if it can't be, the step doesn't start, and it is recorded as failed below. From
       // here a launcher that dies leaves a claim that says the step may have done something (#64).
@@ -407,12 +418,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         onProcess: (process) => active.replace(claim.runId, { ...running, process }),
       });
     } catch (error) {
+      thrown = error;
       log.error("the runner couldn't run the step", { repo, issue, command, error });
     }
     // A run that ends `failed` while the launcher is stopping was most likely killed by the same stop (systemd signals the
     // whole unit, Claude and `git` included), so it is recorded as interrupted and requeued, never as a failed attempt.
     const ended = result?.outcome ?? "failed";
     const outcome = stopping !== undefined && ended === "failed" ? "cancelled" : ended;
+    const failureCode = failureCodeFor(outcome, result, thrown, { repo, issue, command });
     const writtenFrom = command === "pickup" && outcome === "done" ? await sameBody(repo, issue, state.bodyHash) : undefined;
     const planId = command === "build" ? decision.planId : result?.marker?.kind === "plan" ? result.marker.id : undefined;
     // On a `pickup`: the newest issue comment the run was decided with, so a later `/retry` knows which `/stop` is new.
@@ -446,6 +459,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+      ...(failureCode === undefined ? {} : { failureCode }),
       ...(writtenFrom === undefined ? {} : { bodyHash: writtenFrom }),
       // What the run reported about its cost, only when it reported it: absent means unknown, never zero (#39).
       ...(result?.costUsd === undefined ? {} : { costUsd: result.costUsd }),
@@ -465,6 +479,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       issue,
       comments: record.commentIds.length,
       ms: result?.durationMs,
+      failureCode,
     });
     if (stopping !== undefined) return;
 
@@ -476,7 +491,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       command,
       outcome,
       commentIds: record.commentIds,
-      ...(result?.usageLimit === true ? { usageLimit: true } : {}),
+      startedAt,
+      ...(failureCode === undefined ? {} : { failureCode }),
     };
     try {
       const after = await tracker.read(repo, issue);
@@ -486,6 +502,26 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
     }
+  }
+
+  /**
+   * Why a run ended `failed` (#74): the code on its result, or on the error the runner threw. Kept only for a run recorded
+   * `failed`, so a stop recorded as `cancelled` has none. A value outside the closed list is dropped and logged, because
+   * the strict ledger would refuse the whole record for it.
+   */
+  function failureCodeFor(
+    outcome: RunResult["outcome"],
+    result: RunResult | undefined,
+    thrown: unknown,
+    where: { repo: string; issue: number; command: RunnerCommand },
+  ): FailureCode | undefined {
+    if (outcome !== "failed") return undefined;
+    const given: unknown = result === undefined ? failureCodeOf(thrown) : result.failureCode;
+    if (given === undefined) return undefined;
+    const parsed = FailureCodeSchema.safeParse(given);
+    if (parsed.success) return parsed.data;
+    log.warn("the runner gave a failure code that isn't on the list; it is left out", where);
+    return undefined;
   }
 
   /**
@@ -515,7 +551,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
     const startedAt = iso();
-    const id = await tracker.comment(repo, decision.pr ?? issue, `🙋 **Handing this back to you:** ${decision.reason}.`);
+    // A failed run brings its own comment (#74), written in fixed words; every other hand-back is one sentence in a wrapper.
+    const body = decision.comment ?? `🙋 **Handing this back to you:** ${decision.reason}.`;
+    const id = await tracker.comment(repo, decision.pr ?? issue, body);
     await ledger.append({
       repo,
       issue,
