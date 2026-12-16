@@ -184,7 +184,7 @@ export class FakeGitHub implements GitHubClient {
 
   private body(repo: FakeRepo, rest: string, query: URLSearchParams): unknown {
     if (rest === "/issues/events") return [...repo.issueEvents].reverse();
-    if (rest === "/issues") return repo.issues;
+    if (rest === "/issues") return page(repo.issues, query);
     if (rest === "/issues/comments") {
       // GitHub's `since` is treated as inclusive here, so boundary dedupe is exercised.
       const since = Date.parse(query.get("since") ?? "1970-01-01T00:00:00Z");
@@ -205,6 +205,12 @@ export class FakeGitHub implements GitHubClient {
     }
     const reviews = /^\/pulls\/(\d+)\/reviews$/.exec(rest);
     if (reviews !== null) return page(repo.reviews[Number(reviews[1])] ?? [], query);
+    // One issue's own events, oldest first, as GitHub lists them (the repo-wide list above is newest first).
+    const ofIssue = /^\/issues\/(\d+)\/events$/.exec(rest);
+    if (ofIssue !== null) {
+      const mine = repo.issueEvents.filter((e) => (e as { issue?: { number?: number } }).issue?.number === Number(ofIssue[1]));
+      return page(mine, query);
+    }
     const issue = /^\/issues\/(\d+)$/.exec(rest);
     if (issue !== null) {
       const found = repo.issues.find((i) => (i as { number: number }).number === Number(issue[1]));

@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { GitHubApiError, GitHubGraphQLError } from "../github/errors.js";
 import type { LauncherEvent } from "../events.js";
 import { bodyHash } from "../events.js";
-import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, SHA_A, SHA_B } from "../testing/fake-github.js";
+import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, labeledEvent, SHA_A, SHA_B } from "../testing/fake-github.js";
 import { combineChecks, GitHubTracker } from "./github.js";
 
 const REPO = "acme/widgets";
@@ -38,8 +38,8 @@ describe("GitHubTracker.read", () => {
       bodyHash: bodyHash("Add widgets"),
       labels: ["agent:build"],
       comments: [
-        { id: 10, authorId: HUMAN, body: "/approve" },
-        { id: 11, authorId: 2002, body: "later" },
+        { id: 10, authorId: HUMAN, body: "/approve", createdAt: AT },
+        { id: 11, authorId: 2002, body: "later", createdAt: AT },
       ],
     });
   });
@@ -159,10 +159,10 @@ describe("GitHubTracker.read", () => {
       );
       const state = await tracker.read(REPO, 7);
       expect(state.pr?.comments).toEqual([
-        { id: 20, authorId: HUMAN, body: "/retry" },
-        { id: 21, authorId: 2002, body: "later on the PR" },
+        { id: 20, authorId: HUMAN, body: "/retry", createdAt: AT },
+        { id: 21, authorId: 2002, body: "later on the PR", createdAt: AT },
       ]);
-      expect(state.comments).toEqual([{ id: 10, authorId: HUMAN, body: "on the issue" }]);
+      expect(state.comments).toEqual([{ id: 10, authorId: HUMAN, body: "on the issue", createdAt: AT }]);
     });
 
     it("takes authorship from the numeric ID, never from the login, and drops a deleted user's comment", async () => {
@@ -174,7 +174,7 @@ describe("GitHubTracker.read", () => {
       const ghost = ghComment(21, REPO, 30, HUMAN, "/retry", AT);
       ghost.user = null;
       repo.comments.push(spoof, ghost);
-      expect((await tracker.read(REPO, 7)).pr?.comments).toEqual([{ id: 20, authorId: 999, body: "/retry" }]);
+      expect((await tracker.read(REPO, 7)).pr?.comments).toEqual([{ id: 20, authorId: 999, body: "/retry", createdAt: AT }]);
     });
 
     it("reads more than one page", async () => {
@@ -280,6 +280,85 @@ describe("GitHubTracker.read", () => {
   it("fails when the issue can't be read, rather than guessing", async () => {
     const { tracker } = setup();
     await expect(tracker.read(REPO, 99)).rejects.toThrow();
+  });
+});
+
+describe("GitHubTracker.openTickets (#65)", () => {
+  it("lists the open labelled issues and the issues of open pipeline PRs, each once, smallest first", async () => {
+    const { github, tracker } = setup();
+    const repo = github.repo(REPO);
+    repo.issues.push(ghIssue(3, "Another"), { ...(ghIssue(9, "a PR, which /issues also lists") as object), pull_request: {} });
+    repo.pulls.push(
+      ghPull(30, REPO, "krispy/12-gadgets", SHA_A),
+      // Issue 7 is already listed by its label.
+      ghPull(31, REPO, "krispy/7-widgets", SHA_B),
+      // A fork can name a branch `krispy/…` too, and a branch that isn't the pipeline's names no ticket.
+      ghPull(32, "evil/widgets", "krispy/13-fork", SHA_B),
+      ghPull(33, REPO, "feature/14-other", SHA_B),
+    );
+    expect(await tracker.openTickets(REPO, "agent:build")).toEqual([3, 7, 12]);
+    expect(github.calls).toContain("/repos/acme/widgets/issues?state=open&labels=agent%3Abuild&per_page=100&page=1");
+  });
+
+  it("is empty when nothing is labelled and no PR is open", async () => {
+    const github = new FakeGitHub();
+    github.repo(REPO);
+    expect(await new GitHubTracker(github).openTickets(REPO, "agent:build")).toEqual([]);
+  });
+
+  it("reads more than one page of issues", async () => {
+    const github = new FakeGitHub();
+    const repo = github.repo(REPO);
+    for (let number = 1; number <= 130; number++) repo.issues.push(ghIssue(number, `Issue ${number}`));
+    const found = await new GitHubTracker(github).openTickets(REPO, "agent:build");
+    expect(found).toHaveLength(130);
+    expect(found[129]).toBe(130);
+  });
+});
+
+describe("GitHubTracker.labelledBy (#65)", () => {
+  const added = (id: number, actorId: number, at: string, label = "agent:build", issue = 7): unknown => labeledEvent(id, issue, label, actorId, at);
+
+  it("gives the numeric ID of whoever added the label last, and when", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issueEvents.push(added(1, 999, "2026-12-01T10:00:00Z"), added(2, HUMAN, AT));
+    expect(await tracker.labelledBy(REPO, 7, "agent:build")).toEqual({ name: "agent:build", actorId: HUMAN, at: AT });
+  });
+
+  it("matches the label without regard to case and reports the name as GitHub has it", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issueEvents.push(added(1, HUMAN, AT, "Agent:Build"));
+    expect(await tracker.labelledBy(REPO, 7, "agent:build")).toEqual({ name: "Agent:Build", actorId: HUMAN, at: AT });
+  });
+
+  it("takes the actor from the numeric ID, never from the login", async () => {
+    const { github, tracker } = setup();
+    const spoof = added(1, 999, AT) as { actor: { id: number; login: string } };
+    spoof.actor = { id: 999, login: "user1001" };
+    github.repo(REPO).issueEvents.push(spoof);
+    expect((await tracker.labelledBy(REPO, 7, "agent:build"))?.actorId).toBe(999);
+  });
+
+  it("ignores other labels, other events and other issues", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issueEvents.push(
+      added(1, HUMAN, AT, "bug"),
+      { ...(added(2, HUMAN, AT) as object), event: "unlabeled" },
+      added(3, HUMAN, AT, "agent:build", 8),
+    );
+    expect(await tracker.labelledBy(REPO, 7, "agent:build")).toBeUndefined();
+  });
+
+  it("is undefined when the newest entry has no actor, and never falls back to an older one", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issueEvents.push(added(1, HUMAN, "2026-12-01T10:00:00Z"), { ...(added(2, HUMAN, AT) as object), actor: null });
+    expect(await tracker.labelledBy(REPO, 7, "agent:build")).toBeUndefined();
+  });
+
+  it("is undefined when the time isn't a time", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issueEvents.push(added(1, HUMAN, "yesterday-ish"));
+    expect(await tracker.labelledBy(REPO, 7, "agent:build")).toBeUndefined();
   });
 });
 
