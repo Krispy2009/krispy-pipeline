@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
@@ -138,6 +138,57 @@ describe("createWorktree", () => {
     expect(git(repo.workdir, "status", "--porcelain")).toBe("");
     const exclude = readFileSync(join(repo.workdir, ".git", "info", "exclude"), "utf8");
     expect(exclude.split("\n").filter((l) => l === ".krispy/")).toHaveLength(1);
+  });
+});
+
+describe("a conflict fix on the PR's branch (#66)", () => {
+  /** The default branch gains a `feature.txt` of its own, which the PR branch has too: the two can't merge without help. */
+  function trunkMoves(): string {
+    const other = join(repo.root, "other");
+    git(repo.root, "clone", repo.origin, other);
+    writeFileSync(join(other, "feature.txt"), "from trunk\n");
+    git(other, "add", ".");
+    git(other, "commit", "-m", "trunk adds feature.txt");
+    git(other, "push", "origin", "trunk");
+    return git(other, "rev-parse", "HEAD");
+  }
+
+  it("gets a worktree at the PR's head, where the default branch conflicts, and a resolved merge pushes without force", async () => {
+    const trunkTip = trunkMoves();
+    const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    expect(git(tree.path, "rev-parse", "HEAD")).toBe(repo.prSha);
+
+    // The merge the prompt runs stops on the conflict and leaves the files for the agent.
+    expect(() => git(tree.path, "merge", "--no-edit", "origin/trunk")).toThrow();
+    expect(git(tree.path, "diff", "--name-only", "--diff-filter=U")).toBe("feature.txt");
+
+    // The check the prompt runs before it commits catches a file that still holds a marker, even once it is staged.
+    git(tree.path, "add", "feature.txt");
+    expect(() => git(tree.path, "diff", "--check", "HEAD")).toThrow();
+
+    writeFileSync(join(tree.path, "feature.txt"), "feature and trunk\n");
+    git(tree.path, "add", "feature.txt");
+    expect(() => git(tree.path, "diff", "--check", "HEAD")).not.toThrow();
+    git(tree.path, "commit", "--no-edit");
+
+    // A merge commit: the PR's own commit first, the default branch's tip second, so the reviewed commits are kept.
+    const merged = git(tree.path, "rev-parse", "HEAD");
+    expect(git(tree.path, "rev-list", "--parents", "-n", "1", "HEAD").split(" ")).toEqual([merged, repo.prSha, trunkTip]);
+
+    git(tree.path, "push", "origin", "HEAD");
+    expect(git(repo.origin, "rev-parse", "krispy/12-widgets")).toBe(merged);
+    // A push that only adds to the branch: the old head is an ancestor of the new one, so no force was needed.
+    expect(() => git(repo.origin, "merge-base", "--is-ancestor", repo.prSha, merged)).not.toThrow();
+  });
+
+  it("replaces a worktree an earlier run left in the middle of a merge", async () => {
+    trunkMoves();
+    const first = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    expect(() => git(first.path, "merge", "--no-edit", "origin/trunk")).toThrow();
+    const second = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
+    expect(second.path).toBe(first.path);
+    expect(git(second.path, "status", "--porcelain")).toBe("");
+    expect(git(second.path, "rev-parse", "HEAD")).toBe(repo.prSha);
   });
 });
 

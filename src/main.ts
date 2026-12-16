@@ -11,7 +11,7 @@ import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type Launc
 import { createLedger, ledgerPath, type Ledger } from "./ledger.js";
 import { createLogger, type Logger } from "./log.js";
 import type { Runner } from "./runner.js";
-import { LocalRunner } from "./runners/local.js";
+import { allowsSyncMerge, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
 import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
 import type { Tracker } from "./tracker.js";
@@ -85,6 +85,24 @@ export function buildConcrete(context: BuildContext): Parts {
   return { tracker: new GitHubTracker(client), runner, sources };
 }
 
+/**
+ * A project config that predates the conflict fix (#66) has no rule for merging the default branch, and it lives outside
+ * this repo, so nothing can add the line for it. A conflicting PR of such a project would get a `sync` that fails to start.
+ * Say so once per project at startup, naming the project and the line, so it is found before a conflict is. The launcher
+ * still starts: every other step works.
+ */
+function warnAboutSyncRule(projects: readonly Project[], config: LauncherConfig, log: Logger): void {
+  if (config.runner !== "local") return;
+  for (const project of projects) {
+    if (allowsSyncMerge(project.allowedTools)) continue;
+    log.warn(
+      `project ${project.id} has no rule for merging the default branch, so a PR of it that conflicts can't be fixed by the launcher. ` +
+        `Add "${SYNC_MERGE_RULE}" to allowedTools in its config and restart`,
+      { project: project.id },
+    );
+  }
+}
+
 /** Loads the config, builds the launcher, starts it and arranges a clean exit on SIGTERM or SIGINT. */
 export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const env = deps.env ?? process.env;
@@ -95,6 +113,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const projects = loadProjects(configDir(env));
   const config = loadLauncherConfig(launcherConfigPath(env));
   checkLauncherConfig(config, projects);
+  warnAboutSyncRule(projects, config, log);
 
   // The sources need a callback into the launcher they feed, and the launcher needs the sources.
   const late: { launcher?: Launcher } = {};

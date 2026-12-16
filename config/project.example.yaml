@@ -37,6 +37,10 @@ allowedTools:
   - Bash(git rev-parse:*)
   - Bash(git fetch origin:*)
   - Bash(git switch:*)
+  # Only for `/sync-pr`, the conflict fix (#66): merges the default branch into the PR's branch. `--no-edit` and an `origin/`
+  # ref are part of the rule, so it allows no other merge. A project config that predates this needs the line added by
+  # hand, and the launcher says at startup which project is missing it.
+  - Bash(git merge --no-edit origin/*)
   - Bash(git add:*)
   - Bash(git commit:*)
   - Bash(git push origin:*)
