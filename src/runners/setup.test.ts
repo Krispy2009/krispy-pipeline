@@ -1,13 +1,15 @@
-import { existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { projectSchema, type Project } from "../config.js";
 import { TokenUnavailableError, type TokenProvider } from "../github/token.js";
 import { failureCodeOf, type RunRequest } from "../runner.js";
 import type { ProcessRef } from "../state.js";
 import { makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { LocalRunner, type LocalRunnerOptions } from "./local.js";
+import { SAVED_DIR, savedPath } from "./saved.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 // The project's `setup` commands (#76), run by `LocalRunner` with real `sh` and the fake Claude.
@@ -364,6 +366,87 @@ describe("setup commands (#76)", () => {
       expect(child).not.toBeNull();
       await until(() => child !== null && !live(child));
       expect(said()).toContain("could not record the run's process");
+    });
+  });
+
+  describe("and the edits an earlier run saved (#77)", () => {
+    const QUESTION = result("Which one?\n<!-- krispy:result=question -->");
+    const patch = (): string => savedPath(repo.workdir, { ticket: 12, command: "build" });
+    const seenStatus = (): { status: string[]; contents: { [path: string]: string | null }; argv: string[] } => JSON.parse(readFileSync(recordPath, "utf8")) as never;
+    const base = { PATH: process.env.PATH ?? "" };
+
+    afterEach(() => {
+      rmSync(join(repo.workdir, SAVED_DIR), { recursive: true, force: true });
+    });
+
+    it("go on after setup: setup sees a clean tree and Claude sees the edits", async () => {
+      scenario({ events: [init, QUESTION], files: { "new.txt": "kept\n", "README.md": "# widgets\nedited\n" } });
+      expect((await runner().run(request("build", []), never)).outcome).toBe("question");
+      expect(existsSync(patch())).toBe(true);
+
+      const during = join(repo.root, "setup-status.txt");
+      scenario({ events: [init, BUILT], read: ["new.txt", "README.md"] });
+      const outcome = await runner().run(
+        request("build", [`git status --porcelain -uall > ${quoted(during)}`, `ls new.txt >> ${quoted(during)} 2>&1; true`]),
+        never,
+      );
+      expect(outcome.outcome).toBe("done");
+      // Setup ran on the fresh copy: nothing changed, and the saved file wasn't there yet.
+      const text = readFileSync(during, "utf8");
+      expect(text).toMatch(/^ls: cannot access 'new.txt'|No such file/m);
+      expect(text).not.toContain("README.md");
+      // Claude ran after the edits were put back.
+      expect(seenStatus().argv[1]).toBe("/build 12 saved=restored");
+      expect(seenStatus().status.sort()).toEqual([" M README.md", "?? new.txt"]);
+      expect(seenStatus().contents["new.txt"]).toBe("kept\n");
+      rmSync(during);
+    });
+
+    it("a setup that fails keeps the patch for the next run", async () => {
+      scenario({ events: [init, QUESTION], files: { "new.txt": "kept\n" } });
+      await runner().run(request("build", []), never);
+      const earlier = readFileSync(patch(), "utf8");
+      rmSync(recordPath);
+
+      scenario({ events: [init, BUILT] });
+      const failed = await runner().run(request("build", ["exit 1"]), never);
+      expect(failed).toMatchObject({ outcome: "failed", failureCode: "setup-command" });
+      expect(existsSync(recordPath)).toBe(false);
+      expect(readFileSync(patch(), "utf8")).toBe(earlier);
+
+      scenario({ events: [init, BUILT], read: ["new.txt"] });
+      await runner().run(request("build", []), never);
+      expect(seenStatus().argv[1]).toBe("/build 12 saved=restored");
+      expect(seenStatus().contents["new.txt"]).toBe("kept\n");
+    });
+
+    it("a setup that is out of time keeps the patch too", async () => {
+      scenario({ events: [init, QUESTION], files: { "new.txt": "kept\n" } });
+      await runner().run(request("build", []), never);
+      scenario({ events: [init, BUILT] });
+      expect((await runner({ timeoutMs: 500 }).run(request("build", ["sleep 0.45; sleep 0.2"]), never)).outcome).toBe("timeout");
+      expect(existsSync(patch())).toBe(true);
+    });
+
+    it("the packages setup installed survive a restore that doesn't apply", async () => {
+      appendFileSync(join(repo.workdir, ".git/info/exclude"), "node_modules/\n");
+      scenario({ events: [init, QUESTION], files: { "README.md": "# mine\n" } });
+      await runner().run(request("build", []), never);
+      // The default branch moves under the saved edit.
+      const other = join(repo.root, "other");
+      execFileSync("git", ["clone", "--quiet", repo.origin, other], { env: base });
+      writeFileSync(join(other, "README.md"), "# theirs\n");
+      for (const args of [["add", "."], ["commit", "-qm", "theirs"], ["push", "-q", "origin", "trunk"]]) {
+        execFileSync("git", args, { cwd: other, env: { ...base, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.com", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.com" } });
+      }
+      scenario({ events: [init, BUILT], read: ["node_modules/pkg/index.js", "README.md"] });
+      await runner().run(request("build", ["mkdir -p node_modules/pkg && echo installed > node_modules/pkg/index.js"]), never);
+      const ran = seenStatus();
+      expect(ran.argv[1]).toBe("/build 12 saved=conflict");
+      expect(ran.contents["node_modules/pkg/index.js"]).toBe("installed\n");
+      expect(ran.contents["README.md"]).toBe("# theirs\n");
+      expect(ran.status).toEqual([]);
+      rmSync(other, { recursive: true, force: true });
     });
   });
 

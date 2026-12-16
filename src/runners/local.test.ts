@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
@@ -18,6 +18,7 @@ import {
   validateAllowedTools,
   type LocalRunnerOptions,
 } from "./local.js";
+import { SAVED_COPY, SAVED_DIR, SAVED_WORK_DAYS, savedPath } from "./saved.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
@@ -36,8 +37,16 @@ interface Scenario {
   ignoreSigterm?: boolean;
   stderr?: string;
   printToken?: boolean;
+  /** Files the run writes in its working directory (null deletes one), as text or as bytes. */
+  files?: { [path: string]: string | null };
+  binary?: { [path: string]: number[] };
+  /** Paths whose text goes into the record. */
+  read?: string[];
 }
 interface Record {
+  /** The lines of `git status --porcelain -uall` as the run started. */
+  status: string[] | null;
+  contents: { [path: string]: string | null };
   argv: string[];
   upstream: string | null;
   cwd: string;
@@ -79,6 +88,8 @@ beforeEach(() => {
 });
 afterEach(async () => {
   for (const ticket of [12, 13]) await removeWorktree(repo.workdir, ticket, { PATH: process.env.PATH ?? "" });
+  // Edits a run left when it asked a question (#77) outlive its worktree, so each test starts without any.
+  rmSync(join(repo.workdir, SAVED_DIR), { recursive: true, force: true });
 });
 
 function scenario(value: Scenario): void {
@@ -981,6 +992,317 @@ describe("LocalRunner reports its process (#64)", () => {
     expect(child).not.toBeNull();
     await until(() => !live(child));
     expect(logs.join("\n")).toContain("could not record the run's process");
+  });
+});
+
+describe("edits kept when a run stops to ask something (#77)", () => {
+  const QUESTION = result("Which one?\n<!-- krispy:result=question -->");
+  const BUILT = result("PR opened.\n<!-- krispy:result=pr pr=32 -->");
+  const FIXED = result("Fixed everything.");
+  const EDITS = { "README.md": "# widgets\nedited by the run\n", "new.txt": "a new file\n", "local.txt": "committed, not pushed\n" };
+  const COMMIT_LOCAL = [["add", "local.txt"], ["commit", "-m", "local only"]];
+  const BIN = [0, 1, 2, 255, 254, 0, 13, 10];
+  const BUILD_KEY = { ticket: 12, command: "build" } as const;
+  const FIX_KEY = { ticket: 12, command: "fix", pr: 32 } as const;
+  const READ = ["README.md", "new.txt", "local.txt", "bin.dat", SAVED_COPY];
+  const patch = (key: { ticket: number; command: "build" | "fix"; pr?: number } = BUILD_KEY): string => savedPath(repo.workdir, key);
+  const said = (): string => logs.join("\n");
+
+  /** A run that edits files, commits one of them without pushing, and stops to ask. */
+  async function ask(make: (over?: Partial<RunRequest>) => RunRequest = build): Promise<void> {
+    scenario({ events: [init, QUESTION], files: EDITS, binary: { "bin.dat": BIN }, git: COMMIT_LOCAL });
+    expect((await runner().run(make(), never)).outcome).toBe("question");
+  }
+  const sorted = (lines: string[] | null): string[] => [...(lines ?? [])].sort();
+
+  describe.each([
+    ["build", build, BUILD_KEY, BUILT, "/build 12"],
+    ["fix", fix, FIX_KEY, FIXED, "/fix-review 32"],
+  ] as const)("a %s that asked a question", (_name, make, key, finished, prompt) => {
+    it("hands its edits, new, deleted, binary and locally committed files too, to the next run of that step", async () => {
+      await ask(make);
+      expect(existsSync(patch(key))).toBe(true);
+      scenario({ events: [init, finished], read: READ });
+      const outcome = await runner().run(make({ answerCommentIds: [501] }), never);
+      expect(outcome.outcome).toBe("done");
+      const ran = seen();
+      expect(ran.argv[1]).toBe(`${prompt} saved=restored answers=501`);
+      expect(sorted(ran.status)).toEqual([" M README.md", "?? bin.dat", "?? local.txt", "?? new.txt"]);
+      expect(ran.contents["README.md"]).toBe(EDITS["README.md"]);
+      expect(ran.contents["new.txt"]).toBe(EDITS["new.txt"]);
+      expect(ran.contents["local.txt"]).toBe(EDITS["local.txt"]);
+      expect(ran.contents["bin.dat"]).not.toBeNull();
+      expect(ran.contents[SAVED_COPY]).toBeNull();
+      expect(said()).toContain(`restored the saved edits of ${key.command} #12`);
+    });
+
+    it("leaves the prompt as it was for a run with nothing saved, and says so when a question leaves no edits", async () => {
+      scenario({ events: [init, QUESTION] });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      expect(existsSync(patch(key))).toBe(false);
+      expect(said()).toContain(`${key.command} #12 left no edits to save`);
+      scenario({ events: [init, finished], read: READ });
+      await runner().run(make(), never);
+      expect(seen().argv[1]).toBe(prompt);
+      expect(seen().status).toEqual([]);
+    });
+
+    it("gives the edits to the third run too when the second one failed", async () => {
+      await ask(make);
+      scenario({ events: [init], exitCode: 1 });
+      expect((await runner().run(make(), never)).outcome).toBe("failed");
+      expect(existsSync(patch(key))).toBe(true);
+      scenario({ events: [init, finished], read: READ });
+      await runner().run(make(), never);
+      expect(seen().argv[1]).toBe(`${prompt} saved=restored`);
+      expect(seen().contents["new.txt"]).toBe(EDITS["new.txt"]);
+    });
+
+    it("saves what the restarted run left too, so a second question keeps them", async () => {
+      await ask(make);
+      scenario({ events: [init, QUESTION], files: { "second.txt": "added later\n", "new.txt": null } });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      scenario({ events: [init, finished], read: ["README.md", "new.txt", "second.txt"] });
+      await runner().run(make(), never);
+      expect(seen().argv[1]).toBe(`${prompt} saved=restored`);
+      expect(seen().contents).toEqual({ "README.md": EDITS["README.md"], "new.txt": null, "second.txt": "added later\n" });
+    });
+
+    it("drops the patch when a run that picked the edits up finishes", async () => {
+      await ask(make);
+      scenario({ events: [init, finished] });
+      expect((await runner().run(make(), never)).outcome).toBe("done");
+      expect(existsSync(patch(key))).toBe(false);
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+    });
+
+    it("treats a blocked run as a question", async () => {
+      scenario({ events: [init, result("Stuck.\n<!-- krispy:result=blocked -->")], files: EDITS });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      expect(existsSync(patch(key))).toBe(true);
+    });
+
+    it("keeps an earlier patch through a failed, timed out or cancelled run, and replaces the worktree as before", async () => {
+      await ask(make);
+      const earlier = readFileSync(patch(key), "utf8");
+      scenario({ events: [init], exitCode: 1, files: { "other.txt": "never saved\n" } });
+      expect((await runner().run(make(), never)).outcome).toBe("failed");
+      scenario({ events: [init], hang: true, files: { "other.txt": "never saved\n" } });
+      expect((await runner({ timeoutMs: 1500 }).run(make(), never)).outcome).toBe("timeout");
+      scenario({ events: [init], hang: true, files: { "other.txt": "never saved\n" } });
+      const stop = new AbortController();
+      const running = runner().run(make(), stop.signal);
+      await until(() => existsSync(join(worktreePath(repo.workdir, 12), "other.txt")));
+      stop.abort();
+      expect((await running).outcome).toBe("cancelled");
+      expect(readFileSync(patch(key), "utf8")).toBe(earlier);
+    });
+  });
+
+  it("saves nothing for a run that ends done, failed, timeout or cancelled", async () => {
+    const edits = { events: [init], files: EDITS };
+    scenario({ ...edits, events: [init, BUILT] });
+    expect((await runner().run(build(), never)).outcome).toBe("done");
+    scenario({ ...edits, exitCode: 1 });
+    expect((await runner().run(build(), never)).outcome).toBe("failed");
+    scenario({ ...edits, hang: true });
+    expect((await runner({ timeoutMs: 1500 }).run(build(), never)).outcome).toBe("timeout");
+    scenario({ ...edits, hang: true });
+    const stop = new AbortController();
+    const running = runner().run(build(), stop.signal);
+    await until(() => existsSync(join(worktreePath(repo.workdir, 12), "new.txt")));
+    stop.abort();
+    expect((await running).outcome).toBe("cancelled");
+    expect(existsSync(join(repo.workdir, SAVED_DIR)) ? readdirSync(join(repo.workdir, SAVED_DIR)) : []).toEqual([]);
+  });
+
+  it("keeps the worktree after a question and replaces it as before, whatever was saved", async () => {
+    await ask();
+    expect(existsSync(worktreePath(repo.workdir, 12))).toBe(true);
+    expect(existsSync(join(worktreePath(repo.workdir, 12), "new.txt"))).toBe(true);
+  });
+
+  it("only a build or a fix saves: a pickup or a review that asks leaves nothing, and is never told of saved work", async () => {
+    scenario({ events: [init, QUESTION], files: EDITS });
+    expect((await runner().run(pickup(), never)).outcome).toBe("question");
+    expect((await runner().run(review(), never)).outcome).toBe("question");
+    expect(existsSync(join(repo.workdir, SAVED_DIR))).toBe(false);
+    // Even with a patch lying there for that ticket.
+    await ask();
+    scenario({ events: [init, result(planText)], read: READ });
+    await runner().run(pickup(), never);
+    expect(seen().argv[1]).toBe("/pickup 12");
+    expect(seen().status).toEqual([]);
+    scenario({ events: [init, result("Verdict.\n<!-- krispy:verdict=approve sha=" + SHA + " -->")], read: READ });
+    await runner().run(review(), never);
+    expect(seen().argv[1]).toBe("/review-pr 32");
+    expect(seen().status).toEqual([]);
+  });
+
+  it("is not lost to a pickup or a review that runs on the same ticket in between", async () => {
+    await ask();
+    scenario({ events: [init, result(planText)] });
+    expect((await runner().run(pickup(), never)).outcome).toBe("done");
+    scenario({ events: [init, result("Reviewed.")] });
+    expect((await runner().run(review(), never)).outcome).toBe("done");
+    scenario({ events: [init, BUILT], read: READ });
+    await runner().run(build(), never);
+    expect(seen().argv[1]).toBe("/build 12 saved=restored");
+    expect(seen().contents["new.txt"]).toBe(EDITS["new.txt"]);
+  });
+
+  it("keeps a fix's edits to its own PR, and a build's to the build", async () => {
+    await ask(fix);
+    scenario({ events: [init, FIXED], read: READ });
+    await runner().run(fix({ pr: 33 }), never);
+    expect(seen().argv[1]).toBe("/fix-review 33");
+    expect(seen().status).toEqual([]);
+    scenario({ events: [init, BUILT], read: READ });
+    await runner().run(build(), never);
+    expect(seen().argv[1]).toBe("/build 12");
+    expect(existsSync(patch(FIX_KEY))).toBe(true);
+  });
+
+  // A file's owner can still read it as root, so there is nothing to make unreadable.
+  it.skipIf(process.getuid?.() === 0)("a restore error ends the run as failed with the workspace code, starts nothing, and keeps the patch", async () => {
+    await ask();
+    rmSync(recordPath, { force: true });
+    // The copy of an unreadable patch can't be made, so the restore throws.
+    chmodSync(patch(), 0o000);
+    try {
+      scenario({ events: [init, BUILT] });
+      const outcome = await runner().run(build(), never);
+      expect(outcome).toMatchObject({ outcome: "failed", failureCode: "workspace" });
+      expect(existsSync(recordPath)).toBe(false);
+      expect(said()).toContain("could not restore the saved edits of build #12");
+    } finally {
+      chmodSync(patch(), 0o600);
+    }
+    expect(existsSync(patch())).toBe(true);
+  });
+
+  it("a failed save is logged, leaves the outcome as a question, and keeps the earlier patch", async () => {
+    await ask();
+    const earlier = readFileSync(patch(), "utf8");
+    // Without the ref it measures from, the save fails. A run can do that to its own worktree; here it stands for any failure.
+    scenario({ events: [init, QUESTION], files: { "more.txt": "x\n" }, git: [["update-ref", "-d", "refs/remotes/origin/trunk"]] });
+    try {
+      const outcome = await runner().run(build(), never);
+      expect(outcome.outcome).toBe("question");
+      expect(said()).toContain("could not save the edits of build #12");
+      expect(readFileSync(patch(), "utf8")).toBe(earlier);
+    } finally {
+      git(repo.workdir, "fetch", "--quiet", "origin");
+    }
+  });
+
+  it("never logs what is in a patch", async () => {
+    scenario({ events: [init, QUESTION], files: { "secret.txt": "private-client-code\n" } });
+    await runner().run(build(), never);
+    scenario({ events: [init, BUILT] });
+    await runner().run(build(), never);
+    expect(said()).not.toContain("private-client-code");
+    expect(said()).not.toContain("secret.txt");
+  });
+
+  it("makes no ref and pushes nothing: origin and the clone's branches are as they were", async () => {
+    // The run's own branch, which the kept worktree has checked out, is the only one that may be new.
+    const refs = (): string => git(repo.workdir, "for-each-ref", "--format=%(refname) %(objectname)").split("\n").filter((line) => !line.includes("krispy-run/12")).join("\n");
+    const before = refs();
+    const remote = git(repo.origin, "for-each-ref");
+    await ask();
+    expect(git(repo.origin, "for-each-ref")).toBe(remote);
+    expect(git(repo.workdir, "stash", "list")).toBe("");
+    expect(git(repo.workdir, "status", "--porcelain")).toBe("");
+    expect(refs()).toBe(before);
+  });
+
+  describe("removes stale patches", () => {
+    const stale = (name: string, days: number): string => {
+      const dir = join(repo.workdir, SAVED_DIR);
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, name);
+      writeFileSync(file, "an old patch");
+      const when = (Date.now() - days * 86_400_000) / 1000;
+      utimesSync(file, when, when);
+      return file;
+    };
+
+    it.each([
+      ["pickup", pickup, planText],
+      ["review", review, "Reviewed."],
+      ["build", build, "PR.\n<!-- krispy:result=pr pr=32 -->"],
+    ] as const)(`when a %s starts, those older than ${SAVED_WORK_DAYS} days, and logs which`, async (_name, make, text) => {
+      const old = stale("issue-99-build.patch", SAVED_WORK_DAYS + 1);
+      const recent = stale("issue-98-fix-4.patch", SAVED_WORK_DAYS - 1);
+      scenario({ events: [init, result(text)] });
+      await runner().run(make(), never);
+      expect(existsSync(old)).toBe(false);
+      expect(existsSync(recent)).toBe(true);
+      expect(said()).toContain("removed saved work issue-99-build.patch: older than 14 days");
+    });
+
+    it("starts clean when the edits were saved longer ago than that", async () => {
+      await ask();
+      const old = (Date.now() - (SAVED_WORK_DAYS + 1) * 86_400_000) / 1000;
+      utimesSync(patch(), old, old);
+      scenario({ events: [init, BUILT], read: READ });
+      await runner().run(build({ answerCommentIds: [501] }), never);
+      expect(seen().argv[1]).toBe("/build 12 answers=501");
+      expect(seen().status).toEqual([]);
+    });
+  });
+});
+
+describe("edits kept when the default branch has moved (#77)", () => {
+  // Its own repository: moving trunk would break every other test's idea of where it is.
+  let own: RepoFixture;
+  beforeEach(() => {
+    own = makeRepoFixture();
+  });
+  afterEach(() => own.cleanup());
+  const ownBuild = (over: Partial<RunRequest> = {}): RunRequest => build({ project: project({ workdir: own.workdir }), ...over });
+  const moveTrunk = (file: string, text: string): void => {
+    const other = join(own.root, "other");
+    git(own.root, "clone", own.origin, other);
+    writeFileSync(join(other, file), text);
+    git(other, "add", ".");
+    git(other, "commit", "-m", `change ${file}`);
+    git(other, "push", "origin", "trunk");
+  };
+  const QUESTION = result("Which one?\n<!-- krispy:result=question -->");
+  const BUILT = result("PR.\n<!-- krispy:result=pr pr=32 -->");
+
+  it("still restores edits that don't touch what changed", async () => {
+    scenario({ events: [init, QUESTION], files: { "mine.txt": "mine\n" } });
+    expect((await runner().run(ownBuild(), never)).outcome).toBe("question");
+    moveTrunk("theirs.txt", "theirs\n");
+    scenario({ events: [init, BUILT], read: ["mine.txt", "theirs.txt"] });
+    await runner().run(ownBuild(), never);
+    expect(seen().argv[1]).toBe("/build 12 saved=restored");
+    expect(seen().contents).toEqual({ "mine.txt": "mine\n", "theirs.txt": "theirs\n" });
+  });
+
+  it("tells the run when they don't apply: a clean tree, and the patch to read", async () => {
+    scenario({ events: [init, QUESTION], files: { "README.md": "# my title\n", "mine.txt": "mine\n" } });
+    expect((await runner().run(ownBuild(), never)).outcome).toBe("question");
+    moveTrunk("README.md", "# their title\n");
+    scenario({ events: [init, QUESTION], read: ["README.md", "mine.txt", SAVED_COPY] });
+    expect((await runner().run(ownBuild(), never)).outcome).toBe("question");
+    const ran = seen();
+    expect(ran.argv[1]).toBe("/build 12 saved=conflict");
+    expect(ran.status).toEqual([]);
+    expect(ran.contents["README.md"]).toBe("# their title\n");
+    expect(ran.contents["mine.txt"]).toBeNull();
+    expect(ran.contents[SAVED_COPY]).toContain("# my title");
+    expect(logs.join("\n")).toContain("build #12 didn't apply");
+    // The run made no edits of its own, and asking again keeps the edits that didn't apply.
+    const kept = savedPath(own.workdir, { ticket: 12, command: "build" });
+    expect(readFileSync(kept, "utf8")).toContain("# my title");
+    // They are still handed over next time, as a conflict again.
+    scenario({ events: [init, BUILT], read: [SAVED_COPY] });
+    await runner().run(ownBuild(), never);
+    expect(seen().argv[1]).toBe("/build 12 saved=conflict");
   });
 });
 
