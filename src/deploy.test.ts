@@ -72,6 +72,10 @@ describe("README", () => {
 
 describe("config/launcher.example.yaml", () => {
   it("is valid and says what the defaults are", () => {
-    expect(launcherConfigSchema.parse(parse(read("config/launcher.example.yaml")))).toEqual({ sources: ["polling"], runner: "local" });
+    expect(launcherConfigSchema.parse(parse(read("config/launcher.example.yaml")))).toEqual({
+      sources: ["polling"],
+      runner: "local",
+      sweepMinutes: 5,
+    });
   });
 });

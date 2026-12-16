@@ -1,14 +1,14 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkResume, decide, interruptedReason, type Decision, type DecideConfig, type DecideEvent, type RunFinished } from "./decide.js";
+import { checkResume, decide, interruptedReason, runFinishedId, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
   headEventId,
   issueEditedEventId,
   labelledEventId,
+  LauncherEvent,
   reactionEventId,
-  type LauncherEvent,
 } from "./events.js";
 import { FAILURE_CODES, type Claim, type CommentState, type FailureCode, type History, type PrState, type ReactionState, type ReviewState, type RunRecord, type TicketState } from "./state.js";
 
@@ -3224,6 +3224,327 @@ describe("checkResume: does a step left behind still make sense?", () => {
         expect(text).not.toMatch(/[{}<>]|undefined/);
       }
     }
+  });
+});
+
+// ---- The sweep (#65) ----
+
+describe("the sweep (#65)", () => {
+  const NOW = Date.parse("2026-12-10T12:00:00Z");
+  const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
+  const sweep = (over: Partial<Sweep> = {}): DecideEvent => ({
+    type: "sweep",
+    repo: REPO,
+    id: `sweep:${REPO}:${ISSUE}:${NOW}`,
+    issue: ISSUE,
+    now: NOW,
+    ...over,
+  });
+  const added = (actorId = HUMAN, minutes = 30): Sweep["label"] => ({ name: "agent:build", actorId, at: ago(minutes) });
+  const said = (text: string, id: number, minutes: number, authorId = HUMAN): CommentState => ({ ...comment(id, text, authorId), createdAt: ago(minutes) });
+
+  /** A pickup that finished `minutes` ago and posted plan 1 as comment 500. */
+  const planned1 = (minutes = 20): RunRecord => run("pickup", { commentIds: [500], planId: PLAN1, bodyHash: BODY, startedAt: ago(minutes + 1), finishedAt: ago(minutes) });
+  const built1 = (over: Partial<RunRecord> = {}): RunRecord => run("build", { planId: PLAN1, triggerCommentId: 501, startedAt: ago(60), finishedAt: ago(50), ...over });
+  /** The review run of head A that left review 1, finished `minutes` ago. */
+  const reviewedA = (minutes = 30, sha = SHA_A, ids = [1]): RunRecord => reviewRun(ids, sha, { startedAt: ago(minutes + 1), finishedAt: ago(minutes) });
+  const told = (of: RunRecord, id = 800): RunRecord => run("handback", { commentIds: [id], failedRunId: runFinishedId(of) });
+  const marker = (sha = SHA_A): string => `checks-stuck:${PR}:${sha}`;
+  const question = comment(510, "❓ **I need a decision from you**\n\n<!-- krispy:result=question -->");
+
+  interface SweepRow {
+    name: string;
+    event?: DecideEvent;
+    state: TicketState;
+    history?: History;
+    config?: DecideConfig;
+    expected: Partial<Decision> & { action: Decision["action"] };
+  }
+
+  const none: SweepRow["expected"] = { action: "ignore" };
+  const stuckChecks = (checks: PrState["checks"], minutes: number, over: Partial<SweepRow> = {}): SweepRow => ({
+    name: "",
+    state: withPr([review(1, "approve", SHA_A)], { checks }),
+    history: [...builtLedger, reviewedA(minutes)],
+    expected: none,
+    ...over,
+  });
+
+  const rows: SweepRow[] = [
+    // Label on, no plan ever made → pickup, only if an allowlisted ID added the label
+    { name: "label on, no plan ever made, added by an allowlisted ID → pickup, with how long it was idle", event: sweep({ label: added() }), state: ticket(), expected: { action: "pickup", issue: ISSUE, idleMs: 30 * 60_000 } },
+    { name: "label added by an ID that isn't allowlisted → nothing", event: sweep({ label: added(STRANGER) }), state: ticket(), expected: none },
+    { name: "label whose actor couldn't be read → nothing", event: sweep(), state: ticket(), expected: none },
+    { name: "label added by a login-looking number that isn't an allowlisted ID → nothing", event: sweep({ label: added(HUMAN + 1) }), state: ticket(), expected: none },
+    { name: "label already acted on by a plan → nothing", event: sweep({ label: added(HUMAN, 30) }), state: planned(), history: [planned1(20)], expected: none },
+    { name: "label added again after the last plan → pickup", event: sweep({ label: added(HUMAN, 10) }), state: planned(), history: [planned1(20)], expected: { action: "pickup" } },
+    { name: "a pickup with no time on record counts as having acted on the label → nothing", event: sweep({ label: added() }), state: planned(), history: planLedger, expected: none },
+    {
+      name: "label added again after a failed plan that was handed back → pickup",
+      event: sweep({ label: added(HUMAN, 10) }),
+      state: ticket(),
+      history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) }), told(run("pickup", { outcome: "failed", finishedAt: ago(20) }))],
+      expected: { action: "pickup" },
+    },
+    { name: "a /stop after the label → nothing", event: sweep({ label: added(HUMAN, 30) }), state: ticket({ comments: [said("/stop", 600, 15)] }), expected: none },
+    { name: "a /stop with no time → nothing", event: sweep({ label: added() }), state: ticket({ comments: [comment(600, "/stop")] }), expected: none },
+    { name: "a /stop from before the label doesn't stop a relabel → pickup", event: sweep({ label: added(HUMAN, 30) }), state: ticket({ comments: [said("/stop", 600, 40)] }), expected: { action: "pickup" } },
+    { name: "a stranger's /stop doesn't count", event: sweep({ label: added() }), state: ticket({ comments: [said("/stop", 600, 15, STRANGER)] }), expected: { action: "pickup" } },
+    {
+      name: "plan rounds used up, label added again → handback, once",
+      event: sweep({ label: added(HUMAN, 10) }),
+      state: ticket(),
+      history: [1, 2, 3].map((n) => run("pickup", { commentIds: [n], planId: `p12-20261129000${n}`, startedAt: ago(100 - n), finishedAt: ago(90 - n) })),
+      expected: { action: "handback", issue: ISSUE },
+    },
+    {
+      name: "plan rounds used up, already handed back → nothing",
+      event: sweep({ label: added(HUMAN, 10) }),
+      state: ticket(),
+      history: [1, 2, 3].map((n) => run("pickup", { commentIds: [n], planId: `p12-20261129000${n}`, startedAt: ago(100 - n), finishedAt: ago(90 - n) })).concat(run("handback", { commentIds: [900] })),
+      expected: none,
+    },
+    { name: "label with an open PR starts no plan", event: sweep({ label: added() }), state: ticket({ pr: pr({ headSha: SHA_A }) }), history: [planned1(), built1(), reviewedA()], expected: none },
+
+    // Plan posted, not approved → nothing
+    { name: "plan posted, not approved → nothing", state: planned(), history: [planned1()], expected: none },
+    { name: "a plan posted by hand gets no reminder from a sweep", state: planned(), history: [], expected: none },
+
+    // /approve or 👍 not acted on → build
+    { name: "an /approve nothing acted on → build, naming the plan and the comment", state: planned([approval]), history: planLedger, expected: { action: "build", planId: PLAN1, triggerCommentId: 501 } },
+    { name: "an /approve the ledger already acted on → nothing", state: planned([approval]), history: builtLedger, expected: none },
+    { name: "an /approve from an ID that isn't allowlisted → nothing", state: planned([comment(501, `/approve ${PLAN1}`, STRANGER)]), history: planLedger, expected: none },
+    { name: "an /approve for another plan → nothing", state: planned([comment(501, "/approve p12-200001010000")]), history: planLedger, expected: none },
+    { name: "an /approve after a /stop → nothing", state: planned([comment(500 + 1, "/stop"), approval]), history: planLedger, expected: none },
+    {
+      name: "a 👍 nothing acted on → build, naming the plan and the reaction",
+      state: ticket({ comments: [{ ...planComment(500, PLAN1), reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }),
+      history: planLedger,
+      expected: { action: "build", planId: PLAN1, triggerReactionId: 4001 },
+    },
+    {
+      name: "a 👍 the ledger already built from → nothing",
+      state: ticket({ comments: [{ ...planComment(500, PLAN1), reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }),
+      history: [...planLedger, run("build", { planId: PLAN1, triggerReactionId: 4001 })],
+      expected: none,
+    },
+    {
+      name: "a 👍 from an ID that isn't allowlisted, or any other reaction → nothing",
+      state: ticket({
+        comments: [
+          {
+            ...planComment(500, PLAN1),
+            reactions: [
+              { id: 4001, userId: STRANGER, content: "+1" },
+              { id: 4002, userId: HUMAN, content: "heart" },
+            ],
+          },
+        ],
+      }),
+      history: planLedger,
+      expected: none,
+    },
+    {
+      name: "a 👍 on a plan whose build threw before it started is not built again by a sweep: it is said once instead",
+      state: ticket({ comments: [{ ...planComment(500, PLAN1), reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }),
+      history: [...planLedger, run("build", { outcome: "failed", planId: PLAN1, startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "handback", issue: ISSUE },
+    },
+
+    // /changes not acted on → pickup
+    { name: "a /changes nothing acted on → pickup, from that comment", state: planned([comment(501, "/changes more detail")]), history: planLedger, expected: { action: "pickup", triggerCommentId: 501 } },
+    { name: "a /changes the ledger already acted on → nothing", state: planned([comment(501, "/changes more detail")]), history: [...planLedger, run("pickup", { triggerCommentId: 501, planId: PLAN2, commentIds: [502] })], expected: none },
+    { name: "a /changes from before the latest plan → nothing", state: ticket({ comments: [comment(400, "/changes x"), planComment(500, PLAN1)] }), history: planLedger, expected: none },
+
+    // /retry or /answer not acted on → that step
+    {
+      name: "a /retry after a failed build that was handed back → build again, from that comment",
+      state: planned([approval, comment(900, "/retry")]),
+      history: [...planLedger, run("build", { outcome: "failed", planId: PLAN1, startedAt: ago(21), finishedAt: ago(20) }), told(run("build", { outcome: "failed", finishedAt: ago(20) }))],
+      expected: { action: "build", planId: PLAN1, retryCommentId: 900, triggerCommentId: 501 },
+    },
+    {
+      name: "a /retry from before the hand-back is not new → nothing",
+      state: planned([approval, comment(700, "/retry")]),
+      history: [...planLedger, run("build", { outcome: "failed", planId: PLAN1, startedAt: ago(21), finishedAt: ago(20) }), told(run("build", { outcome: "failed", finishedAt: ago(20) }))],
+      expected: none,
+    },
+    {
+      name: "an /answer after the question a plan run asked → pickup, handed the answer",
+      state: ticket({ comments: [question, comment(520, "/answer yes, use the second option")] }),
+      history: [run("pickup", { outcome: "question", commentIds: [510], startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "pickup", retryCommentId: 520, answerCommentIds: [520] },
+    },
+    {
+      name: "a /retry typed on the PR after a failed review that was handed back → review again",
+      state: withPr([], { comments: [comment(900, "/retry")] }),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) }), told(reviewRun([], SHA_A, { finishedAt: ago(20) }))],
+      expected: { action: "review", pr: PR, sha: SHA_A, retryCommentId: 900 },
+    },
+    { name: "a /retry with nothing stuck is not answered late → nothing", state: planned([comment(600, "/retry")]), history: [planned1()], expected: none },
+    { name: "an /approve older than a failed build a thrown run never used up → nothing starts", state: planned([approval]), history: [...planLedger, run("build", { outcome: "failed", planId: PLAN1, startedAt: ago(21), finishedAt: ago(20) }), told(run("build", { outcome: "failed", finishedAt: ago(20) }))], expected: none },
+
+    // PR head not reviewed → review, or the cap hand-back
+    { name: "PR head not reviewed → review", state: withPr([]), history: builtLedger, expected: { action: "review", pr: PR, sha: SHA_A } },
+    {
+      name: "PR head not reviewed and the reviews ran out → handback, once",
+      state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) }),
+      history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C)],
+      expected: { action: "handback", pr: PR, sha: "d".repeat(40) },
+    },
+    {
+      name: "PR head not reviewed, the reviews ran out and it was handed back → nothing",
+      state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) }),
+      history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C), run("handback", { headSha: SHA_C })],
+      expected: none,
+    },
+    {
+      name: "a failed review of this head is not started again by a sweep: it is said once instead",
+      state: withPr([]),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "handback", pr: PR },
+    },
+    {
+      name: "a failed review of this head that was handed back → nothing",
+      state: withPr([]),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) }), told(reviewRun([], SHA_A, { finishedAt: ago(20) }))],
+      expected: none,
+    },
+    {
+      name: "a failed review of an older head doesn't hold up a new head → review",
+      state: withPr([], { headSha: SHA_B }),
+      history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) }), told(reviewRun([], SHA_A, { finishedAt: ago(20) }))],
+      expected: { action: "review", sha: SHA_B },
+    },
+
+    // Verdict `changes` for this head, no fix yet → fix
+    { name: "verdict changes for this head, no fix yet → fix", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA()], expected: { action: "fix", pr: PR, sha: SHA_A } },
+    { name: "verdict changes and the head was already fixed → nothing", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA(), run("fix", { headSha: SHA_A, startedAt: ago(20), finishedAt: ago(10) })], expected: none },
+    {
+      name: "a fix that failed on this head waits for /retry: it is said once, and not started again",
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: [...builtLedger, reviewedA(), run("fix", { outcome: "failed", headSha: SHA_A, startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "handback", pr: PR },
+    },
+    {
+      name: "a fix that failed on this head and was handed back → nothing",
+      state: withPr([review(1, "changes", SHA_A)]),
+      history: [...builtLedger, reviewedA(), run("fix", { outcome: "failed", headSha: SHA_A, startedAt: ago(21), finishedAt: ago(20) }), told(run("fix", { finishedAt: ago(20) }))],
+      expected: none,
+    },
+    { name: "verdict changes after a /stop → nothing", state: planned([approval, comment(700, "/stop")], { pr: pr({ reviews: [review(1, "changes", SHA_A)] }) }), history: [...builtLedger, reviewedA()], expected: none },
+
+    // Approved and every merge condition holds → merge
+    { name: "approved and every merge condition holds → merge, pinned to the head", state: withPr([review(1, "approve", SHA_A)]), history: [...builtLedger, reviewedA()], expected: { action: "merge", pr: PR, sha: SHA_A } },
+    { name: "approved on a head the review of an older one approved → nothing is merged on it", state: withPr([review(1, "approve", SHA_A)], { headSha: SHA_B }), history: [...builtLedger, reviewedA()], expected: { action: "review", sha: SHA_B } },
+    { name: "approved, green, with an unresolved thread → handback, once", state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1 }), history: [...builtLedger, reviewedA()], expected: { action: "handback", pr: PR, sha: SHA_A, reason: expect.stringContaining("unresolved") } },
+    { name: "approved, green, with an unresolved thread, and handed back → nothing", state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1 }), history: [...builtLedger, reviewedA(), run("handback", { headSha: SHA_A })], expected: none },
+    { name: "approved and green after a /stop → nothing", state: planned([approval, comment(700, "/stop")], { pr: pr({ reviews: [review(1, "approve", SHA_A)] }) }), history: [...builtLedger, reviewedA()], expected: none },
+    { name: "a merge of this head was already tried → nothing", state: withPr([review(1, "approve", SHA_A)]), history: [...builtLedger, reviewedA(), run("merge", { outcome: "failed", headSha: SHA_A })], expected: none },
+    { name: "the review of this head is recorded with no review ID → handback", state: withPr([]), history: [...builtLedger, reviewRun([], SHA_A, { startedAt: ago(21), finishedAt: ago(20) })], expected: { action: "handback", pr: PR, sha: SHA_A } },
+
+    // Latest run failed or asked a question → nothing if told; the missing hand-back if not
+    { name: "a failed pickup nobody was told about → handback", state: ticket(), history: [run("pickup", { outcome: "failed", failureCode: "usage-limit", startedAt: ago(21), finishedAt: ago(20) })], expected: { action: "handback", issue: ISSUE, failedRunId: `run-finished:${REPO}:${ISSUE}:pickup:${ago(20)}`, comment: expect.stringContaining("usage limit") } },
+    { name: "a failed pickup that was handed back → nothing", state: ticket(), history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) }), told(run("pickup", { finishedAt: ago(20) }))], expected: none },
+    { name: "a failed pickup whose hand-back is recorded under the run's own ID → nothing", state: ticket(), history: [run("pickup", { outcome: "failed", runId: "r-1", startedAt: ago(21), finishedAt: ago(20) }), run("handback", { commentIds: [800], failedRunId: "r-1" })], expected: none },
+    { name: "a timed-out build nobody was told about → handback", state: planned([approval]), history: [...planLedger, run("build", { outcome: "timeout", planId: PLAN1, triggerCommentId: 501, startedAt: ago(100), finishedAt: ago(20) })], expected: { action: "handback", reason: expect.stringContaining("timed out") } },
+    { name: "a question that was posted on the ticket → nothing", state: ticket({ comments: [question] }), history: [run("pickup", { outcome: "question", commentIds: [510], startedAt: ago(21), finishedAt: ago(20) })], expected: none },
+    { name: "a question that was never posted → handback", state: ticket(), history: [run("pickup", { outcome: "question", commentIds: [], startedAt: ago(21), finishedAt: ago(20) })], expected: { action: "handback", issue: ISSUE, reason: expect.stringContaining("couldn't be posted") } },
+    { name: "a cancelled step with no claim says nothing", state: planned([approval]), history: [...planLedger, run("build", { outcome: "cancelled", planId: PLAN1, startedAt: ago(21) })], expected: none },
+    { name: "a review that ended in a question isn't handed back", state: withPr([]), history: [...builtLedger, reviewRun([], SHA_A, { outcome: "question", startedAt: ago(21), finishedAt: ago(20) })], expected: none },
+
+    // Approved, checks pending or unknown for over 60 minutes → one hand-back for that head
+    stuckChecks("pending", 59, { name: "approved, checks pending for 59 minutes → nothing" }),
+    stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes → one handback for the head", expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: marker(), reason: expect.stringContaining("pending") } }),
+    stuckChecks("unknown", 61, { name: "approved, checks unknown for 61 minutes → one handback for the head", expected: { action: "handback", pr: PR, failedRunId: marker(), reason: expect.stringContaining("unknown") } }),
+    stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes, already told → nothing", history: [...builtLedger, reviewedA(61), run("handback", { commentIds: [900], failedRunId: marker() })] }),
+    stuckChecks("pending", 61, {
+      name: "a new head that is approved and stuck is told again, for that head",
+      state: withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], { checks: "pending", headSha: SHA_B }),
+      history: [...builtLedger, reviewedA(200), reviewRun([2], SHA_B, { startedAt: ago(62), finishedAt: ago(61) }), run("handback", { commentIds: [900], failedRunId: marker(SHA_A) })],
+      expected: { action: "handback", failedRunId: marker(SHA_B) },
+    }),
+    stuckChecks("failing", 200, { name: "approved, checks failing → nothing (not a case the sweep covers)" }),
+    stuckChecks("green", 200, { name: "approved, checks green for ever → merge", expected: { action: "merge", sha: SHA_A } }),
+    stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes, after a /stop → nothing", state: planned([approval, comment(700, "/stop")], { pr: pr({ reviews: [review(1, "approve", SHA_A)], checks: "pending" }) }) }),
+    stuckChecks("pending", 61, { name: "approved, checks pending, with no time on the review run → nothing", history: [...builtLedger, reviewRun([1], SHA_A)] }),
+    stuckChecks("pending", 61, { name: "checks pending but the verdict asks for changes → fix, not a handback", state: withPr([review(1, "changes", SHA_A)], { checks: "pending" }), expected: { action: "fix" } }),
+    stuckChecks("green", 61, {
+      name: "the stuck-checks handback doesn't hide the thread handback once the checks pass",
+      state: withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 2 }),
+      history: [...builtLedger, reviewedA(61), run("handback", { commentIds: [900], failedRunId: marker() })],
+      expected: { action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") },
+    }),
+
+    // Stopped, or label removed → nothing
+    { name: "label removed → nothing", state: planned([approval], { labels: [] }), history: planLedger, expected: none },
+    { name: "issue closed → nothing", state: planned([approval], { open: false }), history: planLedger, expected: none },
+    { name: "a sweep for another ticket → nothing", event: sweep({ issue: 99 }), state: planned([approval]), history: planLedger, expected: none },
+    { name: "another ticket's ledger records don't count", state: planned([approval]), history: [...planLedger, run("build", { issue: 77, planId: PLAN1, triggerCommentId: 501 })], expected: { action: "build" } },
+
+    // A ticket that changed a moment ago is left to the normal path
+    { name: "a comment posted a minute ago → nothing yet", state: planned([{ ...approval, createdAt: ago(1) }]), history: planLedger, expected: none },
+    { name: "the same comment three minutes later → build", state: planned([{ ...approval, createdAt: ago(3) }]), history: planLedger, expected: { action: "build", idleMs: 3 * 60_000 } },
+    { name: "a run that finished a minute ago → nothing yet", state: withPr([]), history: [...builtLedger, built1({ finishedAt: ago(1) })], expected: none },
+    { name: "a label added a minute ago → nothing yet", event: sweep({ label: added(HUMAN, 1) }), state: ticket(), expected: none },
+  ];
+
+  it.each(rows.map((row) => [row.name, row] as const))("%s", (_name, row) => {
+    const decision = decide(row.event ?? sweep(), row.state, row.history ?? [], row.config ?? config);
+    expect(decision).toMatchObject(row.expected);
+    if (decision.action !== "ignore") expect(decision.reason).not.toBe("");
+  });
+
+  it("every row of the issue's table has a case above", () => {
+    const names = rows.map((row) => row.name).join("\n");
+    for (const phrase of [
+      "no plan ever made",
+      "plan posted, not approved",
+      "/approve nothing acted on",
+      "👍 nothing acted on",
+      "/changes nothing acted on",
+      "/retry after a failed build",
+      "/answer after the question",
+      "PR head not reviewed → review",
+      "verdict changes for this head, no fix yet",
+      "every merge condition holds",
+      "a failed pickup nobody was told about",
+      "a question that was posted on the ticket",
+      "checks pending for 61 minutes → one handback",
+      "label removed",
+    ]) {
+      expect(names, phrase).toContain(phrase);
+    }
+  });
+
+  it("is not a source event: no source can send it", () => {
+    expect(LauncherEvent.safeParse(sweep()).success).toBe(false);
+  });
+
+  it("asks nothing about a sweep's clock beyond the time on the event", () => {
+    // The same ticket, the same ledger, a later time: a stuck head is told only once the hour is up.
+    const state = withPr([review(1, "approve", SHA_A)], { checks: "pending" });
+    const history = [...builtLedger, reviewedA(0)];
+    expect(decide(sweep({ now: NOW + 59 * 60_000 }), state, history, config).action).toBe("ignore");
+    expect(decide(sweep({ now: NOW + 61 * 60_000 }), state, history, config).action).toBe("handback");
+  });
+
+  it("a hand-back it makes about a stuck head carries no headSha, so the other hand-backs aren't taken for it", () => {
+    const decision = decide(sweep(), withPr([review(1, "approve", SHA_A)], { checks: "pending" }), [...builtLedger, reviewedA(90)], config);
+    expect(decision.action).toBe("handback");
+    expect(decision).not.toHaveProperty("sha");
+  });
+
+  it("the words it adds are fixed, and copy nothing from the ticket", () => {
+    const hostile = `PLANTED ${"x".repeat(20)} {{secret}}`;
+    const decision = decide(
+      sweep(),
+      withPr([review(1, "approve", SHA_A)], { checks: "pending", headRef: hostile }),
+      [...builtLedger, reviewedA(90)],
+      config,
+    );
+    expect(decision.action).toBe("handback");
+    expect(JSON.stringify(decision)).not.toContain("PLANTED");
   });
 });
 

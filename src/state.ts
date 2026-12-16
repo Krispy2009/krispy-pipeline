@@ -11,6 +11,8 @@ export interface CommentState {
   id: number;
   authorId: number;
   body: string;
+  /** When the comment was posted (ISO), when GitHub said. The sweep (#65) reads it to tell a ticket that is idle from one that just changed. */
+  createdAt?: string;
   /**
    * The 👍 (`+1`) reactions on the comment, read only for comments that carry a plan marker (#50). Absent means they
    * weren't read, which never counts as "none was added" for a decision that needs one.

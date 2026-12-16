@@ -29,15 +29,25 @@ const project = (over: object = {}): Project =>
 
 describe("loadLauncherConfig", () => {
   it("defaults to polling and the local runner when there is no file", () => {
-    expect(loadLauncherConfig(join(dir, "missing.yaml"))).toEqual({ sources: ["polling"], runner: "local" });
+    expect(loadLauncherConfig(join(dir, "missing.yaml"))).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
   });
 
   it("defaults an empty file too", async () => {
-    expect(await load("")).toEqual({ sources: ["polling"], runner: "local" });
+    expect(await load("")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
   });
 
   it("reads the lists", async () => {
-    expect(await load("sources: [polling]\nrunner: local\n")).toEqual({ sources: ["polling"], runner: "local" });
+    expect(await load("sources: [polling]\nrunner: local\n")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+  });
+
+  it("reads sweepMinutes, and 0 turns the sweep off (#65)", async () => {
+    expect((await load("sweepMinutes: 10\n")).sweepMinutes).toBe(10);
+    expect((await load("sweepMinutes: 0\n")).sweepMinutes).toBe(0);
+    expect((await load("sweepMinutes: 1440\n")).sweepMinutes).toBe(1440);
+  });
+
+  it.each(["-1", "1.5", "1441", "five", "null", "true"])("rejects sweepMinutes: %s (#65)", async (value) => {
+    await expect(load(`sweepMinutes: ${value}\n`)).rejects.toThrow(/sweepMinutes/);
   });
 
   it("rejects an unknown source", async () => {
@@ -72,7 +82,7 @@ describe("loadLauncherConfig", () => {
 });
 
 describe("checkLauncherConfig", () => {
-  const config: LauncherConfig = { sources: ["polling"], runner: "local" };
+  const config: LauncherConfig = { sources: ["polling"], runner: "local", sweepMinutes: 5 };
 
   it("accepts byo-token projects that share a label", () => {
     expect(() => checkLauncherConfig(config, [project(), project({ id: "gadgets", repo: "acme/gadgets" })])).not.toThrow();

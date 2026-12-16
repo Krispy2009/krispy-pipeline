@@ -1,3 +1,4 @@
 # Copy to ~/.config/krispy-pipeline/launcher.yaml. Optional: without the file, these defaults apply.
 sources: [polling]   # where events come from; every source feeds one dedupe step. Known: polling
 runner: local        # where Claude Code runs. Known: local (needs auth: byo-token on every project)
+sweepMinutes: 5      # every N minutes the launcher looks at every open ticket and does the step it is owed, so a missed event can't leave one forgotten. 0 turns it off; at most 1440

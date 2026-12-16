@@ -108,7 +108,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
     ledger,
   });
   const active = deps.active ?? createActiveStore(activePath(env));
-  const launcher = createLauncher({ sources, tracker, runner, ledger, active, projects, log });
+  const launcher = createLauncher({ sources, tracker, runner, ledger, active, projects, log, sweepMs: config.sweepMinutes * 60_000 });
   late.launcher = launcher;
 
   // Registered before `start()`: it waits for recovery and the first full poll, and runs can begin during it. A signal in

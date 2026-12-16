@@ -3,7 +3,7 @@ import type { EventSource, LauncherEvent } from "../events.js";
 import type { Ledger } from "../ledger.js";
 import type { LeftoverResult, Runner, RunHooks, RunRequest, RunResult } from "../runner.js";
 import type { Claim, ProcessRef, RunRecord, TicketState } from "../state.js";
-import type { MergeOptions, MergeResult, Tracker } from "../tracker.js";
+import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** In-memory stand-ins for the launcher's plug points, shared by the launcher and `main` tests. */
 export class FakeSource implements EventSource {
@@ -34,6 +34,12 @@ export class FakeTracker implements Tracker {
   onMerge: (() => Promise<void>) | undefined;
   /** PR number → the issue its head branch names: a comment typed on a PR's conversation carries the PR's number (#63). */
   readonly prIssues = new Map<number, number>();
+  /** What `openTickets` answers per repo (#65). A repo with no entry has none; a value that is an Error is thrown. */
+  readonly open = new Map<string, number[] | Error>();
+  /** Who added the label last, per issue (#65), as `labelledBy` answers. No entry is "can't be read"; an Error is thrown. */
+  readonly labelledBys = new Map<number, LabelledBy | Error>();
+  /** The repos `openTickets` was asked about, in order. */
+  readonly listed: string[] = [];
   reads = 0;
   failNextRead = false;
   noTicket = false;
@@ -58,6 +64,19 @@ export class FakeTracker implements Tracker {
     const state = this.states.get(issue);
     if (state === undefined) throw new Error(`no state for ${issue}`);
     return structuredClone(state);
+  }
+  async openTickets(repo: string): Promise<number[]> {
+    this.trace.push("openTickets");
+    this.listed.push(repo);
+    const found = this.open.get(repo) ?? [];
+    if (found instanceof Error) throw found;
+    return [...found];
+  }
+  async labelledBy(_repo: string, issue: number): Promise<LabelledBy | undefined> {
+    this.trace.push("labelledBy");
+    const found = this.labelledBys.get(issue);
+    if (found instanceof Error) throw found;
+    return found;
   }
   async comment(_repo: string, number: number, body: string): Promise<number> {
     this.writes.push("comment");
