@@ -914,8 +914,9 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
   const rounds = trustedVerdicts(pr, runs, config).length;
   const max = config.limits.maxPrRounds;
   if (rounds >= max) {
-    // Once per ticket: a push after the hand-over shouldn't post the same handback again.
-    if (runs.some((run) => run.command === "handback" && run.headSha !== undefined)) {
+    // Once per ticket: a push after the hand-over shouldn't post the same handback again. Only this hand-back counts (#81):
+    // one about a thread or the checks must not stand in for it.
+    if (runs.some((run) => handbackKind(runs, run) === "cap")) {
       return ignore("the PR was already handed back after the agent reviews ran out");
     }
     return {
@@ -924,6 +925,7 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
       issue: state.issue,
       pr: pr.number,
       sha: pr.headSha,
+      failedRunId: REVIEWS_USED,
     };
   }
   return { action: "review", reason: "the PR head changed", issue: state.issue, pr: pr.number, sha: pr.headSha };
@@ -942,8 +944,13 @@ function onRunFinished(
   if (event.command === "fix" && event.outcome === "done" && state.pr?.open === true) {
     // A `fix` of an approved head that pushed nothing (#85): the findings it left are the follow-up's. After a `changes`
     // verdict, or a fix that pushed, the head or the verdict says nothing more and the next review is what follows.
-    if (latestVerdict(state.pr, runs, config)?.value === "approve") {
+    const verdict = latestVerdict(state.pr, runs, config)?.value;
+    if (verdict === "approve") {
       return conflictStep(state, runs, config, state.pr) ?? onVerdict(state, runs, config, { allowFix: true });
+    }
+    // A `fix` of a `changes` verdict that left the head as it was (#81): the findings still stand, so a person is told.
+    if (verdict === "changes") {
+      return conflictStep(state, runs, config, state.pr) ?? fixWithoutPush(state, runs, config, state.pr) ?? ignore("this run doesn't lead to a next step");
     }
     return ignore("this run doesn't lead to a next step");
   }
@@ -1210,29 +1217,105 @@ function onQuestion(event: RunFinished, state: TicketState, runs: readonly RunRe
 }
 
 /**
- * A `review` run that ended `done` for the current head, recorded no review ID, and left no trusted verdict for that head
- * gave the launcher nothing it can trust (the reviewer reshaped GitHub's reply, say, #53). That fails closed, and a
- * person is told once per head, so the PR doesn't sit idle. `undefined` means this isn't that case and the usual verdict
- * logic applies, as it does when the run recorded an ID or the head moved during the run.
+ * A `review` run that ended `done` for the current head and left no trusted verdict for that head gave the launcher
+ * nothing it can trust: either it recorded no review ID (the reviewer reshaped GitHub's reply, say, #53), or it recorded
+ * one whose review has no verdict that counts (#81: a missing or doubled marker, the wrong commit, another author). That
+ * fails closed, and a person is told once per head, so the PR doesn't sit idle. `undefined` means this isn't that case and
+ * the usual verdict logic applies, as it does when the head moved during the run.
  */
 function unrecordedReview(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
   const pr = state.pr;
   if (pr === undefined || !pr.open) return undefined;
   if (latestVerdict(pr, runs, config) !== undefined) return undefined;
   const review = runs.filter((run) => run.command === "review" && run.outcome === "done" && run.headSha === pr.headSha).at(-1);
-  if (review === undefined || review.commentIds.length > 0) return undefined;
+  if (review === undefined) return undefined;
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
-  if (runs.some((run) => run.command === "handback" && run.headSha === pr.headSha)) {
-    return ignore("the review of this head couldn't be recorded; this head was already handed back");
+  const marker = `no-verdict:${pr.number}:${pr.headSha}`;
+  if (runs.some((run) => run.headSha === pr.headSha && (run.failedRunId === marker || handbackKind(runs, run) === "unrecorded"))) {
+    return ignore("the review of this head left no verdict that counts; this head was already handed back");
   }
   return {
     action: "handback",
     reason:
-      "the review run for this head finished, but no review it posted could be recorded, so its verdict can't be trusted (ADR 0003)",
+      review.commentIds.length === 0
+        ? "the review run for this head finished, but no review it posted could be recorded, so its verdict can't be trusted (ADR 0003)"
+        : "the review run for this head finished and posted a review, but it has no verdict the launcher can trust (ADR 0003), so nothing is merged or fixed from it. Look at the review on the PR, then push a commit or settle the PR yourself",
     issue: state.issue,
     pr: pr.number,
     sha: pr.headSha,
+    failedRunId: marker,
+  };
+}
+
+/** The `failedRunId` of the hand-back about the agent reviews running out. One per ticket, so it carries no PR or head. */
+const REVIEWS_USED = "reviews-used";
+
+type HandbackKind = "cap" | "unrecorded" | "gate" | "other";
+
+/**
+ * What a recorded `handback` was about (#81), so one kind never stands in for another. A record with a `failedRunId` says
+ * it itself. One without it (from before, and a merge-gate hand-back, which `onVerdict` still records with only a
+ * `headSha`) is told apart by the `review` runs of its head recorded before it. A run counts if it ended `done` or
+ * recorded a review ID, because a review can post its approval and then time out or crash. None counted → the reviews
+ * ran out; only ones that recorded no review ID → no recorded review; otherwise the merge gate. A plan-round hand-back
+ * has no head and is `other`.
+ */
+function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKind {
+  if (record.command !== "handback") return "other";
+  if (record.failedRunId !== undefined) {
+    if (record.failedRunId === REVIEWS_USED) return "cap";
+    return record.failedRunId.startsWith("no-verdict:") ? "unrecorded" : "other";
+  }
+  if (record.headSha === undefined) return "other";
+  const before = runs
+    .slice(0, Math.max(runs.indexOf(record), 0))
+    .filter((run) => run.command === "review" && (run.outcome === "done" || run.commentIds.length > 0) && run.headSha === record.headSha);
+  if (before.length === 0) return "cap";
+  return before.every((run) => run.commentIds.length === 0) ? "unrecorded" : "gate";
+}
+
+/**
+ * A `fix` that ended `done` on a head with a `changes` verdict, with the head still the same (#81): the findings still
+ * stand, and it may only have argued against them. A person is told once per head. `undefined` when this isn't that case.
+ */
+function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  if (latestVerdict(pr, runs, config)?.value !== "changes") return undefined;
+  if (runs.filter((run) => run.command === "fix" && run.headSha === pr.headSha).at(-1)?.outcome !== "done") return undefined;
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  const marker = `fix-no-push:${pr.number}:${pr.headSha}`;
+  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) {
+    return ignore("the fix of this head pushed nothing; this head was already handed back");
+  }
+  return {
+    action: "handback",
+    reason:
+      "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
+    issue: state.issue,
+    pr: pr.number,
+    failedRunId: marker,
+  };
+}
+
+/**
+ * An approved head whose checks are failing (#81): nothing merges, and no fix starts, because a fix for failing checks needs
+ * its own limits. A person is told once per head. A conflict comes first (a `sync` is owed), a stopped ticket is told
+ * nothing, and a head a merge was tried for is with the human already. `undefined` when this isn't that case.
+ */
+function failingChecks(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  if (pr.checks !== "failing" || pr.conflict === "conflicting") return undefined;
+  if (haltReason(state, runs, config) !== undefined) return undefined;
+  if (runs.some((run) => (run.command === "merge" || run.command === "ready") && run.headSha === pr.headSha)) return undefined;
+  const marker = `checks-failing:${pr.number}:${pr.headSha}`;
+  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
+  return {
+    action: "handback",
+    reason:
+      "the PR is approved, but its checks are failing, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix; a push gets a fresh review",
+    issue: state.issue,
+    pr: pr.number,
+    failedRunId: marker,
   };
 }
 
@@ -1256,11 +1339,15 @@ function onVerdict(
     if (!options.allowFix) return ignore("the latest verdict asks for changes");
     const halted = haltReason(state, runs, config);
     if (halted !== undefined) return ignore(halted);
+    const unpushed = fixWithoutPush(state, runs, config, pr);
+    if (unpushed !== undefined) return unpushed;
     if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha)) return ignore("this head was already fixed");
     return { action: "fix", reason: "the latest verdict for the current head asks for changes", ...target };
   }
   const gate = mergeGate(state, runs, config);
   if (gate.ok) return { action: "merge", reason: "every merge condition holds for the current head (ADR 0010)", ...target };
+  const failing = failingChecks(state, runs, config, pr);
+  if (failing !== undefined) return failing;
   // The reviewer's own open threads are worked or ticketed before anything else, but only on a PR that would merge without
   // them: one that fails for another reason gets no fix and no ticket (#85).
   const threads = reviewerThreadStep(state, runs, config, pr);
@@ -1269,7 +1356,8 @@ function onVerdict(
   const others = (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false }) : gate;
   const shown = others.ok ? gate : others;
   if (!shown.handback) return ignore(shown.reason);
-  if (runs.some((run) => run.command === "handback" && run.headSha === pr.headSha)) {
+  // Only a hand-back about the merge gate counts: one about the checks, the reviews or a missing verdict is another matter (#81).
+  if (runs.some((run) => run.headSha === pr.headSha && handbackKind(runs, run) === "gate")) {
     return ignore(`${shown.reason}; this head was already handed back`);
   }
   return {
