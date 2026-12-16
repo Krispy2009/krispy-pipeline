@@ -57,6 +57,30 @@ export interface Decision {
    * one sentence for the log. Without it the comment is `reason` in the usual hand-back wrapper.
    */
   comment?: string;
+  /**
+   * A decision the sweep made (#65): how long the ticket had been idle, in milliseconds, so the rescue can be logged with
+   * it. Absent when nothing on the ticket carries a time, and on every decision a real event makes.
+   */
+  idleMs?: number;
+}
+
+/**
+ * A round of the sweep looks at one ticket (#65). Like `RunFinished` it isn't a source event: the launcher feeds it in,
+ * no source can send one, and it isn't in the `LauncherEvent` schema. It only says "look at this ticket as it is now";
+ * everything is read from `state` and the ledger. `decide()` has no clock, so the time comes in on the event.
+ */
+export interface Sweep {
+  type: "sweep";
+  repo: string;
+  id: string;
+  issue: number;
+  /** Milliseconds since the epoch, from the launcher's clock. */
+  now: number;
+  /**
+   * Who added the trigger label last, and when, as the tracker read it from the issue's events. Absent when it couldn't be
+   * read (or isn't asked for: a ticket with a PR doesn't need it), and then the sweep starts no plan from the label.
+   */
+  label?: { name: string; actorId: number; at: string };
 }
 
 /** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
@@ -81,7 +105,15 @@ export interface RunFinished {
   commentIds?: readonly number[];
 }
 
-export type DecideEvent = LauncherEvent | RunFinished;
+/**
+ * The ID of the `run-finished` event for a recorded run. A hand-back about a failed run is recorded under it
+ * (`failedRunId`), so the launcher's own follow-up and the sweep (#65) agree on whether it was already said.
+ */
+export function runFinishedId(run: Pick<RunRecord, "repo" | "issue" | "command" | "finishedAt">): string {
+  return `run-finished:${run.repo}:${run.issue}:${run.command}:${run.finishedAt ?? ""}`;
+}
+
+export type DecideEvent = LauncherEvent | RunFinished | Sweep;
 
 export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel">;
 
@@ -111,6 +143,8 @@ export function decide(
       return onRunFinished(event, state, runs, config);
     case "reaction":
       return onReaction(event, state, runs, config);
+    case "sweep":
+      return onSweep(event, state, runs, config);
   }
 }
 
@@ -734,6 +768,11 @@ function onHeadChanged(
 ): Decision {
   const pr = state.pr;
   if (pr === undefined || event.pr !== pr.number) return ignore("the event is for a PR this ticket doesn't have");
+  return reviewHead(state, runs, config, pr);
+}
+
+/** The step a PR's current head is owed: its review, or the hand-back when the reviews ran out. Shared with the sweep (#65). */
+function reviewHead(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision {
   if (!pr.open) return ignore("the PR is closed");
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
@@ -1089,6 +1128,257 @@ function onVerdict(
     action: "handback",
     reason: `the PR is approved and its checks are green, but ${gate.reason}, so it won't be merged automatically`,
     ...target,
+  };
+}
+
+// ---- The sweep (#65) ----
+
+/** A ticket that changed less than this long ago is left to the normal path, so the rescue log shows only real misses. */
+export const SWEEP_QUIET_MS = 2 * 60_000;
+/** How long an approved PR may wait on checks that are `pending` or `unknown` before a person is told. */
+export const STUCK_CHECKS_MS = 60 * 60_000;
+
+/** An ISO time as milliseconds, or `undefined` when it is missing or isn't one. */
+function timeOf(iso: string | undefined): number | undefined {
+  if (iso === undefined) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Milliseconds since the newest thing that happened on the ticket (a comment, a recorded run, the label), or `undefined`. */
+function idleSince(event: Sweep, state: TicketState, runs: readonly RunRecord[]): number | undefined {
+  const times = [
+    ...state.comments.map((comment) => timeOf(comment.createdAt)),
+    ...(state.pr?.comments ?? []).map((comment) => timeOf(comment.createdAt)),
+    ...runs.flatMap((run) => [timeOf(run.startedAt), timeOf(run.finishedAt)]),
+    timeOf(event.label?.at),
+  ].filter((time): time is number => time !== undefined);
+  return times.length === 0 ? undefined : Math.max(0, event.now - times.reduce((a, b) => Math.max(a, b)));
+}
+
+/**
+ * One round of the sweep over one ticket (#65): the one step it is owed, read from `state` and the ledger as they are now,
+ * or `ignore`. It adds no rules of its own about *how* a step is decided. Each step goes through the function the event
+ * for it would have gone through, so a missed doorbell and a sweep reach the same answer. The sweep only decides *which*
+ * of them to ask, and guards against asking again for something already tried.
+ */
+function onSweep(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  if (event.issue !== state.issue) return ignore("the sweep is for another ticket");
+  if (!state.open) return ignore("the issue is closed");
+  const wanted = config.triggerLabel.toLowerCase();
+  if (!state.labels.some((label) => label.toLowerCase() === wanted)) return ignore("the trigger label is no longer on the issue");
+  const idle = idleSince(event, state, runs);
+  if (idle !== undefined && idle < SWEEP_QUIET_MS) return ignore("the ticket changed a moment ago, so the normal path gets the first go");
+  const owed = owedStep(event, state, runs, config);
+  return owed.action === "ignore" || idle === undefined ? owed : { ...owed, idleMs: idle };
+}
+
+function owedStep(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  // The ticket's latest step that a `Runner` carries out. One that didn't end `done` waits for a person: a failure is
+  // never started again by itself (only #64's single retry after an interruption is), so what counts as new is limited to
+  // what a person did after it (a command, a push, the label), and an old approval that a thrown run never used up can't
+  // start the step again every round.
+  const latest = runs.filter((run) => RESTARTABLE.has(run.command)).at(-1);
+  const stuck = latest !== undefined && latest.outcome !== "done" ? latest : undefined;
+
+  const typed = sweepCommand(event, state, runs, config, stuck);
+  if (typed !== undefined) return typed;
+  if (stuck !== undefined) {
+    const told = missingHandback(stuck, state, runs, config);
+    if (told !== undefined) return told;
+  } else {
+    const thumbs = sweepThumbs(event, state, runs, config);
+    if (thumbs !== undefined) return thumbs;
+  }
+  const labelled = sweepLabel(event, state, runs, config);
+  if (labelled !== undefined) return labelled;
+  return sweepPr(event, state, runs, config, stuck);
+}
+
+/** A comment's ID is higher than every comment the launcher posted about `stuck` since; with none recorded, it is later in time. */
+function newerThan(stuck: RunRecord, runs: readonly RunRecord[]): (comment: Comment) => boolean {
+  // A `review` run lists review IDs, which are not comment IDs and can't be compared with them.
+  const ids = runs
+    .slice(Math.max(runs.indexOf(stuck), 0))
+    .filter((run) => run.command !== "review")
+    .flatMap((run) => run.commentIds);
+  const boundary = ids.length === 0 ? undefined : ids.reduce((a, b) => Math.max(a, b));
+  const end = timeOf(stuck.finishedAt);
+  return (comment) => {
+    if (boundary !== undefined) return comment.id > boundary;
+    const at = timeOf(comment.createdAt);
+    return end !== undefined && at !== undefined && at > end;
+  };
+}
+
+/**
+ * A command nobody acted on: `/approve` and `/changes` on the issue, and `/retry` and `/answer` on the issue or the PR. A
+ * `/retry` or `/answer` counts only for a step that is stuck: for any other ticket there is nothing to restart, and one
+ * that was dropped while a step was running (ADR 0003) must not be answered late. Newest first, the first that starts
+ * something wins, and each goes through `onComment`, which checks the author's numeric ID, the ledger and the ticket.
+ */
+function sweepCommand(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig, stuck: RunRecord | undefined): Decision | undefined {
+  const after = stuck === undefined ? undefined : newerThan(stuck, runs);
+  const found: { comment: Comment; issue: number }[] = [];
+  const consider = (comment: Comment, issue: number, names: readonly string[]): void => {
+    const name = parseCommand(comment.body)?.name;
+    if (name === undefined || !names.includes(name)) return;
+    if (after !== undefined && !after(comment)) return;
+    found.push({ comment, issue });
+  };
+  for (const comment of state.comments) consider(comment, state.issue, stuck === undefined ? ["approve", "changes"] : ["approve", "changes", "retry", "answer"]);
+  if (stuck !== undefined && state.pr !== undefined) {
+    for (const comment of state.pr.comments ?? []) consider(comment, state.pr.number, ["retry", "answer"]);
+  }
+  for (const { comment, issue } of found.sort((a, b) => b.comment.id - a.comment.id)) {
+    const decision = onComment(
+      {
+        type: "comment",
+        repo: event.repo,
+        // Never validated or recorded: `onComment` reads the comment from `state` by `commentId`, and nothing else.
+        id: `${event.id}:comment:${comment.id}`,
+        issue,
+        commentId: comment.id,
+        authorId: comment.authorId,
+        body: comment.body,
+        updatedAt: new Date(event.now).toISOString(),
+      },
+      state,
+      runs,
+      config,
+    );
+    if (decision.action !== "ignore") return decision;
+  }
+  return undefined;
+}
+
+/**
+ * What a person is owed to be told about a step that didn't end `done`: the hand-back its follow-up should have posted
+ * (#54, #62). It is the same function a `run-finished` event goes through, so the words are the same, and it is recorded
+ * under the same ID, so a person is told once. A `cancelled` step is a stop of the launcher, not a failure: its claim
+ * carries on at the next start, and a claim dropped because it no longer made sense isn't news.
+ */
+function missingHandback(stuck: RunRecord, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  if (stuck.outcome === "cancelled") return undefined;
+  if (stuck.runId !== undefined && runs.some((run) => run.command === "handback" && run.failedRunId === stuck.runId)) return undefined;
+  const decision = onRunFinished(
+    {
+      type: "run-finished",
+      repo: stuck.repo,
+      id: runFinishedId(stuck),
+      issue: stuck.issue,
+      command: stuck.command,
+      outcome: stuck.outcome,
+      commentIds: stuck.commentIds,
+      ...(stuck.startedAt === undefined ? {} : { startedAt: stuck.startedAt }),
+      ...(stuck.failureCode === undefined ? {} : { failureCode: stuck.failureCode }),
+    },
+    state,
+    runs,
+    config,
+  );
+  return decision.action === "ignore" ? undefined : decision;
+}
+
+/**
+ * A 👍 on the latest launcher plan that nothing acted on, through `onReaction`. Only for a plan no `build` was ever
+ * recorded for: a build that threw before it started leaves its reaction unused (so it can start again by hand), and a
+ * sweep must not be what starts it again, round after round.
+ */
+function sweepThumbs(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  const plan = latestPlan(state, runs);
+  const planComment = plan === undefined ? undefined : state.comments[plan.index];
+  if (plan === undefined || planComment === undefined) return undefined;
+  if (runs.some((run) => run.command === "build" && run.planId === plan.id)) return undefined;
+  const thumbs = (planComment.reactions ?? []).filter((reaction) => reaction.content === "+1").sort((a, b) => b.id - a.id);
+  for (const reaction of thumbs) {
+    const decision = onReaction(
+      {
+        type: "reaction",
+        repo: event.repo,
+        id: `${event.id}:reaction:${reaction.id}`,
+        issue: state.issue,
+        commentId: planComment.id,
+        reactionId: reaction.id,
+        userId: reaction.userId,
+        content: reaction.content,
+        createdAt: new Date(event.now).toISOString(),
+      },
+      state,
+      runs,
+      config,
+    );
+    if (decision.action !== "ignore") return decision;
+  }
+  return undefined;
+}
+
+/**
+ * A label nobody acted on: one that was added after the latest `pickup` ended (adding it again is how a new plan is asked
+ * for), by an allowlisted numeric ID that the tracker could read. `TicketState.labels` has names only, so without the
+ * actor a sweep would let anyone who can label an issue start work (ADR 0003): with no actor it starts nothing. A `/stop`
+ * after the label, or one with no time, also stops it. A `pickup` with no time on record counts as having acted on it.
+ */
+function sweepLabel(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  const label = event.label;
+  if (label === undefined || !isAllowlisted(config, label.actorId) || state.pr?.open) return undefined;
+  const at = timeOf(label.at);
+  if (at === undefined) return undefined;
+  const lastPickup = runs.filter((run) => run.command === "pickup").at(-1);
+  if (lastPickup !== undefined) {
+    const acted = timeOf(lastPickup.finishedAt) ?? timeOf(lastPickup.startedAt);
+    if (acted === undefined || acted >= at) return undefined;
+  }
+  const launcher = postedByLauncher(runs);
+  const stopped = state.comments.some((comment) => {
+    if (!isHumanCommand(comment, launcher, config) || parseCommand(comment.body)?.name !== "stop") return false;
+    const posted = timeOf(comment.createdAt);
+    return posted === undefined || posted > at;
+  });
+  if (stopped) return undefined;
+  const decision = pickupOrHandback(state, runs, config, undefined);
+  return decision.action === "ignore" ? undefined : decision;
+}
+
+/**
+ * The open PR's head: its review, and then what its verdict leads to (`fix`, `merge`, or the hand-back when something has
+ * to be settled by a person), each through the function the event for it goes through. After a `review` or `fix` that
+ * didn't end `done` for this head nothing starts: that waits for a person's `/retry` or a new push. Checks that stay
+ * `pending` or `unknown` on an approved PR for more than `STUCK_CHECKS_MS` are told to a person once.
+ */
+function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig, stuck: RunRecord | undefined): Decision {
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return ignore("there's no open PR");
+  if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha) {
+    return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
+  }
+  if (!runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
+    return reviewHead(state, runs, config, pr);
+  }
+  const next = unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
+  if (next.action !== "ignore") return next;
+  return stuckChecks(event, state, runs, config) ?? next;
+}
+
+function stuckChecks(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  const pr = state.pr;
+  if (pr === undefined || !pr.open || (pr.checks !== "pending" && pr.checks !== "unknown")) return undefined;
+  if (latestVerdict(pr, runs, config)?.value !== "approve") return undefined;
+  if (haltReason(state, runs, config) !== undefined) return undefined;
+  // Not `headSha`: the other hand-backs on a head look for one, and this one must not stand in for them.
+  const marker = `checks-stuck:${pr.number}:${pr.headSha}`;
+  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
+  const review = runs.filter((run) => run.command === "review" && run.outcome === "done" && run.headSha === pr.headSha).at(-1);
+  const since = timeOf(review?.finishedAt) ?? timeOf(review?.startedAt);
+  if (since === undefined || event.now - since <= STUCK_CHECKS_MS) return undefined;
+  return {
+    action: "handback",
+    reason:
+      `the PR is approved, but its checks have been ${pr.checks} for over an hour. It merges by itself once they pass, ` +
+      "so look at why they haven't",
+    issue: state.issue,
+    pr: pr.number,
+    failedRunId: marker,
   };
 }
 
