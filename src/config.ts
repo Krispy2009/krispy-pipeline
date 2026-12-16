@@ -19,7 +19,8 @@ export function configDir(env: NodeJS.ProcessEnv = process.env): string {
 
 const limitsSchema = z.strictObject({
   maxPlanRounds: z.number().int().positive().default(3),
-  maxPrRounds: z.number().int().positive().default(3),
+  /** ADR 0009, amended for #85: five agent reviews, so the fix-and-review round after an approval doesn't eat a blocker's budget. */
+  maxPrRounds: z.number().int().positive().default(5),
   runMinutes: z.number().int().positive().default(60),
 });
 
