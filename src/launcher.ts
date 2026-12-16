@@ -870,19 +870,43 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         followUp,
       });
 
+      // A lookup that throws (GitHub unreachable) can't say whether the ticket exists, so it is handed back at once, not
+      // retried: a later round would find "about to open" on record and look again, and with the sweep off nothing would.
+      const lookupFailed =
+        "the launcher couldn't look for the follow-up ticket for the open review findings, so it can't tell whether one was made. Check whether the PR already has one, then settle the open threads yourself";
+      const find = async (): Promise<{ found: number | undefined } | undefined> => {
+        try {
+          return { found: await tracker.findOpenedIssue(repo, pr) };
+        } catch (error) {
+          log.error("couldn't look for the follow-up ticket", { repo, issue, pr, error });
+          return undefined;
+        }
+      };
+
       let ticket = again.followUpIssue;
       if (ticket === undefined) {
         const recorded = history.some((run) => run.command === "followup" && run.repo === repo && run.issue === issue && run.followUp?.pr === pr);
+        let looked: { found: number | undefined } | undefined;
         if (recorded) {
           // A launcher died, or an answer was lost, between "about to open" and "opened": it may exist.
-          ticket = await tracker.findOpenedIssue(repo, pr);
+          looked = await find();
+          if (looked === undefined) {
+            await told(lookupFailed);
+            return;
+          }
+          ticket = looked.found;
         } else {
           await ledger.append(write({ pr, threads: threads.map((thread) => thread.id) }));
           try {
             ticket = await tracker.openIssue(repo, followUpTitle(pr), followUpBody(repo, pr, threads));
           } catch (error) {
             log.warn("couldn't be sure the follow-up ticket was created; looking for it", { repo, issue, pr, error });
-            ticket = await tracker.findOpenedIssue(repo, pr);
+            looked = await find();
+            if (looked === undefined) {
+              await told(lookupFailed);
+              return;
+            }
+            ticket = looked.found;
           }
         }
         if (ticket === undefined) {

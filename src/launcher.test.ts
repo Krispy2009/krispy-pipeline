@@ -1948,6 +1948,48 @@ describe("launcher", () => {
         expect(r.tracker.merges).toHaveLength(1);
       });
 
+      it("cut off before the POST: 'about to open' on record and no ticket on GitHub → one hand-back, and no ticket made", async () => {
+        const r = await open(withThreads(thread(1)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"] } },
+        ]);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+        expect(handbacks(r)).toHaveLength(1);
+        expect(r.tracker.comments).toHaveLength(1);
+      });
+
+      it("a lookup that throws after the ticket couldn't be made is handed back at once, with no second ticket", async () => {
+        const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        r.tracker.failNext.issue = new Error("unreachable");
+        r.tracker.failNext.find = new Error("unreachable");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(handbacks(r)).toHaveLength(1);
+        expect(r.tracker.merges).toEqual([]);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(handbacks(r)).toHaveLength(1);
+        expect(r.tracker.openedIssues).toEqual([]);
+      });
+
+      it("a lookup that throws on a restart is handed back at once", async () => {
+        const r = await open(withThreads(thread(1)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"] } },
+        ]);
+        r.tracker.failNext.find = new Error("unreachable");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(handbacks(r)).toHaveLength(1);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
       it("a ticket made whose answer was lost is found, not made again", async () => {
         const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
         r.tracker.failNext.issueLost = new Error("socket hang up");

@@ -3791,6 +3791,29 @@ describe("findings left open on an approval (#85)", () => {
       const history = [...builtLedger, reviewRun([1], SHA_A), fixOf("done", SHA_A), reviewRun([2], SHA_B)];
       expect(decide(finished(), state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
     });
+    it.each(["failed", "timeout", "question", "cancelled"] as const)(
+      "an extra fix that ended %s on an earlier head doesn't hold back the ticket for a later approved head",
+      (outcome) => {
+        const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], {
+          headSha: SHA_B,
+          unresolvedThreads: 1,
+          openThreads: [{ ...A, reviewId: 2 }],
+        });
+        const history = [...builtLedger, reviewRun([1], SHA_A), fixOf(outcome, SHA_A), reviewRun([2], SHA_B)];
+        expect(decide(finished(), state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
+        const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
+        expect(decide(sweepEvent, state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
+      },
+    );
+    it("an extra fix that didn't finish on this head still waits", () => {
+      const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], {
+        headSha: SHA_B,
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 2 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_A), fixOf("done", SHA_A), reviewRun([2], SHA_B), fixOf("failed", SHA_B)];
+      expect(decide(finished(), state, history, config).action).toBe("ignore");
+    });
     it("a fix after a `changes` verdict isn't the extra one", () => {
       const state = withPr([review(1, "changes", SHA_B), review(2, "approve", SHA_A)], {
         unresolvedThreads: 1,
@@ -3969,6 +3992,21 @@ describe("findings left open on an approval (#85)", () => {
     };
     it("a fix claimed before a crash runs again while the threads are open", () => {
       expect(checkResume(claim, withThreads([A]), reviewed(1), config)).toMatchObject({ action: "run" });
+    });
+    it.each([
+      ["a conflict state GitHub hasn't worked out yet", { conflict: "unknown" }],
+      ["checks that are still pending", { checks: "pending" }],
+    ] as const)("a fix cut off by a restart still runs again with %s", (_name, over) => {
+      const history = [...reviewed(1), fixOf("cancelled")];
+      expect(checkResume(claim, withThreads([A], over), reviewed(1), config)).toMatchObject({ action: "run" });
+      expect(checkResume(claim, withThreads([A], over), history, config)).toMatchObject({ action: "run" });
+    });
+    it.each([
+      ["a conflict state GitHub hasn't worked out yet", { conflict: "unknown" }],
+      ["checks that are still pending", { checks: "pending" }],
+    ] as const)("/retry of a failed extra fix still starts it with %s", (_name, over) => {
+      const state = withThreads([A], over, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(retryEvent(), state, [...reviewed(1), fixOf("failed")], config)).toMatchObject({ action: "fix", retryCommentId: RETRY });
     });
     it("and is dropped once there is nothing left for it", () => {
       expect(checkResume(claim, withThreads([]), reviewed(1), config)).toMatchObject({ action: "drop" });

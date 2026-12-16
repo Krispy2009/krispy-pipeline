@@ -1253,12 +1253,16 @@ function extraFixesOf(pr: PrState, runs: readonly RunRecord[], config: DecideCon
   return runs.filter((run) => run.command === "fix" && run.headSha !== undefined && approved.has(run.headSha));
 }
 
-/** Whether an approved head with open reviewer threads may still be fixed: every condition but the threads holds, and a review is left. */
+/**
+ * Whether an approved head with open reviewer threads may still be fixed, for a resume or a /retry: only what lasts is
+ * checked (approved head, open reviewer threads, a review left, not stopped, no plan problem). The conflict state and the
+ * checks may be `unknown` or `pending` right after a restart, and they pass by themselves, so they don't drop the fix.
+ */
 function extraFixAllowed(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
   if (latestVerdict(pr, runs, config)?.value !== "approve") return false;
   if ((reviewerThreads(pr, runs, config) ?? []).length === 0) return false;
   if (trustedVerdicts(pr, runs, config).length >= config.limits.maxPrRounds) return false;
-  return mergeGate(state, runs, config, { threads: false }).ok;
+  return mergeGate(state, runs, config, { threads: false, lastingOnly: true }).ok;
 }
 
 /**
@@ -1310,9 +1314,14 @@ function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], conf
     if (trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
       return { action: "fix", reason: "the PR is approved but the reviewer's threads are still open", ...target };
     }
-  } else if (extra.at(-1)?.outcome !== "done") {
-    // Its failure, question or stop was told to a person already, and a /retry starts it again.
-    return ignore("the extra fix of this PR didn't finish; it waits for a /retry, an /answer, or for the threads to be resolved");
+  } else {
+    // Only an extra fix that ran on this head holds the ticket back. One that ended badly on an older head was told to a
+    // person already, and the new head was reviewed and approved since, so the one extra fix is spent and a ticket is owed.
+    const here = extra.filter((run) => run.headSha === pr.headSha).at(-1);
+    if (here !== undefined && here.outcome !== "done") {
+      // Its failure, question or stop was told to a person already, and a /retry starts it again.
+      return ignore("the extra fix of this PR didn't finish; it waits for a /retry, an /answer, or for the threads to be resolved");
+    }
   }
   return { action: "followup", reason: "the reviewer's threads are still open after the approval", ...target, threads: mine };
 }
@@ -1681,7 +1690,12 @@ export function checkMerge(repo: string, state: TicketState, history: History, c
  * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with.
  * Nothing that merges uses it: `checkMerge` and the decision to merge always run the whole gate.
  */
-function mergeGate(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, options: { threads?: boolean } = {}): MergeGate {
+function mergeGate(
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  options: { threads?: boolean; lastingOnly?: boolean } = {},
+): MergeGate {
   const wait = (reason: string): MergeGate => ({ ok: false, reason, handback: false });
   const back = (reason: string): MergeGate => ({ ok: false, reason, handback: true });
   const pr = state.pr;
@@ -1690,11 +1704,12 @@ function mergeGate(state: TicketState, runs: readonly RunRecord[], config: Decid
   const latest = latestVerdict(pr, runs, config);
   if (latest?.value !== "approve") return wait("the latest trusted verdict for the current head isn't an approval");
   // A conflicting PR can't merge, and GitHub doesn't run its checks. `unknown` waits for the next look, never merges (#66).
-  if (pr.conflict !== "none") {
+  // `lastingOnly` (a resume or a /retry of the extra fix, #85) skips this and the checks: `unknown` and `pending` pass by themselves.
+  if (options.lastingOnly !== true && pr.conflict !== "none") {
     return wait(pr.conflict === "conflicting" ? "approved, but the PR conflicts with its base branch" : "approved, but GitHub hasn't said whether the PR conflicts with its base branch");
   }
   // 2. The checks pass.
-  if (pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
+  if (options.lastingOnly !== true && pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
   // 5. Not stopped, and the trigger label is still on.
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return wait(halted);
