@@ -240,16 +240,39 @@ describe("setup commands (#76)", () => {
   it("a hanging command ends the run as timeout at the limit, and its whole process group dies", async () => {
     scenario({ events: [init, BUILT] });
     const outcome = await runner({ timeoutMs: 600 }).run(
-      request("build", [`sleep 300 & echo $! > ${quoted(pidFile)}; wait`]),
+      request("build", [`echo waiting-for-db; echo db-not-ready >&2; sleep 300 & echo $! > ${quoted(pidFile)}; wait`]),
       never,
     );
     expect(outcome.outcome).toBe("timeout");
     expect(existsSync(recordPath)).toBe(false);
     expect(said()).toContain("ran out of time during setup command 1 of 1");
+    // What it printed before the limit is in the log: a hung command is where the last output helps most.
+    expect(said()).toContain("stdout: waiting-for-db");
+    expect(said()).toContain("stderr: db-not-ready");
     const grandchild = Number(readFileSync(pidFile, "utf8").trim());
     await until(() => !live(grandchild));
     // A run that timed out leaves nothing behind.
     expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+  });
+
+  it("a command that leaves a process in its own session holding the output doesn't hang the run", async () => {
+    scenario({ events: [init, BUILT] });
+    const started = Date.now();
+    let stray = 0;
+    try {
+      const outcome = await runner({ timeoutMs: 20_000 }).run(
+        request("build", [`setsid sleep 300 & echo $! > ${quoted(pidFile)}`]),
+        never,
+      );
+      stray = Number(readFileSync(pidFile, "utf8").trim());
+      // The command itself succeeded, so the run went on to Claude, and it didn't wait for the stray or for the limit.
+      expect(outcome.outcome).not.toBe("timeout");
+      expect(existsSync(recordPath)).toBe(true);
+      expect(Date.now() - started).toBeLessThan(10_000);
+    } finally {
+      if (stray === 0 && existsSync(pidFile)) stray = Number(readFileSync(pidFile, "utf8").trim());
+      if (stray > 0 && live(stray)) process.kill(stray, "SIGKILL");
+    }
   });
 
   it("an abort during setup ends the run as cancelled and Claude never starts", async () => {

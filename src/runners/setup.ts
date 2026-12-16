@@ -22,7 +22,7 @@ export type SetupResult =
   /** A command exited nonzero, was ended by a signal, or its shell couldn't start. Later commands didn't run. */
   | { kind: "failed"; command: string; position: number; total: number; code: number | null; stdout: string; stderr: string; reason?: string; unrecorded?: true }
   /** The run's time ran out, or it was aborted, while setup was going. */
-  | { kind: "stopped"; reason: StopReason; command: string; position: number; total: number };
+  | { kind: "stopped"; reason: StopReason; command: string; position: number; total: number; stdout: string; stderr: string };
 
 export interface SetupOptions {
   commands: readonly string[];
@@ -52,8 +52,8 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   for (const [index, command] of options.commands.entries()) {
     const position = index + 1;
     const left = options.deadline - options.now();
-    if (options.signal.aborted) return { kind: "stopped", reason: "cancelled", command, position, total };
-    if (left <= 0) return { kind: "stopped", reason: "timeout", command, position, total };
+    if (options.signal.aborted) return { kind: "stopped", reason: "cancelled", command, position, total, stdout: "", stderr: "" };
+    if (left <= 0) return { kind: "stopped", reason: "timeout", command, position, total, stdout: "", stderr: "" };
 
     let stdout = "";
     let stderr = "";
@@ -76,7 +76,7 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
       log: options.log,
     });
     if (exit.stopped === "timeout" || exit.stopped === "cancelled") {
-      return { kind: "stopped", reason: exit.stopped, command, position, total };
+      return { kind: "stopped", reason: exit.stopped, command, position, total, stdout, stderr };
     }
     if (exit.stopped !== undefined || exit.code !== 0 || exit.spawnError !== undefined) {
       return {

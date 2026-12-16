@@ -54,6 +54,7 @@ export function runChild(options: ChildOptions): Promise<ChildExit> {
     let endedBy: NodeJS.Signals | null = null;
     let settled = false;
     let killTimer: NodeJS.Timeout | undefined;
+    let closeTimer: NodeJS.Timeout | undefined;
 
     const child = spawn(options.bin, [...options.args], {
       cwd: options.cwd,
@@ -94,6 +95,7 @@ export function runChild(options: ChildOptions): Promise<ChildExit> {
       settled = true;
       clearTimeout(timer);
       clearTimeout(killTimer);
+      clearTimeout(closeTimer);
       options.signal.removeEventListener("abort", onAbort);
       // Anything the child left behind in its group is stopped with it.
       killGroup(pid, "SIGKILL");
@@ -121,6 +123,14 @@ export function runChild(options: ChildOptions): Promise<ChildExit> {
       // The leader is gone, so whatever is left in its group is stray. Without this, a stray holding the output pipe
       // open would keep `close` from firing.
       killGroup(pid, "SIGKILL");
+      // A stray that left the group (`setsid`) isn't reached by that, and while it holds a pipe `close` never fires, so the
+      // run would never settle, whatever its time limit. Give `close` a moment to deliver the last output, then close
+      // the pipes ourselves and settle with the recorded exit. Such a stray is not stopped.
+      closeTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        settle();
+      }, options.graceMs);
     });
     child.once("close", settle);
   });

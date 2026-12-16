@@ -446,13 +446,14 @@ function describeSetup(
 ): { outcome: "failed" | "timeout" | "cancelled"; line: string; failureCode?: FailureCode } {
   const step = `${command} #${ticket}`;
   const which = `setup command ${setup.position} of ${setup.total}: ${setup.command}`;
+  const shown = (name: string, text: string): string => (text.trim() === "" ? "" : `\n${name}: ${text.trim()}`);
   if (setup.kind === "stopped") {
     const outcome = setup.reason === "timeout" ? "timeout" : "cancelled";
-    return { outcome, line: `${step} ${outcome === "timeout" ? "ran out of time during" : "was stopped during"} ${which}` };
+    const what = outcome === "timeout" ? "ran out of time during" : "was stopped during";
+    return { outcome, line: `${step} ${what} ${which}${shown("stdout", setup.stdout)}${shown("stderr", setup.stderr)}` };
   }
   const how =
     setup.reason !== undefined ? `couldn't start (${setup.reason})` : setup.code === null ? "was ended by a signal" : `failed (exit ${setup.code})`;
-  const shown = (name: string, text: string): string => (text.trim() === "" ? "" : `\n${name}: ${text.trim()}`);
   const line = `${step}: ${which} ${how}; Claude Code was not started${shown("stdout", setup.stdout)}${shown("stderr", setup.stderr)}`;
   return setup.unrecorded === true
     ? { outcome: "failed", line: `${step}: could not record the process of ${which}` }
