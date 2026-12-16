@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
-import { GitHubApiError, GitHubGraphQLError, stripControl } from "../github/errors.js";
+import { GitHubApiError, GitHubGraphQLError, RateLimitedError, stripControl } from "../github/errors.js";
 import { lastMarker } from "../markers.js";
 import type { ChecksState, CommentState, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
 import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
@@ -51,7 +51,11 @@ const pullSchema = z.object({
   merged: z.boolean().optional(),
   merge_commit_sha: sha.nullable().optional(),
   head: z.object({ ref: z.string(), sha, repo: z.object({ full_name: z.string() }).nullable() }),
+  // Only `GET /pulls/{n}` has `mergeable`, and it is `null` while GitHub works it out (#66). The list leaves it out.
+  mergeable: z.boolean().nullable().optional(),
+  base: z.object({ ref: z.string() }).optional(),
 });
+const branchSchema = z.object({ commit: z.object({ sha }) });
 const reviewSchema = z.object({ id, user, commit_id: z.string().nullable(), body: z.string().nullable() });
 const suitesSchema = z.object({
   total_count: z.number().int().nonnegative(),
@@ -129,6 +133,13 @@ export function combineChecks(
   if (states.includes("failing")) return "failing";
   if (states.includes("pending")) return "pending";
   return "green";
+}
+
+/** A branch name that is safe to put in a request path: no empty, `.` or `..` segment, and only ordinary characters. */
+function branchPath(ref: string): string | undefined {
+  const segments = ref.split("/");
+  if (!/^[A-Za-z0-9._/-]+$/.test(ref) || segments.some((part) => part === "" || part === "." || part === "..")) return undefined;
+  return segments.map(encodeURIComponent).join("/");
 }
 
 /** An ISO time GitHub gave, or `undefined` when it isn't one. */
@@ -301,11 +312,14 @@ export class GitHubTracker implements Tracker {
     // The PR's conversation: where a `/retry` or `/answer` typed on the PR is read from (#63). A PR's conversation
     // comments are issue comments under the PR's own number. A deleted user leaves no ID, so no authority.
     const conversation = await this.#all(`/repos/${repo}/issues/${pull.number}/comments`, commentSchema);
+    const { conflict, baseSha } = await this.#conflict(repo, pull);
     return {
       number: pull.number,
       open: pull.state === "open",
       headSha: pull.head.sha,
       headRef: pull.head.ref,
+      conflict,
+      ...(baseSha === undefined ? {} : { baseSha }),
       checks: await this.#checks(repo, pull.head.sha),
       unresolvedThreads: await this.#unresolvedThreads(repo, pull.number),
       comments: conversation.flatMap((comment): CommentState[] => {
@@ -319,6 +333,37 @@ export class GitHubTracker implements Tracker {
           : [{ id: review.id, authorId: review.user.id, commitId: review.commit_id, body: review.body ?? "" }],
       ),
     };
+  }
+
+  /**
+   * Whether the PR's head conflicts with its base (#66), from the single-PR endpoint: the list the tracker reads the PRs
+   * from has no `mergeable`. `true` is `none`, `false` is `conflicting`, and anything else is `unknown`: `null` (GitHub is
+   * still working it out), a missing field, an answer for another head than the one listed, a failed read. Never
+   * `none` by default. A conflict also reads the base branch's tip, the other half of the pair a `sync` is tried for, and
+   * without it the conflict is `unknown`. Only a rate limit is thrown, so the sweep can pause for it.
+   */
+  async #conflict(repo: string, pull: Pull): Promise<Pick<PrState, "conflict" | "baseSha">> {
+    const unknown = { conflict: "unknown" } as const;
+    let single: Pull;
+    try {
+      ({ data: single } = await this.#client.get(`/repos/${repo}/pulls/${pull.number}`, pullSchema));
+    } catch (error) {
+      if (error instanceof RateLimitedError || !(error instanceof GitHubApiError)) throw error;
+      return unknown;
+    }
+    // An answer for a head that has moved since the list was read says nothing about the one in `state`.
+    if (single.head.sha !== pull.head.sha) return unknown;
+    if (single.mergeable === true) return { conflict: "none" };
+    if (single.mergeable !== false) return unknown;
+    const path = single.base === undefined ? undefined : branchPath(single.base.ref);
+    if (path === undefined) return unknown;
+    try {
+      const { data } = await this.#client.get(`/repos/${repo}/branches/${path}`, branchSchema);
+      return { conflict: "conflicting", baseSha: data.commit.sha };
+    } catch (error) {
+      if (error instanceof RateLimitedError || !(error instanceof GitHubApiError)) throw error;
+      return unknown;
+    }
   }
 
   /**

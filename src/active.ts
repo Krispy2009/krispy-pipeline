@@ -49,7 +49,7 @@ const claimSchema = z.strictObject({
   key: z.string().min(1).max(500),
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
-  command: z.enum(["pickup", "build", "review", "fix"]),
+  command: z.enum(["pickup", "build", "review", "fix", "sync"]),
   state: z.enum(["queued", "running"]),
   attempt: id,
   resumed: z.boolean().optional(),
@@ -64,6 +64,7 @@ const claimSchema = z.strictObject({
   planId: z.string().min(1).optional(),
   pr: id.optional(),
   headSha: sha.optional(),
+  baseSha: sha.optional(),
   process: z.strictObject({ pgid: id, identity: z.string().min(1).max(200) }).optional(),
 });
 

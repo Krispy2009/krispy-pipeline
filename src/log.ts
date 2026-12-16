@@ -24,6 +24,7 @@ const MARKS = {
   build: ["🔨", "cyan"],
   review: ["🔍", "magenta"],
   fix: ["🔧", "yellow"],
+  sync: ["🔄", "cyan"],
   merge: ["🔀", "green"],
   merged: ["🎉", "green"],
   handback: ["🙋", "yellow"],

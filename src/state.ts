@@ -36,13 +36,27 @@ export interface ReviewState {
   body: string;
 }
 
+/**
+ * Whether the PR's head can be merged into its base without a conflict (#66). `unknown` is "GitHub hasn't worked it out
+ * yet" or "it couldn't be read": it is looked at again next time and is never taken for either answer.
+ */
+export type ConflictState = "none" | "conflicting" | "unknown";
+
 export interface PrState {
   number: number;
   open: boolean;
   headSha: string;
-  /** The head branch name (`krispy/<issue>-…`). `fix` works on it. */
+  /** The head branch name (`krispy/<issue>-…`). `fix` and `sync` work on it. */
   headRef: string;
   checks: ChecksState;
+  /** Whether the head conflicts with its base branch (#66). */
+  conflict: ConflictState;
+  /**
+   * The tip of the PR's base branch, read only while `conflict` isn't `none` (#66). It names the other half of the pair a
+   * `sync` is tried for: the same head and the same base are never synced twice by themselves. Absent when it couldn't be
+   * read, and then a conflict is `unknown`.
+   */
+  baseSha?: string;
   /** Oldest first. */
   reviews: ReviewState[];
   /**
@@ -81,8 +95,11 @@ export interface TicketState {
  * `reply` (#63) is the one-time answer to a `/retry` or `/answer` that started nothing (nothing to retry, no open
  * question, a PR already open, ...). It is its own command for the same reason as `remind`. Its `retryCommentId` is the
  * command comment it answered, so an edit to that comment can't be answered twice.
+ *
+ * `sync` (#66) merges the default branch into a PR whose head conflicts with it. It is a Claude run like `fix`, on the PR's
+ * head branch, and it always leads to a new review.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "ready" | "remind" | "reply";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "ready" | "remind" | "reply";
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /**
@@ -160,8 +177,13 @@ export interface RunRecord {
   sessionId?: string;
   /** The plan a `pickup` produced or a `build` was approved for. */
   planId?: string;
-  /** The PR head a `review`, `fix`, `merge` or PR `handback` was for. A `merge` names the approved head it merged. */
+  /** The PR head a `review`, `fix`, `sync`, `merge` or PR `handback` was for. A `merge` names the approved head it merged. */
   headSha?: string;
+  /**
+   * On a `sync` (#66): the tip of the base branch when it was decided. With `headSha` it is the pair the sync was tried
+   * for, so the same pair never gets a second automatic `sync`. An older launcher refuses a ledger that holds one.
+   */
+  baseSha?: string;
   /**
    * On a `handback` that told a person a run failed, timed out, or asked a question it never posted (#54, #62): the ID
    * of the `run-finished` event for that run. The name is from the first use and stays, because existing ledgers hold
@@ -221,7 +243,7 @@ export interface Claim {
   key: string;
   repo: string;
   issue: number;
-  command: "pickup" | "build" | "review" | "fix";
+  command: "pickup" | "build" | "review" | "fix" | "sync";
   state: "queued" | "running";
   attempt: number;
   /** True when this claim replaced the claim of an earlier run of the same step (a clean stop): something may have run. */
@@ -240,6 +262,8 @@ export interface Claim {
   planId?: string;
   pr?: number;
   headSha?: string;
+  /** `sync`: the base branch's tip when it was decided (#66). */
+  baseSha?: string;
   /** Set once the runner reported its process. */
   process?: ProcessRef;
 }

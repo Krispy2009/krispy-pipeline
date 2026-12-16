@@ -19,6 +19,8 @@ export interface FakeRepo {
   mergeRefusals: Record<number, { status: number; message: string }>;
   /** Comment ID to its reactions, as `GET /issues/comments/{id}/reactions` lists them. A comment not in `comments` is a 404. */
   reactions: Record<number, unknown[]>;
+  /** Branch name to its tip, as `GET /branches/{name}` gives it (#66). A branch not listed is a 404. */
+  branches: Record<string, string>;
 }
 
 /** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
@@ -70,6 +72,7 @@ export class FakeGitHub implements GitHubClient {
         threads: {},
         mergeRefusals: {},
         reactions: {},
+        branches: { main: BASE_SHA },
       };
       this.repos.set(name, repo);
     }
@@ -203,6 +206,13 @@ export class FakeGitHub implements GitHubClient {
       if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
       return found;
     }
+    const branch = /^\/branches\/(.+)$/.exec(rest);
+    if (branch !== null) {
+      const name = decodeURIComponent(branch[1] ?? "");
+      const tip = repo.branches[name];
+      if (tip === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
+      return { name, commit: { sha: tip } };
+    }
     const reviews = /^\/pulls\/(\d+)\/reviews$/.exec(rest);
     if (reviews !== null) return page(repo.reviews[Number(reviews[1])] ?? [], query);
     // One issue's own events, oldest first, as GitHub lists them (the repo-wide list above is newest first).
@@ -263,6 +273,8 @@ function page(items: unknown[], query: URLSearchParams): unknown[] {
 
 export const SHA_A = "a".repeat(40);
 export const SHA_B = "b".repeat(40);
+/** The tip of the fake's `main`. */
+export const BASE_SHA = "9".repeat(40);
 
 export function ghUser(id: number): { id: number; login: string } {
   return { id, login: `user${id}` };
@@ -309,6 +321,9 @@ export function ghPull(number: number, repo: string, ref: string, sha: string, a
     merge_commit_sha: null,
     user: ghUser(authorId),
     head: { ref, sha, repo: { full_name: repo } },
+    // `GET /pulls/{n}` says whether it merges cleanly (#66). A test sets `mergeable` to `false` or `null` on the object.
+    mergeable: true,
+    base: { ref: "main", sha: BASE_SHA },
   };
 }
 
