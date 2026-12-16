@@ -3,6 +3,7 @@ import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
 import {
   areCommentIds,
+  KEEPS_EDITS,
   promptFor,
   RUNS_SETUP,
   RunResult,
@@ -11,10 +12,12 @@ import {
   type RunnerCommand,
   type RunRequest,
   type Runner,
+  type SavedWork,
 } from "../runner.js";
 import type { FailureCode, ProcessRef } from "../state.js";
 import { runChild } from "./child.js";
 import { stopLeftover } from "./process.js";
+import { discardWork, pruneSavedWork, restoreWork, saveWork, type SavedKey } from "./saved.js";
 import { runSetup, type SetupResult } from "./setup.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import {
@@ -252,6 +255,13 @@ export class LocalRunner implements Runner {
       }
     };
 
+    // Edits an earlier run of this step left when it stopped to ask something (#77). Patches older than the limit go first,
+    // for every command: an idle project's old patches are only ever removed by a later run.
+    const savedKey = savedKeyFor(request);
+    await pruneSavedWork(project.workdir, now(), log).catch((err: unknown) => {
+      log(`could not remove old saved work: ${describeUnexpected(err)}`);
+    });
+
     let worktree;
     let branchesBefore;
     try {
@@ -265,33 +275,33 @@ export class LocalRunner implements Runner {
       return finish("failed", undefined, null, err instanceof BranchInTheWayError ? "branch-in-the-way" : "workspace");
     }
 
-    const args = [
-      "-p",
-      promptFor(request),
-      "--output-format",
-      "stream-json",
-      "--verbose",
-      "--permission-mode",
-      "dontAsk",
-      "--permission-prompts",
-      "none",
-      ...(request.resumeSessionId === undefined ? [] : ["--resume", request.resumeSessionId]),
-      "--disallowedTools",
-      ...deniedToolsFor(request.command),
-      "--allowedTools",
-      ...project.allowedTools.map((rule) => rule.trim()),
-    ];
     const env = { ...scrubbedEnv(baseEnv), GH_TOKEN: token };
     const timeoutMs = this.#options.timeoutMs ?? project.limits.runMinutes * 60_000;
     const graceMs = this.#options.killGraceMs ?? 5000;
     const redactText = (text: string): string => stripControl(redact(text, [token]));
+    // What the worktree got from an earlier run's saved edits (#77). After `conflict`, a run with nothing to save doesn't
+    // remove the patch that didn't apply: the edits are still only there.
+    let restored: "none" | SavedWork = "none";
     // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
     // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
-    // person can look at it. The next run of the same ticket replaces it.
+    // person can look at it. The next run of the same ticket replaces it. Edits a question leaves are saved first (#77),
+    // because that next run starts from a fresh copy; a finished `build` or `fix` has no more use for an earlier patch,
+    // and any other ending keeps it, so a `/retry` or a restarted launcher still finds it.
     const cleanUp = async (outcome: RunResult["outcome"]): Promise<void> => {
       await recordRunBranch(project.workdir, request.ticket, branchesBefore, baseEnv).catch((err: unknown) => {
         log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
+      if (savedKey !== undefined && outcome === "question") {
+        await saveWork(project.workdir, worktree, savedKey, baseEnv, { keepOlder: restored === "conflict" }).then(
+          (saved) => log(saved === "saved" ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`),
+          (err: unknown) => log(`could not save the edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
+        );
+      }
+      if (savedKey !== undefined && outcome === "done") {
+        await discardWork(project.workdir, savedKey).catch((err: unknown) => {
+          log(`could not remove the saved edits of ${request.command} #${request.ticket}: ${describeUnexpected(err)}`);
+        });
+      }
       if (outcome !== "question" && outcome !== "failed") {
         await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch((err: unknown) => {
           log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
@@ -300,9 +310,9 @@ export class LocalRunner implements Runner {
     };
 
     // The project's `setup` commands (#76), for the steps that write code. They and Claude share the run's time.
-    let claudeTimeoutMs = timeoutMs;
+    let deadline: number | undefined;
     if (RUNS_SETUP[request.command] && project.setup.length > 0) {
-      const deadline = now() + timeoutMs;
+      deadline = now() + timeoutMs;
       const setup = await runSetup({
         commands: project.setup,
         cwd: worktree.path,
@@ -322,6 +332,27 @@ export class LocalRunner implements Runner {
         await cleanUp(ended.outcome);
         return finish(ended.outcome, undefined, null, ended.failureCode);
       }
+    }
+
+    // The edits an earlier run of this step left (#77) go on after setup, not before: a saved change to `package.json`
+    // without its lockfile would fail `pnpm install --frozen-lockfile` on every restart, before Claude could mend it, and
+    // setup shouldn't run code nobody has reviewed.
+    if (savedKey !== undefined) {
+      try {
+        restored = await restoreWork(project.workdir, worktree, savedKey, baseEnv);
+      } catch (err) {
+        log(`could not restore the saved edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`);
+        await cleanUp("failed");
+        return finish("failed", undefined, null, "workspace");
+      }
+      if (restored === "restored") log(`restored the saved edits of ${request.command} #${request.ticket}`);
+      if (restored === "conflict") {
+        log(`the saved edits of ${request.command} #${request.ticket} didn't apply to the fresh copy; the run is told to redo them by hand from a patch`);
+      }
+    }
+
+    let claudeTimeoutMs = timeoutMs;
+    if (deadline !== undefined) {
       claudeTimeoutMs = deadline - now();
       if (claudeTimeoutMs <= 0) {
         log(`${request.command} #${request.ticket} ran out of time while its setup commands were running`);
@@ -329,6 +360,23 @@ export class LocalRunner implements Runner {
         return finish("timeout");
       }
     }
+
+    const args = [
+      "-p",
+      promptFor(request, restored === "none" ? undefined : restored),
+      "--output-format",
+      "stream-json",
+      "--verbose",
+      "--permission-mode",
+      "dontAsk",
+      "--permission-prompts",
+      "none",
+      ...(request.resumeSessionId === undefined ? [] : ["--resume", request.resumeSessionId]),
+      "--disallowedTools",
+      ...deniedToolsFor(request.command),
+      "--allowedTools",
+      ...project.allowedTools.map((rule) => rule.trim()),
+    ];
 
     const exit = await execute({
       bin: this.#options.claudeBin ?? "claude",
@@ -458,6 +506,14 @@ function describeSetup(
   return setup.unrecorded === true
     ? { outcome: "failed", line: `${step}: could not record the process of ${which}` }
     : { outcome: "failed", line, failureCode: "setup-command" };
+}
+
+/** The key under which a step's saved edits are kept (#77), or `undefined` for a step that keeps none. */
+function savedKeyFor(request: RunRequest): SavedKey | undefined {
+  if (!KEEPS_EDITS[request.command]) return undefined;
+  if (request.command === "fix") return request.pr === undefined ? undefined : { ticket: request.ticket, command: "fix", pr: request.pr };
+  if (request.command === "build") return { ticket: request.ticket, command: "build" };
+  return undefined;
 }
 
 /** A system error's code (`ENOSPC`), for the log line, when an error isn't one of the worktree's own. Never its message. */

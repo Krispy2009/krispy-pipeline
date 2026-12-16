@@ -5,6 +5,7 @@ import {
   failureCodeOf,
   FailureCodeSchema,
   isSafeBranchName,
+  KEEPS_EDITS,
   promptFor,
   RunOutcomeSchema,
   RUNS_SETUP,
@@ -126,7 +127,45 @@ describe("RUNS_SETUP (#76)", () => {
   });
 });
 
+describe("KEEPS_EDITS (#77)", () => {
+  it("keeps the edits of the steps that write code, and of no other", () => {
+    expect(KEEPS_EDITS).toEqual({ pickup: false, build: true, review: false, fix: true });
+  });
+});
+
 describe("promptFor", () => {
+  describe("saved edits (#77)", () => {
+    it.each([
+      [{ command: "build", ticket: 12 }, "restored", "/build 12 saved=restored"],
+      [{ command: "build", ticket: 12 }, "conflict", "/build 12 saved=conflict"],
+      [{ command: "fix", ticket: 12, pr: 32 }, "restored", "/fix-review 32 saved=restored"],
+      [{ command: "fix", ticket: 12, pr: 32 }, "conflict", "/fix-review 32 saved=conflict"],
+    ] as const)("%j with %s → %s", (request, saved, prompt) => {
+      expect(promptFor(request, saved)).toBe(prompt);
+    });
+
+    it.each([
+      [{ command: "build", ticket: 12, answerCommentIds: [501, 502] }, "/build 12 saved=restored answers=501,502"],
+      [{ command: "fix", ticket: 12, pr: 32, answerCommentIds: [501] }, "/fix-review 32 saved=restored answers=501"],
+    ] as const)("%j → %s: the answers stay the last word", (request, prompt) => {
+      expect(promptFor(request, "restored")).toBe(prompt);
+    });
+
+    it("is what it always was without it, with or without answers", () => {
+      expect(promptFor({ command: "build", ticket: 12 }, undefined)).toBe("/build 12");
+      expect(promptFor({ command: "build", ticket: 12, answerCommentIds: [501] }, undefined)).toBe("/build 12 answers=501");
+    });
+
+    it("is never given to a step that keeps no edits, and never to a review's prompt", () => {
+      expect(() => promptFor({ command: "pickup", ticket: 12 }, "restored")).toThrow(/no saved work/);
+      expect(promptFor({ command: "review", ticket: 12, pr: 32 }, "restored")).toBe("/review-pr 32");
+    });
+
+    it.each(["restored; rm -rf", "", "RESTORED", "none"])("refuses the word %j, so no other text reaches a prompt", (word) => {
+      expect(() => promptFor({ command: "build", ticket: 12 }, word as unknown as "restored")).toThrow(/unknown saved-work word/);
+    });
+  });
+
   it.each([
     [{ command: "pickup", ticket: 12 }, "/pickup 12"],
     [{ command: "build", ticket: 12 }, "/build 12"],

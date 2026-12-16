@@ -53,7 +53,7 @@ describe("originMatches", () => {
 describe("createWorktree", () => {
   it("starts a new branch from the default branch, whatever it is called", async () => {
     const tree = await createWorktree(repo.workdir, 12, { kind: "new" }, env);
-    expect(tree).toEqual({ path: worktreePath(repo.workdir, 12), branch: "krispy-run/12" });
+    expect(tree).toEqual({ path: worktreePath(repo.workdir, 12), branch: "krispy-run/12", base: "refs/remotes/origin/trunk" });
     expect(git(tree.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("krispy-run/12");
     expect(git(tree.path, "rev-parse", "HEAD")).toBe(repo.trunkSha);
   });
@@ -71,6 +71,7 @@ describe("createWorktree", () => {
   it("starts on an existing branch itself, at its tip, tracking it on origin", async () => {
     const tree = await createWorktree(repo.workdir, 12, { kind: "existing", name: "krispy/12-widgets" }, env);
     expect(tree.branch).toBe("krispy/12-widgets");
+    expect(tree.base).toBe("refs/remotes/origin/krispy/12-widgets");
     expect(git(tree.path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("krispy/12-widgets");
     expect(git(tree.path, "rev-parse", "--abbrev-ref", "@{upstream}")).toBe("origin/krispy/12-widgets");
     expect(git(tree.path, "rev-parse", "HEAD")).toBe(repo.prSha);

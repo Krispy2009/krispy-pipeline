@@ -28,6 +28,25 @@ export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
   fix: true,
 };
 
+/**
+ * Which steps keep their uncommitted edits when they stop to ask a question (#77). The steps that write code do: a restarted
+ * `build` or `fix` finds them again. `pickup` writes only its plan, and a `review` must start fresh. A `Record`, so a step
+ * added later doesn't compile until someone decides.
+ */
+export const KEEPS_EDITS: Readonly<Record<RunnerCommand, boolean>> = {
+  pickup: false,
+  build: true,
+  review: false,
+  fix: true,
+};
+
+/**
+ * What a restarted step is told about the edits an earlier run left (#77): `restored`, they are in the working tree,
+ * uncommitted; `conflict`, they didn't apply to the fresh copy, the tree is clean and the run can read them as a patch.
+ * A step with nothing saved is told nothing.
+ */
+export type SavedWork = "restored" | "conflict";
+
 /** Where the run works. A fresh branch from the default branch, or an existing branch such as a PR's head. */
 export type RunBranch = { kind: "new" } | { kind: "existing"; name: string };
 
@@ -154,19 +173,32 @@ void failureCodesMatch;
 
 /**
  * The slash command (`claude/commands/`) and argument a request runs. A restarted step that has answers to read gets
- * them as a last word, `answers=501,502`: the first word stays the number the command works on (#63).
+ * them as a last word, `answers=501,502`: the first word stays the number the command works on (#63). A `build` or `fix`
+ * that has saved edits to pick up (#77) gets `saved=restored` or `saved=conflict` just before the answers, a fixed word and
+ * nothing else: no file name and no patch text.
  */
-export function promptFor(request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds">): string {
+export function promptFor(
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds">,
+  saved?: SavedWork,
+): string {
+  const tail = (): string => `${savedOf(request, saved)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
-      return `/pickup ${request.ticket}${answersOf(request)}`;
+      return `/pickup ${request.ticket}${tail()}`;
     case "build":
-      return `/build ${request.ticket}${answersOf(request)}`;
+      return `/build ${request.ticket}${tail()}`;
     case "review":
       return `/review-pr ${requirePr(request)}`;
     case "fix":
-      return `/fix-review ${requirePr(request)}${answersOf(request)}`;
+      return `/fix-review ${requirePr(request)}${tail()}`;
   }
+}
+
+function savedOf(request: Pick<RunRequest, "command">, saved: SavedWork | undefined): string {
+  if (saved === undefined) return "";
+  if (saved !== "restored" && saved !== "conflict") throw new Error(`${request.command} was given an unknown saved-work word`);
+  if (!KEEPS_EDITS[request.command]) throw new Error(`${request.command} has no saved work`);
+  return ` saved=${saved}`;
 }
 
 function answersOf(request: Pick<RunRequest, "command" | "answerCommentIds">): string {

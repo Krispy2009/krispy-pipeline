@@ -24,14 +24,25 @@ export interface Worktree {
   path: string;
   /** The local branch checked out in it: the runner's own for a new branch, the PR's head branch for an existing one. */
   branch: string;
+  /** The origin ref the worktree started from (`refs/remotes/origin/<branch>`). Saved work is measured against it (#77). */
+  base: string;
 }
 
-/** Runs `git` with no shell, in `cwd`, without any token-bearing variable. Resolves with stdout. */
-async function git(cwd: string, args: readonly string[], env: NodeJS.ProcessEnv): Promise<string> {
+/**
+ * Runs `git` with no shell, in `cwd`, without any token-bearing variable. Resolves with stdout, trimmed and capped at
+ * 8 MB: a command with more output than that, a patch say, has to write it to a file with git's own `--output`.
+ * `extraEnv` is added last, for variables such as `GIT_INDEX_FILE`.
+ */
+export async function git(
+  cwd: string,
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  extraEnv: NodeJS.ProcessEnv = {},
+): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", [...args], {
       cwd,
-      env: { ...scrubbedEnv(env), GIT_TERMINAL_PROMPT: "0" },
+      env: { ...scrubbedEnv(env), GIT_TERMINAL_PROMPT: "0", ...extraEnv },
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,
     });
@@ -120,19 +131,20 @@ export async function createWorktree(
   await excludeWorktreeDir(workdir, env);
   await git(workdir, ["fetch", "--quiet", "origin"], env);
   const base = branch.kind === "new" ? await defaultBranch(workdir, env) : branch.name;
+  const ref = `refs/remotes/origin/${base}`;
   await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
   if (branch.kind === "existing") {
     if (await localBranchExists(workdir, branch.name, env)) {
       throw new BranchInTheWayError(`the clone already has a local branch ${branch.name}; move it away so the run can use its own copy`);
     }
-    await git(workdir, ["worktree", "add", "--quiet", "--track", "-b", branch.name, path, `refs/remotes/origin/${base}`], env);
+    await git(workdir, ["worktree", "add", "--quiet", "--track", "-b", branch.name, path, ref], env);
     await git(workdir, ["config", "--local", branchKey(ticket), branch.name], env);
-    return { path, branch: branch.name };
+    return { path, branch: branch.name, base: ref };
   }
   const own = runBranch(ticket);
-  await git(workdir, ["worktree", "add", "--quiet", "-B", own, path, `refs/remotes/origin/${base}`], env);
+  await git(workdir, ["worktree", "add", "--quiet", "-B", own, path, ref], env);
   await git(workdir, ["config", "--local", branchKey(ticket), own], env);
-  return { path, branch: own };
+  return { path, branch: own, base: ref };
 }
 
 /** The git config key that records the local branch `createWorktree` made for a ticket. */
