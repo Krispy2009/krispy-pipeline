@@ -3,9 +3,9 @@ import { hostname } from "node:os";
 import { requeue, type ActiveStore } from "./active.js";
 import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
-import { checkMerge, commentById, decide, type DecideEvent, type Decision, type RunFinished } from "./decide.js";
+import { checkMerge, commentById, decide, runFinishedId, type DecideEvent, type Decision, type RunFinished, type Sweep } from "./decide.js";
 import { createDeduper } from "./dedupe.js";
-import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
+import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
 import { createQueue } from "./queue.js";
@@ -21,7 +21,7 @@ import {
   type RunResult,
 } from "./runner.js";
 import type { Claim, FailureCode, RunRecord, TicketState } from "./state.js";
-import type { MergeResult, Tracker } from "./tracker.js";
+import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
 
 /**
  * The launcher's main loop (ADR 0008). Events from every source pass one dedupe step, then for each one the launcher
@@ -55,6 +55,11 @@ export interface LauncherDeps {
   newId?: () => string;
   /** How long to wait before looking again at claims whose ticket couldn't be read at start. Default 60 s. */
   recoveryRetryMs?: number;
+  /**
+   * The sweep (#65): milliseconds from the end of one round to the start of the next. A round looks at every open ticket and
+   * does the step it is owed. `0` or absent turns the timer off (`sweep()` still runs a round when asked).
+   */
+  sweepMs?: number;
 }
 
 export interface Launcher {
@@ -64,6 +69,8 @@ export interface Launcher {
   stop(): Promise<void>;
   /** Handles one event. Rejects if it couldn't be handled, so the source delivers it again (at-least-once). */
   handle(event: LauncherEvent): Promise<void>;
+  /** Runs one round of the sweep now (#65) and resolves when it is over. A round never rejects. */
+  sweep(): Promise<void>;
   /** For a source's `onError`. A `DeliveryAbandonedError` is a lost doorbell and is logged loudly. */
   reportSourceError(repo: string, error: unknown): void;
 }
@@ -74,6 +81,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const machine = deps.machine ?? hostname();
   const newId = deps.newId ?? randomUUID;
   const recoveryRetryMs = deps.recoveryRetryMs ?? 60_000;
+  const sweepMs = deps.sweepMs ?? 0;
   const projects = new Map(deps.projects.map((project) => [project.repo.toLowerCase(), project]));
   const deduper = createDeduper();
   const abort = new AbortController();
@@ -97,6 +105,17 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // `recoveryRetryMs`, and before any event on their ticket is handled.
   let unsettled: Claim[] = [];
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  // The sweep (#65). A round runs on its own timer, counted from the end of the last one, and takes each ticket on `chain`.
+  let sweepTimer: ReturnType<typeof setTimeout> | undefined;
+  let sweeping: Promise<void> | undefined;
+  // No round starts before this time (ms since the epoch): GitHub's rate limit applies to every repo.
+  let pausedUntil = 0;
+  // Tickets (repo:issue) whose run is recorded and whose follow-up decision isn't made yet. The claim is gone by then and
+  // the ticket isn't busy, but the follow-up may still post the hand-back the sweep would post too.
+  const following = new Set<string>();
+  // Tickets whose comment was posted but whose ledger record couldn't be written. The ledger can't say it was posted, so the
+  // sweep would post it again every round; it leaves them alone until the launcher is restarted.
+  const muted = new Set<string>();
 
   const iso = (): string => new Date(now()).toISOString();
 
@@ -466,7 +485,30 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.numTurns === undefined ? {} : { numTurns: result.numTurns }),
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
     };
-    await ledger.append(record);
+    // From the record until the follow-up has decided, the claim goes and the ticket isn't busy, but it still owes what that
+    // decision says, so the sweep (#65) must not decide it a second time beside it.
+    const ticketKey = `${repo}:${issue}`;
+    following.add(ticketKey);
+    try {
+      await ledger.append(record);
+      await afterRecord(project, command, claim, outcome, record, result?.durationMs, failureCode, recorded);
+    } finally {
+      following.delete(ticketKey);
+    }
+  }
+
+  /** What follows a run's record: its claim goes, what was held is decided again, and the next step is decided. */
+  async function afterRecord(
+    project: Project,
+    command: RunnerCommand,
+    claim: Claim,
+    outcome: RunResult["outcome"],
+    record: RunRecord,
+    durationMs: number | undefined,
+    failureCode: FailureCode | undefined,
+    recorded: () => void,
+  ): Promise<void> {
+    const { repo, issue, startedAt } = record;
     await settleClaim(claim, outcome);
     // Now the ledger lists this run's comments, so an `/answer` held meanwhile can be told from the run's own.
     recorded();
@@ -478,7 +520,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       repo,
       issue,
       comments: record.commentIds.length,
-      ms: result?.durationMs,
+      ms: durationMs,
       failureCode,
     });
     if (stopping !== undefined) return;
@@ -486,12 +528,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const finished: RunFinished = {
       type: "run-finished",
       repo,
-      id: `run-finished:${repo}:${issue}:${command}:${record.finishedAt ?? ""}`,
+      id: runFinishedId(record),
       issue,
       command,
       outcome,
       commentIds: record.commentIds,
-      startedAt,
+      ...(startedAt === undefined ? {} : { startedAt }),
       ...(failureCode === undefined ? {} : { failureCode }),
     };
     try {
@@ -547,6 +589,25 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
+  /**
+   * Records a comment the launcher has just posted. If the record can't be written, the ledger can't say the comment was
+   * posted, and the sweep (#65) would post it again every round, so it leaves that ticket alone until a restart.
+   */
+  async function recordPosted(record: RunRecord): Promise<void> {
+    try {
+      await ledger.append(record);
+    } catch (error) {
+      muted.add(`${record.repo}:${record.issue}`);
+      log.error("posted a comment but couldn't record it; the sweep leaves this ticket alone until the launcher restarts", {
+        repo: record.repo,
+        issue: record.issue,
+        command: record.command,
+        error,
+      });
+      throw error;
+    }
+  }
+
   async function handback(project: Project, decision: Decision, state: TicketState): Promise<void> {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
@@ -554,7 +615,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // A failed run brings its own comment (#74), written in fixed words; every other hand-back is one sentence in a wrapper.
     const body = decision.comment ?? `🙋 **Handing this back to you:** ${decision.reason}.`;
     const id = await tracker.comment(repo, decision.pr ?? issue, body);
-    await ledger.append({
+    await recordPosted({
       repo,
       issue,
       command: "handback",
@@ -578,7 +639,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const issue = decision.issue ?? state.issue;
     const startedAt = iso();
     const id = await tracker.comment(repo, decision.pr ?? issue, `💬 ${decision.reason}.`);
-    await ledger.append({
+    await recordPosted({
       repo,
       issue,
       command: "reply",
@@ -600,7 +661,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   async function remind(project: Project, decision: Decision, state: TicketState, event: DecideEvent | undefined): Promise<void> {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
-    if (event === undefined || event.type === "run-finished") {
+    if (event === undefined || event.type === "run-finished" || event.type === "sweep") {
       log.warn("a reminder needs the event it answers; none was given", { repo, issue });
       return;
     }
@@ -619,7 +680,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
     const startedAt = iso();
     const id = await tracker.comment(repo, issue, again.reason);
-    await ledger.append({
+    await recordPosted({
       repo,
       issue,
       command: "remind",
@@ -735,9 +796,141 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
+  // ---- The sweep (#65) ----
+
+  /**
+   * One round: every open ticket of every project, one at a time. Each ticket is a link on the event chain, so a real event
+   * is handled between two tickets and never beside one, and dedupe is skipped (a sweep isn't an event). What a ticket is
+   * owed is decided by `decide()` from the ticket as it is now, and done through the same `act()` an event goes through.
+   * A round never rejects, and a second call while one is running joins it.
+   */
+  function sweep(): Promise<void> {
+    if (sweeping !== undefined) return sweeping;
+    const round: Promise<void> = sweepRound()
+      .catch((error: unknown) => log.error("a sweep round crashed", { error }))
+      .finally(() => {
+        if (sweeping === round) sweeping = undefined;
+      });
+    sweeping = round;
+    return round;
+  }
+
+  async function sweepRound(): Promise<void> {
+    if (stopping !== undefined || now() < pausedUntil) return;
+    let looked = 0;
+    let rescued = 0;
+    for (const project of projects.values()) {
+      const repo = project.repo.toLowerCase();
+      let tickets: number[];
+      try {
+        tickets = await tracker.openTickets(repo, project.triggerLabel);
+      } catch (error) {
+        if (pauseForLimit(error)) return;
+        // One repo failing doesn't stop the others.
+        log.warn("the sweep couldn't list the open tickets of a repo; the other repos are still looked at", { repo, error });
+        continue;
+      }
+      for (const issue of tickets) {
+        if (stopping !== undefined) return;
+        try {
+          looked++;
+          if (await sweepTicket(project, issue)) rescued++;
+        } catch (error) {
+          if (pauseForLimit(error)) return;
+          log.warn("the sweep couldn't look at a ticket; it is looked at again next round", { repo, issue, error });
+        }
+      }
+    }
+    if (stopping === undefined) log.info(`sweep: looked at ${looked} open ticket${looked === 1 ? "" : "s"}, rescued ${rescued}`, { mark: "ignore" });
+  }
+
+  /** A rate limit ends the round without a failure, and no round starts before it is over. True when `error` is one. */
+  function pauseForLimit(error: unknown): boolean {
+    const until = rateLimitResetOf(error);
+    if (until === undefined) return false;
+    pausedUntil = Math.max(pausedUntil, until.getTime());
+    log.info(`sweep: GitHub's rate limit ends this round early; the next one starts after ${until.toISOString()}`, { mark: "ignore" });
+    return true;
+  }
+
+  function sweepTicket(project: Project, issue: number): Promise<boolean> {
+    const work = chain.then(() => sweepOne(project, issue));
+    chain = work.then(
+      () => undefined,
+      () => undefined,
+    );
+    return work;
+  }
+
+  /** True when the ticket was owed a step and the launcher took it. */
+  async function sweepOne(project: Project, issue: number): Promise<boolean> {
+    if (stopping !== undefined) return false;
+    const repo = project.repo.toLowerCase();
+    const ticket = `${repo}:${issue}`;
+    const occupied = (): boolean => busy.has(ticket) || picking.has(ticket) || following.has(ticket) || muted.has(ticket);
+    // A ticket with a step queued or running, or one whose run is being followed up, is being worked on.
+    if (occupied()) return false;
+    if ((await active.list()).some((claim) => claim.repo === repo && claim.issue === issue)) return false;
+
+    const state = await tracker.read(repo, issue);
+    // `labels` has names only. Who added the label is read from the issue's events, and only for a ticket that has no PR:
+    // that is the only case the label can start anything. Not being able to read it starts nothing, but only for the label.
+    let label: Sweep["label"];
+    if (state.open && state.pr?.open !== true) {
+      try {
+        label = await tracker.labelledBy(repo, issue, project.triggerLabel);
+      } catch (error) {
+        if (rateLimitResetOf(error) !== undefined) throw error;
+        log.warn("the sweep couldn't read who added the label, so no plan starts from it", { repo, issue, error });
+      }
+    }
+    const history = await ledger.load();
+    const at = now();
+    const event: Sweep = { type: "sweep", repo, id: `sweep:${repo}:${issue}:${at}`, issue, now: at, ...(label === undefined ? {} : { label }) };
+    const decision = decide(event, state, history, project);
+    if (decision.action === "ignore") return false;
+    // What was read may be a moment old: a run that finished meanwhile is followed up by its own decision.
+    if (occupied()) return false;
+    log.warn(`sweep rescue: ${decision.action}: ${decision.reason}`, {
+      mark: decision.action,
+      repo,
+      issue,
+      step: decision.action,
+      idleMs: decision.idleMs,
+    });
+    await act(project, decision, state, event);
+    // A plan started from the label has answered that label's doorbell, so one that rings late starts no second plan.
+    if (decision.action === "pickup" && decision.triggerCommentId === undefined && label !== undefined) {
+      deduper.record({
+        type: "labelled",
+        repo,
+        id: labelledEventId(issue, label.name, label.at),
+        issue,
+        label: label.name,
+        actorId: label.actorId,
+        labelledAt: label.at,
+      });
+    }
+    return true;
+  }
+
+  function armSweep(delayMs: number): void {
+    if (sweepMs <= 0 || stopping !== undefined || sweepTimer !== undefined) return;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = undefined;
+      // Counted from the end of this round, so a slow one never overlaps the next.
+      void sweep().then(() => armSweep(sweepMs));
+    }, delayMs);
+    sweepTimer.unref();
+  }
+
   function reportSourceError(repo: string, error: unknown): void {
     if (error instanceof DeliveryAbandonedError) {
-      log.error("LOST DOORBELL: gave up on an event, so nothing rings again for it until something else happens on that ticket", {
+      const next =
+        sweepMs > 0
+          ? `the sweep looks at every open ticket every ${sweepMs / 60_000} minutes and should pick that ticket up`
+          : "the sweep is off, so nothing rings again for it until something else happens on that ticket";
+      log.error(`LOST DOORBELL: gave up on an event; ${next}`, {
         mark: "alarm",
         repo,
         event: error.eventId,
@@ -752,6 +945,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   async function stop(): Promise<void> {
     clearTimeout(retryTimer);
     retryTimer = undefined;
+    clearTimeout(sweepTimer);
+    sweepTimer = undefined;
     // Closed before the abort, so when the run in flight ends, no waiting step is started and recorded as a run that never
     // was. Their claims stay as they are, for the next start.
     queue.close();
@@ -760,6 +955,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     abort.abort();
     await Promise.allSettled(sources.map((source) => source.stop()));
     await queue.idle();
+    // A round in flight stops at its next ticket; it is waited for so nothing it started is left running.
+    await sweeping;
     await chain;
   }
 
@@ -772,6 +969,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         await ledger.load(); // an unreadable ledger stops the start too, not only an unreadable store
         await recover(claims);
         await Promise.all(sources.map((source) => source.start((event) => handle(event))));
+        // After the claims are settled and the sources have had their first look, so what a poll would have started is
+        // started by the poll, and the sweep only finds what is still owed.
+        armSweep(0);
       } catch (error) {
         await launcher.stop();
         throw error;
@@ -782,6 +982,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       return stopping;
     },
     handle,
+    sweep,
     reportSourceError,
   };
   return launcher;

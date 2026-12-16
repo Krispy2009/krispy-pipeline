@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
+import { RateLimitedError } from "./github/errors.js";
 import { TokenUnavailableError } from "./github/token.js";
 import { createLauncher, type Launcher, type LauncherDeps } from "./launcher.js";
 import { createLogger } from "./log.js";
@@ -94,7 +95,7 @@ interface Rig {
   logs: string[];
 }
 
-async function rig(options: { sources?: number; project?: Project } = {}): Promise<Rig> {
+async function rig(options: { sources?: number; project?: Project; deps?: Partial<LauncherDeps> } = {}): Promise<Rig> {
   const trace: string[] = [];
   const logs: string[] = [];
   const tracker = new FakeTracker(trace);
@@ -110,6 +111,7 @@ async function rig(options: { sources?: number; project?: Project } = {}): Promi
     active,
     projects: [options.project ?? project()],
     log: createLogger({ write: (line) => void logs.push(line) }),
+    ...options.deps,
   });
   await launcher.start();
   // What the start itself read (the ledger, once) isn't what these tests trace.
@@ -2946,6 +2948,570 @@ describe("interrupted work (#64)", () => {
         ["pickup", "cancelled"],
         ["pickup", "done"],
       ]);
+    });
+  });
+});
+
+// ---- The sweep (#65) ----
+
+describe("the sweep (#65)", () => {
+  const T0 = Date.parse("2026-12-10T12:00:00Z");
+  const minutesAfter = (minutes: number): number => T0 + minutes * 60_000;
+  const at = (minutes: number): string => new Date(minutesAfter(minutes)).toISOString();
+  const approval = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+  /** A plan launcher posted as comment 5001, as a pickup run on record. */
+  const planned = (minutes = -60): RunRecord => ({
+    repo: REPO,
+    issue: 7,
+    command: "pickup",
+    outcome: "done",
+    commentIds: [5001],
+    planId: PLAN,
+    bodyHash: BODY,
+    startedAt: at(minutes - 1),
+    finishedAt: at(minutes),
+  });
+  const built = (): RunRecord => ({
+    repo: REPO,
+    issue: 7,
+    command: "build",
+    outcome: "done",
+    commentIds: [],
+    planId: PLAN,
+    triggerCommentId: 5002,
+    startedAt: at(-50),
+    finishedAt: at(-40),
+  });
+  const reviewRecord = (minutes: number): RunRecord => ({
+    repo: REPO,
+    issue: 7,
+    command: "review",
+    outcome: "done",
+    commentIds: [6001],
+    headSha: SHA_A,
+    startedAt: at(minutes - 1),
+    finishedAt: at(minutes),
+  });
+  /** An approved PR on a green head, and the ledger of the runs that got it there. */
+  const approvedPr = (checks: PrState["checks"] = "green"): TicketState =>
+    ticket({ comments: [planComment, approval], pr: prState({ checks, reviews: [verdictReview(6001, "approve")] }) });
+  const approvedLedger = (reviewedAt = -30): RunRecord[] => [planned(), built(), reviewRecord(reviewedAt)];
+
+  interface Clock {
+    ms: number;
+  }
+  /** A launcher with a clock the test moves, a sweep that runs only when asked, and the ticket 7 open. */
+  async function swept(over: Partial<LauncherDeps> = {}, clock: Clock = { ms: T0 }): Promise<Rig & { clock: Clock }> {
+    const r = await rig({ deps: { now: () => clock.ms, ...over } });
+    r.tracker.open.set(REPO, [7]);
+    return { ...r, clock };
+  }
+  const warnings = (r: Rig): string[] => r.logs.filter((line) => /^<[34]>/.test(line));
+  const built7 = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "build");
+  /** A launcher started again over the same tracker, runner, ledger and active store: the next start. */
+  async function restart(r: Rig, over: Partial<LauncherDeps> = {}): Promise<Rig> {
+    await r.launcher.stop();
+    const logs: string[] = [];
+    const sources = [new FakeSource()];
+    const launcher = createLauncher({
+      sources,
+      tracker: r.tracker,
+      runner: r.runner,
+      ledger: r.ledger,
+      active: r.active,
+      projects: [project()],
+      log: createLogger({ write: (line) => void logs.push(line) }),
+      ...over,
+    });
+    await launcher.start();
+    return { ...r, sources, launcher, logs };
+  }
+
+  describe("what it finds", () => {
+    it("merges an approved, green PR whose events were all missed, through the merge step", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, approvedPr());
+      r.ledger.runs.push(...approvedLedger());
+      await r.launcher.sweep();
+      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "done", headSha: SHA_A, mergeCommitSha: "e".repeat(40) }));
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("the merge step reads the PR again, so a head that moved after the sweep decided isn't merged", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, approvedPr());
+      r.ledger.runs.push(...approvedLedger());
+      const read = r.tracker.read.bind(r.tracker);
+      let reads = 0;
+      r.tracker.read = async (repo, issue) => {
+        const state = await read(repo, issue);
+        return ++reads >= 2 && state.pr !== undefined ? { ...state, pr: { ...state.pr, headSha: "b".repeat(40) } } : state;
+      };
+      await r.launcher.sweep();
+      expect(r.tracker.merges).toEqual([]);
+      expect(r.logs.some((line) => line.includes("not merging: the PR or its head changed"))).toBe(true);
+    });
+
+    it("a sweep doesn't merge what the gate would refuse: an unresolved thread", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, { ...approvedPr(), pr: prState({ reviews: [verdictReview(6001, "approve")], unresolvedThreads: 1 }) });
+      r.ledger.runs.push(...approvedLedger());
+      await r.launcher.sweep();
+      expect(r.tracker.merges).toEqual([]);
+      expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("unresolved") }]);
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("builds an /approve that arrived while the launcher was off, once, whatever else rings", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval] }));
+      r.ledger.runs.push(planned());
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      // The doorbell for the same comment rings late, and the sweep looks again.
+      await r.sources[0]?.emit(commentEvent(5002, `/approve ${PLAN}`));
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      expect(built7(r)).toEqual([expect.objectContaining({ outcome: "done", planId: PLAN, triggerCommentId: 5002 })]);
+    });
+
+    it("builds an /approve once when the doorbell rings first and the sweep looks after", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval] }));
+      r.ledger.runs.push(planned());
+      await r.sources[0]?.emit(commentEvent(5002, `/approve ${PLAN}`));
+      await settle(r.launcher);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+    });
+
+    it("builds a 👍 that arrived while the launcher was off, once", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [{ ...planComment, reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }));
+      r.ledger.runs.push(planned());
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      await r.sources[0]?.emit({
+        type: "reaction",
+        repo: REPO,
+        id: "reaction:5001:4001",
+        issue: 7,
+        commentId: 5001,
+        reactionId: 4001,
+        userId: HUMAN,
+        content: "+1",
+        createdAt: AT,
+      });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      expect(built7(r)).toEqual([expect.objectContaining({ triggerReactionId: 4001 })]);
+      expect(built7(r)[0]).not.toHaveProperty("triggerCommentId");
+    });
+
+    it("starts a plan from a label an allowlisted ID added, and a late doorbell for that label starts no second one", async () => {
+      const r = await swept();
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: AT });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.logs.some((line) => line.includes("duplicate event dropped"))).toBe(true);
+    });
+
+    it("starts no second plan when the doorbell rang first", async () => {
+      const r = await swept();
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: AT });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+    });
+
+    it("starts a second plan for a label added again after the last one", async () => {
+      const r = await swept();
+      r.ledger.runs.push(planned(-60));
+      r.tracker.states.set(7, ticket({ comments: [planComment] }));
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: at(-10) });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+    });
+
+    it("starts nothing from a label an ID that isn't allowlisted added, or whose actor can't be read", async () => {
+      const r = await swept();
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: 999, at: AT });
+      await r.launcher.sweep();
+      r.tracker.labelledBys.delete(7);
+      await r.launcher.sweep();
+      r.tracker.labelledBys.set(7, new Error("HTTP 500"));
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.logs.some((line) => line.includes("couldn't read who added the label"))).toBe(true);
+    });
+
+    it("reads who added the label only for a ticket with no PR", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, approvedPr());
+      r.ledger.runs.push(...approvedLedger());
+      await r.launcher.sweep();
+      expect(r.trace).not.toContain("labelledBy");
+    });
+
+    it("leaves a ticket with an active claim alone, without reading it", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval] }));
+      r.ledger.runs.push(planned());
+      r.active.claims.push({
+        runId: "run-x",
+        key: `${REPO}:7:build:${PLAN}:`,
+        repo: REPO,
+        issue: 7,
+        command: "build",
+        state: "queued",
+        attempt: 1,
+        machine: "box",
+        queuedAt: at(-1),
+        planId: PLAN,
+      });
+      await r.launcher.sweep();
+      expect(r.tracker.reads).toBe(0);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("never starts a failed step by itself: a build that threw is said once, and is not built again", async () => {
+      const clock = { ms: T0 };
+      const r = await swept({}, clock);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval] }));
+      r.ledger.runs.push(planned());
+      r.runner.replies.set("build", async () => Promise.reject(new Error("the keyring is locked")));
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      expect(built7(r)).toEqual([expect.objectContaining({ outcome: "failed" })]);
+      expect(built7(r)[0]).not.toHaveProperty("triggerCommentId");
+      for (let round = 1; round <= 3; round++) {
+        clock.ms = minutesAfter(round * 10);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+      }
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.body).toContain(RETRY_HINT);
+    });
+  });
+
+  describe("telling a person, once", () => {
+    const failedPickup = (): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "pickup",
+      outcome: "failed",
+      commentIds: [],
+      failureCode: "usage-limit",
+      startedAt: at(-21),
+      finishedAt: at(-20),
+    });
+
+    it("two sweeps over the same stuck ticket post one comment, also across a restart", async () => {
+      const r = await swept();
+      r.ledger.runs.push(failedPickup());
+      await r.launcher.sweep();
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("usage limit") }]);
+      expect(r.ledger.runs.at(-1)).toEqual(
+        expect.objectContaining({ command: "handback", failedRunId: `run-finished:${REPO}:7:pickup:${at(-20)}`, commentIds: [7001] }),
+      );
+      const again = await restart(r, { now: () => T0 });
+      await again.launcher.sweep();
+      await again.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("the hand-back the run's own follow-up posted isn't posted again by a sweep", async () => {
+      const clock = { ms: T0 };
+      const r = await swept({}, clock);
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "usage-limit" });
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: at(-30) });
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+      clock.ms = minutesAfter(30);
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("a sweep during a run's follow-up doesn't post the hand-back beside it", async () => {
+      const r = await swept();
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "usage-limit" });
+      const posting = gate();
+      const entered = gate();
+      const comment = r.tracker.comment.bind(r.tracker);
+      r.tracker.comment = async (repo, number, body) => {
+        entered.open();
+        await posting.promise;
+        return comment(repo, number, body);
+      };
+      await r.sources[0]?.emit(labelled());
+      await entered.promise;
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([]);
+      posting.open();
+      await settle(r.launcher);
+      expect(r.tracker.comments).toHaveLength(1);
+    });
+
+    it("checks that stay pending past the hour lead to one hand-back for that head, also across a restart", async () => {
+      const clock = { ms: T0 };
+      const r = await swept({}, clock);
+      r.tracker.states.set(7, approvedPr("pending"));
+      r.ledger.runs.push(...approvedLedger(-30));
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([]);
+      clock.ms = minutesAfter(31);
+      await r.launcher.sweep();
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("pending for over an hour") }]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId: `checks-stuck:30:${SHA_A}` }));
+      expect(r.ledger.runs.at(-1)).not.toHaveProperty("headSha");
+      const again = await restart(r, { now: () => minutesAfter(120) });
+      await again.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(1);
+      // The checks pass: it merges by itself, as it said it would.
+      r.tracker.states.set(7, approvedPr("green"));
+      await again.launcher.sweep();
+      expect(r.tracker.merges).toHaveLength(1);
+    });
+
+    it("checks that stay unknown are told too", async () => {
+      const r = await swept({}, { ms: minutesAfter(31) });
+      r.tracker.states.set(7, approvedPr("unknown"));
+      r.ledger.runs.push(...approvedLedger(-30));
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("unknown for over an hour") }]);
+    });
+
+    it("a comment that was posted but couldn't be recorded isn't posted again every round", async () => {
+      const r = await swept();
+      r.ledger.runs.push(failedPickup());
+      const append = r.ledger.append.bind(r.ledger);
+      let refuse = true;
+      r.ledger.append = async (record) => {
+        if (refuse && record.command === "handback") throw new Error("disk full");
+        return append(record);
+      };
+      await r.launcher.sweep();
+      await r.launcher.sweep();
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.logs.some((line) => line.startsWith("<3>error: posted a comment but couldn't record it"))).toBe(true);
+      // A restart starts again from what the ledger says.
+      refuse = false;
+      const again = await restart(r);
+      await again.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(2);
+      await again.launcher.sweep();
+      expect(r.tracker.comments).toHaveLength(2);
+    });
+  });
+
+  describe("what it logs", () => {
+    it("every rescue is a warning with the ticket, the step and how long the ticket was idle", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment, { ...approval, createdAt: at(-10) }] }));
+      r.ledger.runs.push(planned(-60));
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      const rescue = r.logs.filter((line) => line.includes("sweep rescue"));
+      expect(rescue).toHaveLength(1);
+      expect(rescue[0]).toMatch(/^<4>warn: sweep rescue: build: plan p7-202612041906 was approved /);
+      expect(rescue[0]).toContain('"repo":"acme/widgets"');
+      expect(rescue[0]).toContain('"issue":7');
+      expect(rescue[0]).toContain('"step":"build"');
+      expect(rescue[0]).toContain('"idleMs":600000');
+    });
+
+    it("a round with nothing to do logs one quiet line, and no warning", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment] }));
+      r.ledger.runs.push(planned());
+      await r.launcher.sweep();
+      expect(r.logs).toEqual(["<6>info: sweep: looked at 1 open ticket, rescued 0 {}"]);
+      expect(warnings(r)).toEqual([]);
+    });
+
+    it("a ticket it finds nothing owed on is left alone: nothing is written", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ comments: [planComment] }));
+      r.ledger.runs.push(planned());
+      await r.launcher.sweep();
+      expect(r.tracker.writes).toEqual([]);
+      expect(r.ledger.runs).toHaveLength(1);
+    });
+  });
+
+  describe("GitHub's limits and failures", () => {
+    const limited = (minutes: number): Error => new RateLimitedError({ method: "GET", path: "/repos/acme/widgets/issues" }, 403, new Date(minutesAfter(minutes)));
+    const two = async (clock: Clock): Promise<Rig> => {
+      const r = await rig({
+        project: project(),
+        deps: { now: () => clock.ms, projects: [project(), project({ id: "gadgets", repo: "acme/gadgets" })] },
+      });
+      return r;
+    };
+
+    it("a rate limit ends the round quietly, and the next round waits for it to end", async () => {
+      const clock = { ms: T0 };
+      const r = await two(clock);
+      r.tracker.open.set("acme/widgets", limited(10));
+      r.tracker.open.set("acme/gadgets", [8]);
+      await r.launcher.sweep();
+      expect(r.tracker.listed).toEqual(["acme/widgets"]);
+      expect(warnings(r)).toEqual([]);
+      expect(r.logs).toHaveLength(1);
+      clock.ms = minutesAfter(5);
+      await r.launcher.sweep();
+      expect(r.tracker.listed).toEqual(["acme/widgets"]);
+      expect(r.logs).toHaveLength(1);
+      clock.ms = minutesAfter(11);
+      r.tracker.open.set("acme/widgets", []);
+      await r.launcher.sweep();
+      expect(r.tracker.listed).toEqual(["acme/widgets", "acme/widgets", "acme/gadgets"]);
+    });
+
+    it("a rate limit on one ticket ends the round too, without a failure", async () => {
+      const r = await swept();
+      r.tracker.open.set(REPO, [7, 9]);
+      r.tracker.states.set(9, ticket({ issue: 9 }));
+      r.tracker.read = async () => Promise.reject(limited(10));
+      await r.launcher.sweep();
+      expect(r.tracker.listed).toEqual([REPO]);
+      expect(warnings(r)).toEqual([]);
+    });
+
+    it("an error listing one repo doesn't stop the others", async () => {
+      const r = await two({ ms: T0 });
+      r.tracker.open.set("acme/widgets", new Error("HTTP 500"));
+      r.tracker.open.set("acme/gadgets", [8]);
+      r.tracker.states.set(
+        8,
+        ticket({ issue: 8, comments: [{ id: 5101, authorId: HUMAN, body: "## Plan p8-202612041906\n\n<!-- krispy:plan id=p8-202612041906 -->" }, { id: 5102, authorId: HUMAN, body: "/approve p8-202612041906" }] }),
+      );
+      r.ledger.runs.push({ repo: "acme/gadgets", issue: 8, command: "pickup", outcome: "done", commentIds: [5101], planId: "p8-202612041906", bodyHash: BODY });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.tracker.listed).toEqual(["acme/widgets", "acme/gadgets"]);
+      expect(r.runner.requests.map((q) => [q.command, q.ticket])).toEqual([["build", 8]]);
+      expect(r.logs.some((line) => line.startsWith("<4>warn: the sweep couldn't list the open tickets of a repo"))).toBe(true);
+    });
+
+    it("an error on one ticket doesn't stop the others", async () => {
+      const r = await swept();
+      r.tracker.open.set(REPO, [7, 8]);
+      r.tracker.states.set(7, ticket());
+      r.tracker.states.set(
+        8,
+        ticket({ issue: 8, comments: [{ id: 5101, authorId: HUMAN, body: "## Plan p8-202612041906\n\n<!-- krispy:plan id=p8-202612041906 -->" }, { id: 5102, authorId: HUMAN, body: "/approve p8-202612041906" }] }),
+      );
+      r.ledger.runs.push({ repo: REPO, issue: 8, command: "pickup", outcome: "done", commentIds: [5101], planId: "p8-202612041906", bodyHash: BODY });
+      r.tracker.failNextRead = true;
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => [q.command, q.ticket])).toEqual([["build", 8]]);
+      expect(r.logs.some((line) => line.includes("the sweep couldn't look at a ticket"))).toBe(true);
+    });
+  });
+
+  describe("when it runs", () => {
+    it("once at the start, then every sweepMinutes from the end of the last round, and not after a stop", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const r = await rig({ deps: { sweepMs: 300_000 } });
+        r.tracker.open.set(REPO, [7]);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(r.tracker.listed).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(299_000);
+        expect(r.tracker.listed).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1_000);
+        expect(r.tracker.listed).toHaveLength(2);
+        await r.launcher.stop();
+        await vi.advanceTimersByTimeAsync(900_000);
+        expect(r.tracker.listed).toHaveLength(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("never by itself when sweepMs is 0 or absent", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        const r = await rig({ deps: { sweepMs: 0 } });
+        const plain = await rig();
+        await vi.advanceTimersByTimeAsync(3_600_000);
+        expect(r.tracker.listed).toEqual([]);
+        expect(plain.tracker.listed).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("a round in flight when the launcher stops ends at its next ticket, and stop waits for it", async () => {
+      const r = await swept();
+      r.tracker.open.set(REPO, [7, 8]);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      const entered = gate();
+      const release = gate();
+      const read = r.tracker.read.bind(r.tracker);
+      let reads = 0;
+      r.tracker.read = async (repo, issue) => {
+        reads++;
+        entered.open();
+        await release.promise;
+        return read(repo, issue);
+      };
+      const round = r.launcher.sweep();
+      await entered.promise;
+      const stopped = r.launcher.stop();
+      release.open();
+      await stopped;
+      await round;
+      expect(reads).toBe(1);
+    });
+
+    it("a second call while a round is running joins it", async () => {
+      const r = await swept();
+      const entered = gate();
+      const release = gate();
+      const read = r.tracker.read.bind(r.tracker);
+      r.tracker.read = async (repo, issue) => {
+        entered.open();
+        await release.promise;
+        return read(repo, issue);
+      };
+      const first = r.launcher.sweep();
+      await entered.promise;
+      const second = r.launcher.sweep();
+      release.open();
+      await Promise.all([first, second]);
+      expect(r.tracker.listed).toEqual([REPO]);
+    });
+
+    it("an abandoned event says the sweep will look, when it is on", async () => {
+      const on = await rig({ deps: { sweepMs: 300_000 } });
+      on.launcher.reportSourceError(REPO, new DeliveryAbandonedError("labelled:7", 5, { cause: new Error("x") }));
+      expect(on.logs.find((line) => line.includes("LOST DOORBELL"))).toMatch(/^<3>error: LOST DOORBELL: .*every 5 minutes/);
+      const off = await rig();
+      off.launcher.reportSourceError(REPO, new DeliveryAbandonedError("labelled:7", 5, { cause: new Error("x") }));
+      expect(off.logs.find((line) => line.includes("LOST DOORBELL"))).toMatch(/^<3>error: LOST DOORBELL: .*the sweep is off/);
     });
   });
 });

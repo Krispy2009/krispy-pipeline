@@ -16,6 +16,11 @@ export const launcherConfigSchema = z.strictObject({
     .default(["polling"]),
   /** Where Claude Code runs. One runner. */
   runner: z.enum(RUNNER_NAMES).default("local"),
+  /**
+   * The sweep (#65): minutes from the end of one round to the start of the next. A round looks at every open ticket and does
+   * the step it is owed, so a missed event doesn't leave a ticket forgotten. `0` turns it off. At most a day.
+   */
+  sweepMinutes: z.number().int().min(0).max(1440).default(5),
 });
 
 export type LauncherConfig = z.output<typeof launcherConfigSchema>;
