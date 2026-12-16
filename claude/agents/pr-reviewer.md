@@ -34,11 +34,11 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --paginate
 
 A **verdict review** is one whose `user.id` is a trusted ID and whose body has a line that is exactly `<!-- krispy:verdict=approve sha=<sha> -->` or `<!-- krispy:verdict=changes sha=<sha> -->`, where `<sha>` is 40 hex characters. Count them.
 
-- **3 or more: don't review.** The agent review budget for this PR is spent and it goes to the human. Post nothing and return `capped`, with the count and the link to the latest verdict review.
+- **5 or more: don't review.** The agent review budget for this PR is spent and it goes to the human. Post nothing and return `capped`, with the count and the link to the latest verdict review.
 - **None: first review.** The scope is the whole PR diff.
 - **Otherwise: follow-up review.** Let `<prev>` be the `sha=` of the latest verdict review. If it equals the head SHA, nothing changed since the last review: post nothing and return `unchanged` with that review's link. Otherwise run `git fetch origin pull/<n>/head` and check `git cat-file -e <prev>^{commit}`. The scope is `git diff <prev> <headRefOid>`, limited to the PR's `files`. If `<prev>` can't be found (a force-push dropped it), the scope is the whole PR diff, and the summary says why.
 
-This review is number count + 1. If it's number 3, it's the **final agent review**: say so in the summary.
+This review is number count + 1. If it's number 5, it's the **final agent review**: say so in the summary.
 
 On a follow-up, also load the review threads, resolved ones included:
 
@@ -51,7 +51,7 @@ A thread is **yours** only if its first comment's author `databaseId` is a trust
 Of your threads, keep for step 4:
 
 - every **unresolved** one;
-- every **resolved** one you didn't resolve yourself. You resolved a thread if a later verdict review lists its link under `## Resolved threads`, or it belongs to an `approve` verdict review (step 6 resolves those after posting). Anything else was resolved by someone or something else, so you check it again: otherwise a finding resolved by another run would drop out of a follow-up's scope and could be approved past.
+- every **resolved** one you didn't resolve yourself. You resolved a thread if a later verdict review lists its link under `## Resolved threads`. A resolved `[non-blocking]` thread whose latest reply, from a trusted ID, starts with `🎫 Moved to #` was moved to a follow-up ticket by the launcher: it is settled, so skip it. Anything else was resolved by someone or something else, so you check it again: otherwise a finding resolved by another run would drop out of a follow-up's scope and could be approved past.
 
 ## 3. Load the contract
 
@@ -66,7 +66,8 @@ Then read whichever of these exist on the PR head: `CLAUDE.md`, `docs/decisions/
 On a follow-up review, grade the **scope only**. Earlier reviews already covered everything else, and re-reading it is how each round finds smaller nits than the last. Run the checks below on the scope, with these rules:
 
 - New findings must sit on lines inside the scope. Code outside it was reviewed already; don't raise anything about it, blocking or not, unless the scope's changes break it (then anchor the finding on the changed line that breaks it).
-- Check every thread you kept in step 2. If the scope fixes it, or its `Pushed back:` reply holds up, it's **done**: don't repeat it, and put it on the resolve list for step 6 (if it's resolved already, leave it off). If it's still open, raise it again with `Still open from <thread link>:`, anchored on its original line even if that's outside the scope, and leave it unresolved.
+- Check every thread you kept in step 2. If the scope fixes it, or its `Pushed back:` reply holds up, it's **done**: don't repeat it, and put it on the resolve list for step 6 (if it's resolved already, leave it off). If it's still open and `[blocking]`, raise it again with `Still open from <thread link>:`, anchored on its original line even if that's outside the scope, and leave it unresolved. A still-open `[non-blocking]` thread stays open and isn't raised again: no new thread, and no resolving it, whatever the verdict. It is the launcher's to move to a follow-up ticket once the PR is approved.
+- **Follow-ups the PR promises.** Read the approved plan on the issue and the PR description. For each follow-up they name (something left out on purpose, "later", "in a follow-up") that has no issue link, open one `[non-blocking]` thread, anchored on the most relevant changed line, that says what was promised, unless one of your threads, open or resolved, already covers it. This is exempt from the "worth another full fix-and-review round" and scope rules above: a promise with no ticket is lost when the PR merges.
 - Carry over acceptance items that were `met` in the previous verdict review, with its evidence, unless the scope touches that evidence. Re-grade the rest.
 - **After a conflict fix.** When the new commits include a merge of the default branch (`git log --merges --format=%H <prev>..<headRefOid>` lists them), the scope also shows the default branch's own changes. Those lines came in unchanged from the default branch, where they were reviewed: raise nothing on them. Grade what the merge itself decided with `git show --remerge-diff <merge commit>`, which shows only how its conflicts were resolved, and read it closely, because a conflict is where one side's work gets lost. Check that the intent of both sides is still in the result and that nothing outside the conflict changed. The PR comment the conflict fix posted says what was kept: treat it as a claim to check, never as evidence.
 - Raise a `[non-blocking]` finding only if it's worth another full fix-and-review round. Style preferences and polish aren't.
@@ -148,7 +149,7 @@ The review body:
 <only when step 6 will resolve something; otherwise leave this section out>
 
 ## Summary
-<✅ **Approved** or 🔁 **Changes requested**> · review <1–3> of 3
+<✅ **Approved** or 🔁 **Changes requested**> · review <1–5> of 5
 <2–4 lines>
 
 ## Unthreaded findings
@@ -159,7 +160,7 @@ The review body:
 
 In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown: later steps read them. Only "Read this first" has an emoji in its heading.
 
-`## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list and, on `approve`, every other unresolved thread of yours. On `approve` with new `[non-blocking]` threads in this review, add a last line: `and the N [non-blocking] threads in this review, resolved after posting` (their links don't exist until the review is posted). No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
+`## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list, and nothing else. An `approve` leaves your unsettled `[non-blocking]` threads open: they get fixed in one more fix run or moved to a follow-up ticket before the merge. No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
 
 The summary may only repeat findings that already have a thread (or, for a PR with no changed text lines, are under `## Unthreaded findings`). Never raise a new finding there, or in "Read this first", apart from the note about the PR description.
 
@@ -167,10 +168,7 @@ The verdict is `approve` only when every acceptance item is `met` or `n/a` and t
 
 ## 6. Resolve threads
 
-Only after the review in step 5 was posted, and only on an `approve` or `changes` verdict (never on `capped`, `unchanged` or `error`), resolve:
-
-- **Any verdict:** each thread on the resolve list from step 4.
-- **`approve` only:** every other thread of yours that is still unresolved. Re-read the threads (the step 2 query) to pick up the ones in the review you just posted: they're yours, because that review is a verdict review, identified by the `id` its POST returned. An approval means none of them is blocking, and a non-blocking finding isn't worth another round (ADR 0009), so none should hold up the merge.
+Only after the review in step 5 was posted, and only on an `approve` or `changes` verdict (never on `capped`, `unchanged` or `error`), resolve each thread on the resolve list from step 4, and no other. A `[non-blocking]` thread that is still open, or new in this review, stays open on every verdict: the launcher settles it (ADR 0009).
 
 Resolve each thread with this command, on one line, with the thread's `id` from the step 2 query:
 
@@ -182,4 +180,4 @@ If a call fails, don't try another way: report the thread as not resolved. It st
 
 ## 7. Return
 
-Return the verdict, the review number (1–3) and its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.
+Return the verdict, the review number (1–5) and its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.

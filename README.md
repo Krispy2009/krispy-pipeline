@@ -12,7 +12,8 @@ An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a 
 issue + label agent:build
   → ticket check → plan comment → you: /approve, or a 👍 on the plan
   → build, checks, draft PR
-  → reviewer pass ⇄ builder fixes   (max 3 reviews)
+  → reviewer pass ⇄ builder fixes   (max 5 reviews)
+  → approved, but findings still open → one extra fix, then one follow-up ticket
   → approved + checks green + no open thread → launcher merges (pinned to the approved head)
 ```
 
@@ -49,7 +50,7 @@ Every ticket, plan, PR description and review opens with **👀 Read this first*
 
 The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.
 
-The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head, and `/fix-review` works a `changes` verdict (at most 3 reviews) → the launcher merges an approved, green PR. `Closes #N` in the PR closes the issue.
+The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head, and `/fix-review` works a `changes` verdict (at most 5 reviews) → the launcher merges an approved, green PR, after one extra fix and a follow-up ticket for any reviewer findings still open (see "Review threads"). `Closes #N` in the PR closes the issue.
 
 **Set up once**
 
@@ -115,7 +116,7 @@ loginctl enable-linger "$USER"                              # keep it running wh
 - **After a crash or a power cut.** A step is written to `active.json` before it is queued, marked as running before Claude starts, and removed after its ledger record is written. If the launcher dies in between, the next start finds it, stops any Claude process the dead launcher left behind (only one it can prove is the same process; a reused process number is never signalled), records the lost run as `cancelled`, and runs the step **once** more. If that run is cut off too, the launcher hands the ticket back with one comment and doesn't run it a third time; comment `/retry` to start it yourself. A build that was cut off after its PR opened is handed back rather than built again. A step that no longer makes sense (the issue closed, the label removed, `/stop`, a newer plan, a moved PR head, the round limits used) is dropped, with a line in the log. If a ticket can't be read at start, its step stays on file and is looked at again every minute and before the next event on that ticket. An `active.json` it can't read stops the launcher from starting, as for the ledger; fix or move it. Nothing in it is a ledger outcome, so `pnpm stats` is unchanged.
 - **Keyring under systemd.** `gh auth token` needs your session's Secret Service keyring to be unlocked. If a step stops with "I couldn't read the GitHub token" (the `no-token` reason above), or the log says "could not get a GitHub token", that is why: log in to a desktop session or unlock the keyring, then restart the service and comment `/retry`. While the keyring stays locked the launcher can't read GitHub or post either, so the comment may only appear once it is unlocked; the reason is in the ledger and the log meanwhile. The failed attempt doesn't use up the comment or the 👍, but nothing re-rings the doorbell by itself.
 - **A PR that conflicts with its base branch ([ADR 0011](docs/decisions/0011-sync-conflicting-prs.md)).** The launcher reads whether GitHub says a PR merges cleanly. If it conflicts, it runs `/sync-pr` on the PR's branch before any review, fix or merge: the agent merges the default branch in (no rebase, no force-push), resolves it, checks for leftover markers, pushes, and posts what it did on the PR. The push is a new head, so it is reviewed and approved again before anything merges. A conflict it isn't sure about, or one in `.github/workflows/`, goes to you as a question.
-  - **One try per head and base-branch tip.** A failed or cut-off `sync` is told to you once, and only `/retry` runs it again. A base branch that moves is a new try. It counts against the three agent reviews: with all three used, the PR is handed back instead.
+  - **One try per head and base-branch tip.** A failed or cut-off `sync` is told to you once, and only `/retry` runs it again. A base branch that moves is a new try. It counts against the agent reviews (`maxPrRounds`, 5 by default): with all of them used, the PR is handed back instead.
   - **Config.** Add `Bash(git merge --no-edit origin/*)` to the project's `allowedTools` (see `config/project.example.yaml`). Without it a `sync` fails with the `setup` reason, and the launcher warns once per project at start. Then run `scripts/install-commands.sh` again to get `/sync-pr`, and restart the launcher.
   - **Limits.** With `sweepMinutes: 0` nothing re-reads a PR that fell behind while the launcher was idle, so a conflict is only noticed on a new head or a finished review. A PR whose base isn't the default branch is asked about, not synced.
   - **Rolling back.** An older launcher refuses a ledger or `active.json` that holds a `sync` record or a `baseSha`. Clear those first.
@@ -192,14 +193,18 @@ GitHub enforces this for any token that can't change repo rules: direct pushes, 
 
 ### Review threads
 
-ADR 0010 merges a PR only when none of its review threads is unresolved. The reviewer agent resolves its own threads once it has checked them (#41):
+ADR 0010 merges a PR only when none of its review threads is unresolved. The reviewer agent resolves its own threads once it has checked them (#41, changed by #85):
 
-- On a follow-up review, it resolves each of its earlier threads that the new commits fix, or whose `Pushed back:` reply holds up. A thread it finds still open stays open and is raised again.
-- On an approval, it also resolves the rest of its open threads, including the `[non-blocking]` ones in that review. They stay on the PR as a record but don't block the merge.
+- On a follow-up review, it resolves each of its earlier threads that the new commits fix, or whose `Pushed back:` reply holds up. A `[blocking]` thread it finds still open stays open and is raised again.
+- An approval resolves only those. Its `[non-blocking]` threads that nobody settled stay open, and the reviewer opens one for each follow-up the plan or PR description promises without an issue link.
+- **What the launcher does with them.** An approved, green PR whose only open threads are the reviewer's gets exactly one extra `fix` run per PR, told which reviews to work. A push from it gets a follow-up review. If reviewer threads are still open after that, the launcher opens exactly one follow-up issue. It has no trigger label, links the PR and every thread, and has an Acceptance list. Each thread gets a reply linking the issue and is resolved, and the PR merges through the usual gate. A restart or a repeated event opens no second issue.
+- **If it can't.** When the issue can't be created or a thread can't be resolved, the PR isn't merged and one hand-back says so. `/stop` or removing the trigger label stops the extra fix and the issue.
 - "Its own" means a thread that started in one of its verdict reviews. In `byo-token` mode you, the builder and the reviewer all post as one user, so the user ID alone can't tell them apart.
 - No other run may resolve a thread: `pickup`, `build` and `fix` runs are denied the `resolveReviewThread` call, and `/fix-review` is told never to.
 - Any other thread, yours included, is never resolved by an agent. A new review comment from you stops the merge until you resolve it.
-- A reply you add inside one of the reviewer's threads doesn't hold the merge: the reviewer can still resolve that thread when it approves. To hold the merge, start a new comment.
+- A reply you add inside one of the reviewer's threads doesn't hold the merge: the launcher can still move that thread to a follow-up ticket. To hold the merge, start a new comment of your own.
+- **The review cap is 5 now.** `maxPrRounds` defaults to 5, and the commands in `claude/` say 5 (a test keeps them equal). A project config that sets `maxPrRounds: 3` keeps 3 until you edit it, so change it if you want the new number. After you update, run `scripts/install-commands.sh` again, rebuild and restart the launcher.
+- **Rolling back.** A launcher from before #85 refuses a ledger that holds a `followup` record, so remove those records first.
 
 That deny rule is best effort, like the rest of the deny list: it matches the command text, so a run that sends the call another way (a query read from a file, say) could resolve a thread, a person's included. Resolving threads alone still can't make a PR mergeable: the merge also needs an approval that the launcher's own `review` run posted (ADR 0003).
 

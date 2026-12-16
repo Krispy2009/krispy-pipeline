@@ -1,6 +1,6 @@
-# 0009 — Three agent reviews per PR, follow-ups review only the new diff
+# 0009 — Five agent reviews per PR, follow-ups review only the new diff
 
-**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all 3 reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution.
+**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all the reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution. Amended 2026-12-16 (#85): the cap is 5, and an approval no longer resolves the reviewer's `[non-blocking]` threads; see the amendment below.
 
 ## Context
 
@@ -9,13 +9,23 @@
 ## Decision
 
 - **A PR round is one agent review**: a verdict review carrying the `krispy:verdict` marker from a trusted numeric ID (0003).
-- **Each PR gets at most 3.** Past that, the reviewer posts nothing and returns `capped`, and the PR goes to the human, whatever was asked. `/fix-review` still works the third review's findings, then hands over instead of asking for another review.
+- **Each PR gets at most 3** (5 since #85, see the amendment). Past that, the reviewer posts nothing and returns `capped`, and the PR goes to the human, whatever was asked. `/fix-review` still works the last review's findings, then hands over instead of asking for another review.
 - **The first review covers the whole PR. Follow-ups cover only `git diff <last reviewed sha> <head>`.** New findings must sit inside that diff, unless the diff breaks code outside it. Unresolved earlier findings are re-checked and repeated only if still open. Acceptance items already `met` carry over unless the diff touches their evidence.
 - If the last reviewed commit is gone (a force-push), the follow-up falls back to a full review and says so.
-- `maxPrRounds` defaults to 3. The agent commands in `claude/` hard-code 3 until the launcher drives reviews and passes the configured limit to them.
+- `maxPrRounds` defaults to 3 (5 since #85). The agent commands in `claude/` hard-code the number until the launcher passes the configured limit to them; a test fails if it differs from the default.
 
 The plan-round cap (3) is unchanged.
 
 ## Consequences
 
 The human sees PRs sooner, sometimes with non-blocking polish left in. That's the trade: the pipeline stops paying full rounds for nits. A real bug in code that a follow-up isn't allowed to re-read can slip past the agent; the first full review and the human's review are the two chances to catch it.
+
+## Amendment, 2026-12-16 (#85): five reviews, and nothing is dropped on approval
+
+Reviews that approved used to resolve the reviewer's own `[non-blocking]` threads, so a finding could vanish into a merge with no fix and no ticket. Now:
+
+- **The cap is 5**, not 3. A project config that sets `maxPrRounds: 3` keeps 3 until it is edited. The number in `claude/` and the default are held equal by a test.
+- **An `approve` resolves only the threads it confirmed fixed or fairly pushed back.** Its unsettled `[non-blocking]` threads stay open, and none is raised again.
+- **The reviewer opens a `[non-blocking]` thread for each follow-up the approved plan or the PR description names that has no issue link**, so a promise made in the PR can't merge unrecorded. This is exempt from the "worth another round" rule.
+- **What happens to open reviewer threads on an approved, green PR** is the launcher's job, and is in [0010](0010-launcher-merges.md): one extra `fix` run per PR, then one follow-up ticket for what is still open.
+- A person's thread is never touched, whoever wrote what is around it.
