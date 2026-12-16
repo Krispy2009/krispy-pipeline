@@ -1529,7 +1529,8 @@ describe("launcher", () => {
       });
 
       it("the review cap holds: a reply, no review", async () => {
-        const r = await rig();
+        // A project that still sets `maxPrRounds: 3` keeps 3 (#85).
+        const r = await rig({ project: project({ limits: { maxPrRounds: 3 } }) });
         const verdicts = [6001, 6002, 6003].map((id, n) => verdictReview(id, "changes", `${"abc"[n]}`.repeat(40)));
         r.tracker.states.set(
           7,
@@ -1878,6 +1879,185 @@ describe("launcher", () => {
       expect(r.tracker.writes).toEqual(["comment"]);
       expect(r.tracker.comments[0]?.body).toContain("1 review thread is unresolved");
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", headSha: SHA_A }));
+    });
+
+    describe("findings left open on an approval (#85)", () => {
+      const thread = (n: number, over: object = {}) => ({
+        id: `PRRT_kw${n}`,
+        commentId: 8000 + n,
+        reviewId: 6001,
+        url: `https://github.com/${REPO}/pull/30#discussion_r${8000 + n}`,
+        ...over,
+      });
+      const withThreads = (...threads: ReturnType<typeof thread>[]): Partial<PrState> => ({ openThreads: threads, unresolvedThreads: threads.length });
+      const base: RunRecord[] = [
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      ];
+      async function open(pr: Partial<PrState>, extra: RunRecord[] = []): Promise<Rig> {
+        const r = await rig();
+        r.tracker.states.set(7, approved(pr));
+        r.ledger.runs.push(...base, ...extra);
+        return r;
+      }
+      const handbacks = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "handback");
+
+      it("one extra fix, told which reviews to work, then one ticket, replies, resolved threads and the merge", async () => {
+        const r = await open(withThreads(thread(1), thread(2)));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        expect(r.runner.requests[0]?.reviewIds).toEqual([6001]);
+        expect(r.runner.requests[0]?.branch).toEqual({ kind: "existing", name: HEAD_REF });
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        const [ticketing] = r.tracker.openedIssues;
+        expect(ticketing?.body).toContain(thread(1).url);
+        expect(ticketing?.body).toContain(thread(2).url);
+        expect(r.tracker.threadReplies.map((x) => x.commentId)).toEqual([8001, 8002]);
+        expect(r.tracker.threadReplies.every((x) => x.body.includes(`#${ticketing?.number}`))).toBe(true);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1", "PRRT_kw2"]);
+        expect(r.tracker.merges).toHaveLength(1);
+        expect(handbacks(r)).toEqual([]);
+        expect(r.ledger.runs.filter((run) => run.command === "followup").map((run) => run.followUp?.issue)).toEqual([undefined, ticketing?.number]);
+      });
+
+      it("a repeated event and a later sweep open no second ticket", async () => {
+        const r = await open(withThreads(thread(1)));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(checksEvent(2));
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+      });
+
+      it("a restart after the 'about to open' record, with the ticket already made, finds it and opens no second one", async () => {
+        const r = await open(withThreads(thread(1)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"] } },
+        ]);
+        r.tracker.existingIssues.set(30, 777);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.threadReplies[0]?.body).toContain("#777");
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1"]);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a ticket made whose answer was lost is found, not made again", async () => {
+        const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        r.tracker.failNext.issueLost = new Error("socket hang up");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        expect(r.tracker.threadReplies[0]?.body).toContain(`#${r.tracker.openedIssues[0]?.number}`);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a restart after the 'opened' record doesn't open another, and carries on with the threads", async () => {
+        const r = await open(withThreads(thread(1), thread(2)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1", "PRRT_kw2"] } },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1", "PRRT_kw2"], issue: 555 } },
+        ]);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.threadReplies.map((x) => x.body.includes("#555"))).toEqual([true, true]);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1", "PRRT_kw2"]);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a thread that failed to resolve halfway is picked up by the next event, with one ticket", async () => {
+        const r = await open(withThreads(thread(1), thread(2)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        r.tracker.failNext.resolve = new Error("boom");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.merges).toEqual([]);
+        expect(handbacks(r)).toHaveLength(1);
+        await r.sources[0]?.emit(checksEvent(2));
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        expect(handbacks(r)).toHaveLength(1);
+      });
+
+      it.each([
+        ["the ticket can't be made", "issue"],
+        ["a reply fails", "reply"],
+        ["a resolve fails", "resolve"],
+      ] as const)("when %s, the PR isn't merged and one hand-back says so, once", async (_name, kind) => {
+        const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        r.tracker.failNext[kind] = new Error("nope");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.merges).toEqual([]);
+        expect(handbacks(r)).toHaveLength(1);
+        expect(r.tracker.comments).toHaveLength(1);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        await r.sources[0]?.emit(checksEvent(2));
+        await settle(r.launcher);
+        expect(r.tracker.merges).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.openedIssues.length).toBeLessThanOrEqual(1);
+      });
+
+      it("a person's thread is never worked, resolved or ticketed, and the PR isn't merged", async () => {
+        const r = await open(withThreads(thread(1, { reviewId: 4242 })));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.resolvedThreads).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+        expect(handbacks(r)).toHaveLength(1);
+      });
+
+      it("a reviewer's thread is ticketed and resolved, a person's stays open and blocks the merge", async () => {
+        const r = await open(withThreads(thread(1), thread(2, { reviewId: 4242 })), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+        ]);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1"]);
+        expect(r.tracker.openedIssues[0]?.body).not.toContain(thread(2).url);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a /stop between the decision and the fresh read stops the ticket", async () => {
+        const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        const read = r.tracker.read.bind(r.tracker);
+        let reads = 0;
+        r.tracker.read = async (repo, issue) => {
+          const state = await read(repo, issue);
+          if (++reads === 2) state.comments.push({ id: 5003, authorId: HUMAN, body: "/stop" });
+          return state;
+        };
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a removed trigger label stops the ticket", async () => {
+        const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
+        const read = r.tracker.read.bind(r.tracker);
+        let reads = 0;
+        r.tracker.read = async (repo, issue) => {
+          const state = await read(repo, issue);
+          if (++reads === 2) state.labels = [];
+          return state;
+        };
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
     });
 
     it("a review run that recorded no review ID hands the PR back once for that head, and doesn't merge (#53)", async () => {

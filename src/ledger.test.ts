@@ -127,6 +127,28 @@ describe("ledger", () => {
     expect(loaded).not.toHaveProperty("failedRunId");
   });
 
+  describe("a follow-up record (#85)", () => {
+    const followup = (followUp: unknown): RunRecord => record({ command: "followup", commentIds: [], followUp } as Partial<RunRecord>);
+
+    it("round-trips 'about to open' and 'opened'", async () => {
+      const ledger = createLedger(file);
+      const pending = followup({ pr: 30, threads: ["PRRT_kwDOabc-1", "PRRT_kwDOabc_2"] });
+      const opened = followup({ pr: 30, threads: ["PRRT_kwDOabc-1", "PRRT_kwDOabc_2"], issue: 900 });
+      await ledger.append(pending);
+      await ledger.append(opened);
+      expect(await createLedger(file).load()).toEqual([pending, opened]);
+    });
+
+    it.each([
+      ["a thread ID that isn't a node ID", { pr: 30, threads: ["not an id"] }],
+      ["no threads", { pr: 30, threads: [] }],
+      ["a PR that isn't a number", { pr: "30", threads: ["PRRT_a"] }],
+      ["a field it doesn't know", { pr: 30, threads: ["PRRT_a"], note: "x" }],
+    ])("refuses %s", async (_name, value) => {
+      await expect(createLedger(file).append(followup(value))).rejects.toBeInstanceOf(LedgerError);
+    });
+  });
+
   it("round-trips the fields of a restarted step and of a reply (#63), and loads records written without them", async () => {
     const ledger = createLedger(file);
     const restarted: RunRecord = {

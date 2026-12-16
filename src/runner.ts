@@ -71,6 +71,11 @@ export interface RunRequest {
    * wrote each one. Never set for `review`.
    */
   answerCommentIds?: readonly number[];
+  /**
+   * The verdict reviews a `fix` of an approved head is to work (#85), by ID: the ones a launcher `review` run posted, from
+   * the ledger. Only IDs, like `answerCommentIds`. Absent for a `fix` after a `changes` verdict and for every other step.
+   */
+  reviewIds?: readonly number[];
 }
 
 /** True when `ids` is a list of positive integers, the only thing a prompt may carry about an answer. */
@@ -182,9 +187,10 @@ void failureCodesMatch;
  * nothing else: no file name and no patch text.
  */
 export function promptFor(
-  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds">,
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds">,
   saved?: SavedWork,
 ): string {
+  if (request.command !== "fix") reviewsOf(request);
   const tail = (): string => `${savedOf(request, saved)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
@@ -194,7 +200,7 @@ export function promptFor(
     case "review":
       return `/review-pr ${requirePr(request)}`;
     case "fix":
-      return `/fix-review ${requirePr(request)}${tail()}`;
+      return `/fix-review ${requirePr(request)}${reviewsOf(request)}${tail()}`;
     case "sync":
       return `/sync-pr ${requirePr(request)}${tail()}`;
   }
@@ -205,6 +211,14 @@ function savedOf(request: Pick<RunRequest, "command">, saved: SavedWork | undefi
   if (saved !== "restored" && saved !== "conflict") throw new Error(`${request.command} was given an unknown saved-work word`);
   if (!KEEPS_EDITS[request.command]) throw new Error(`${request.command} has no saved work`);
   return ` saved=${saved}`;
+}
+
+/** `reviews=<id>,<id>` right after a `fix`'s PR number (#85): IDs only, and for a `fix` alone. */
+function reviewsOf(request: Pick<RunRequest, "command" | "reviewIds">): string {
+  const ids = request.reviewIds ?? [];
+  if (request.command !== "fix" && ids.length > 0) throw new Error(`${request.command} was given reviews to work`);
+  if (!areCommentIds(ids)) throw new Error(`${request.command} was given a review that isn't an ID`);
+  return ids.length === 0 ? "" : ` reviews=${ids.join(",")}`;
 }
 
 function answersOf(request: Pick<RunRequest, "command" | "answerCommentIds">): string {

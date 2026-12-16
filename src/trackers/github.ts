@@ -2,8 +2,9 @@ import { z } from "zod";
 import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
 import { GitHubApiError, GitHubGraphQLError, RateLimitedError, stripControl } from "../github/errors.js";
+import { followUpMarker } from "../follow-up.js";
 import { lastMarker } from "../markers.js";
-import type { ChecksState, CommentState, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
+import type { ChecksState, CommentState, OpenThread, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
 import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** GitHub's REST pages hold at most 100. A ticket with more pages than this fails closed rather than reading half. */
@@ -79,7 +80,24 @@ const threadsSchema = z.object({
       pullRequest: z
         .object({
           reviewThreads: z.object({
-            nodes: z.array(z.object({ isResolved: z.boolean() }).nullable()),
+            nodes: z.array(
+              z
+                .object({
+                  id: z.string(),
+                  isResolved: z.boolean(),
+                  comments: z.object({
+                    nodes: z.array(
+                      z
+                        .object({
+                          databaseId: z.number().int().positive().nullable(),
+                          pullRequestReview: z.object({ databaseId: z.number().int().positive().nullable() }).nullable(),
+                        })
+                        .nullable(),
+                    ),
+                  }),
+                })
+                .nullable(),
+            ),
             pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
           }),
         })
@@ -88,9 +106,22 @@ const threadsSchema = z.object({
     .nullable(),
 });
 const readySchema = z.object({ markPullRequestReadyForReview: z.unknown() });
+const resolvedSchema = z.object({ resolveReviewThread: z.object({ thread: z.object({ isResolved: z.boolean() }).nullable() }).nullable() });
+const createdIssueSchema = z.object({ number: id });
+const userSelfSchema = z.object({ id });
+const listedWithBodySchema = z.object({
+  number: id,
+  body: z.string().nullable().optional(),
+  user,
+  pull_request: z.unknown().optional(),
+});
+
+/** How many pages of the repo's newest issues `findOpenedIssue` reads: the ticket it looks for was made a moment ago. */
+const FIND_PAGES = 3;
 
 const THREADS_QUERY =
-  "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{isResolved}pageInfo{hasNextPage endCursor}}}}}";
+  "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved comments(first:1){nodes{databaseId pullRequestReview{databaseId}}}}pageInfo{hasNextPage endCursor}}}}}";
+const RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
 const READY_MUTATION =
   "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
 
@@ -258,6 +289,40 @@ export class GitHubTracker implements Tracker {
     await this.#client.post(`/repos/${repo}/issues/${number}/labels`, { labels: [label] }, z.unknown());
   }
 
+  /** An issue with no labels (#85): the REST call is given only a title and a body, so nothing can start on it by itself. */
+  async openIssue(repo: string, title: string, body: string): Promise<number> {
+    const created = await this.#client.post(`/repos/${repo}/issues`, { title, body }, createdIssueSchema);
+    return created.number;
+  }
+
+  async findOpenedIssue(repo: string, pr: number): Promise<number | undefined> {
+    const { data: self } = await this.#client.get("/user", userSelfSchema);
+    const marker = followUpMarker(pr);
+    const found: number[] = [];
+    for (let page = 1; page <= FIND_PAGES; page++) {
+      const { data } = await this.#client.get(
+        `/repos/${repo}/issues?state=all&sort=created&direction=desc&per_page=${PER_PAGE}&page=${page}`,
+        z.array(listedWithBodySchema),
+      );
+      for (const issue of data) {
+        // Numeric author ID and the marker as a whole line: anyone else can write the marker, but not as this user.
+        if (issue.pull_request !== undefined || issue.user?.id !== self.id) continue;
+        if ((issue.body ?? "").split(/\r?\n/).some((line) => line.trim() === marker)) found.push(issue.number);
+      }
+      if (data.length < PER_PAGE) break;
+    }
+    return found.length === 0 ? undefined : Math.min(...found);
+  }
+
+  async replyToThread(repo: string, pr: number, commentId: number, body: string): Promise<void> {
+    await this.#client.post(`/repos/${repo}/pulls/${pr}/comments/${commentId}/replies`, { body }, createdSchema);
+  }
+
+  async resolveThread(repo: string, threadId: string): Promise<void> {
+    const answer = await this.#client.graphql(RESOLVE_MUTATION, { id: threadId }, resolvedSchema);
+    if (answer.resolveReviewThread?.thread?.isResolved !== true) throw new Error("GitHub didn't say the thread is resolved");
+  }
+
   /**
    * Marks the PR ready if it is a draft (GitHub won't merge a draft), then merges it with `sha` pinned, so GitHub
    * refuses if the head moved. Never retries. A refusal comes back as `merged: false`; an answer that got lost (a
@@ -313,6 +378,7 @@ export class GitHubTracker implements Tracker {
     // comments are issue comments under the PR's own number. A deleted user leaves no ID, so no authority.
     const conversation = await this.#all(`/repos/${repo}/issues/${pull.number}/comments`, commentSchema);
     const { conflict, baseSha } = await this.#conflict(repo, pull);
+    const threads = await this.#threads(repo, pull.number);
     return {
       number: pull.number,
       open: pull.state === "open",
@@ -321,7 +387,8 @@ export class GitHubTracker implements Tracker {
       conflict,
       ...(baseSha === undefined ? {} : { baseSha }),
       checks: await this.#checks(repo, pull.head.sha),
-      unresolvedThreads: await this.#unresolvedThreads(repo, pull.number),
+      unresolvedThreads: threads?.length,
+      ...(threads === undefined ? {} : { openThreads: threads }),
       comments: conversation.flatMap((comment): CommentState[] => {
         if (comment.user === null) return [];
         const createdAt = timeOf(comment.created_at);
@@ -367,13 +434,14 @@ export class GitHubTracker implements Tracker {
   }
 
   /**
-   * How many review threads are unresolved, or `undefined` when GitHub answered with GraphQL errors or there are more
-   * than `MAX_THREAD_PAGES` pages. A transport failure throws, so the event is delivered again instead.
+   * The unresolved review threads, with the review each belongs to (#85), or `undefined` when GitHub answered with GraphQL
+   * errors or there are more than `MAX_THREAD_PAGES` pages. A transport failure throws, so the event is delivered again
+   * instead. A thread whose first comment can't be read gets no review ID, so it is a person's to every later check.
    */
-  async #unresolvedThreads(repo: string, number: number): Promise<number | undefined> {
+  async #threads(repo: string, number: number): Promise<OpenThread[] | undefined> {
     const [owner = "", name = ""] = repo.split("/");
     let after: string | null = null;
-    let open = 0;
+    const open: OpenThread[] = [];
     for (let page = 0; page < MAX_THREAD_PAGES; page++) {
       let data: z.output<typeof threadsSchema>;
       try {
@@ -386,7 +454,15 @@ export class GitHubTracker implements Tracker {
       if (threads === undefined) return undefined;
       for (const node of threads.nodes) {
         if (node === null) return undefined;
-        if (!node.isResolved) open++;
+        if (node.isResolved) continue;
+        const first = node.comments.nodes[0];
+        const commentId = first?.databaseId ?? undefined;
+        const reviewId = first?.pullRequestReview?.databaseId ?? undefined;
+        open.push({
+          id: node.id,
+          ...(commentId === undefined ? {} : { commentId, url: `https://github.com/${repo}/pull/${number}#discussion_r${commentId}` }),
+          ...(reviewId === undefined ? {} : { reviewId }),
+        });
       }
       if (!threads.pageInfo.hasNextPage) return open;
       if (threads.pageInfo.endCursor === null) return undefined;

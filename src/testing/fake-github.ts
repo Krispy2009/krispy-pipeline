@@ -13,8 +13,11 @@ export interface FakeRepo {
   reviews: Record<number, unknown[]>;
   /** Head SHA to its combined status. */
   statuses: Record<string, unknown>;
-  /** PR number to its review threads, as GraphQL `reviewThreads` nodes. */
-  threads: Record<number, { isResolved: boolean }[]>;
+  /**
+   * PR number to its review threads, as GraphQL `reviewThreads` nodes. `id`, `commentId` and `reviewId` are filled in when
+   * a test leaves them out; with no `reviewId` the thread is nobody's review (a person's standalone comment).
+   */
+  threads: Record<number, FakeThread[]>;
   /** PR number to the refusal its next merge gets, as GitHub would send it. */
   mergeRefusals: Record<number, { status: number; message: string }>;
   /** Comment ID to its reactions, as `GET /issues/comments/{id}/reactions` lists them. A comment not in `comments` is a 404. */
@@ -22,6 +25,17 @@ export interface FakeRepo {
   /** Branch name to its tip, as `GET /branches/{name}` gives it (#66). A branch not listed is a 404. */
   branches: Record<string, string>;
 }
+
+/** A review thread as a test lists it (#85). */
+export interface FakeThread {
+  isResolved: boolean;
+  id?: string;
+  commentId?: number;
+  reviewId?: number;
+}
+
+/** Which write the next call of that kind fails with (#85): `issue-lost` creates the issue and then loses the answer. */
+export type FakeFailure = "issue" | "issue-lost" | "reply" | "resolve" | "resolve-silent";
 
 /** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
 export interface FakeWrite {
@@ -54,6 +68,10 @@ export class FakeGitHub implements GitHubClient {
   readonly writes: FakeWrite[] = [];
   /** The ID the next comment made through `post` gets. */
   nextCommentId = 9001;
+  /** The number the next issue made through `post` gets. */
+  nextIssueNumber = 900;
+  /** Each entry fails the next write of its kind, once (#85). */
+  readonly failOnce: FakeFailure[] = [];
   /** The `unchanged` flag each successful request returned, in the same order as `calls` (failed requests have none). */
   readonly unchangedLog: { path: string; unchanged: boolean }[] = [];
   private readonly last = new Map<string, string>();
@@ -81,6 +99,8 @@ export class FakeGitHub implements GitHubClient {
 
   async get<T>(path: string, schema: z.ZodType<T>): Promise<GetResult<T>> {
     this.calls.push(path);
+    // The token's own user (#85).
+    if (path === "/user") return { data: schema.parse(ghUser(FAKE_SELF_ID)), unchanged: false };
     const match = ROUTE.exec(path);
     if (match === null) throw new Error(`fake GitHub: unexpected path ${path}`);
     const [, name = "", rest = "", query = ""] = match;
@@ -103,6 +123,27 @@ export class FakeGitHub implements GitHubClient {
     this.writes.push({ path, body });
     const match = ROUTE.exec(path);
     const [, name = "", rest = ""] = match ?? [];
+    if (rest === "/issues") {
+      const repo = this.repo(name);
+      const failure = this.take("issue", "issue-lost");
+      if (failure === "issue") throw new GitHubApiError("HTTP 422", { method: "POST", path }, 422);
+      const number = this.nextIssueNumber++;
+      const given = typeof body === "object" && body !== null ? (body as { title?: unknown; body?: unknown; labels?: unknown }) : {};
+      repo.issues.push({
+        number,
+        title: String(given.title ?? ""),
+        body: String(given.body ?? ""),
+        state: "open",
+        user: ghUser(FAKE_SELF_ID),
+        labels: Array.isArray(given.labels) ? given.labels.map((label) => ({ name: String(label) })) : [],
+      });
+      if (failure === "issue-lost") throw new GitHubApiError("request timed out after 30000 ms", { method: "POST", path });
+      return schema.parse({ id: number + 100_000, number });
+    }
+    if (/^\/pulls\/\d+\/comments\/\d+\/replies$/.test(rest)) {
+      if (this.take("reply") === "reply") throw new GitHubApiError("HTTP 500", { method: "POST", path }, 500);
+      return schema.parse({ id: this.nextCommentId++ });
+    }
     const comment = /^\/issues\/(\d+)\/comments$/.exec(rest);
     if (comment !== null) {
       const repo = this.repo(name);
@@ -159,6 +200,20 @@ export class FakeGitHub implements GitHubClient {
     const name = `${owner}/${String(variables.name ?? "")}`;
     if (/^\s*mutation/.test(query)) {
       this.writes.push({ path: "/graphql", body: { query, variables } });
+      if (query.includes("resolveReviewThread")) {
+        const failure = this.take("resolve", "resolve-silent");
+        if (failure === "resolve") throw new GitHubApiError("HTTP 500", { method: "POST", path: "/graphql" }, 500);
+        for (const repo of this.repos.values()) {
+          for (const threads of Object.values(repo.threads)) {
+            const thread = threads.find((t, index) => (t.id ?? `PRRT_fake${index}`) === variables.id);
+            if (thread === undefined) continue;
+            // `resolve-silent`: GitHub answers, but the thread is not resolved.
+            if (failure !== "resolve-silent") thread.isResolved = true;
+            return schema.parse({ resolveReviewThread: { thread: { isResolved: thread.isResolved } } });
+          }
+        }
+        throw new GitHubApiError("HTTP 404", { method: "POST", path: "/graphql" }, 404);
+      }
       if (!query.includes("markPullRequestReadyForReview")) throw new Error("fake GitHub: unexpected GraphQL mutation");
       for (const repo of this.repos.values()) {
         const pull = repo.pulls.find((p) => (p as FakePull).node_id === variables.id) as FakePull | undefined;
@@ -174,7 +229,18 @@ export class FakeGitHub implements GitHubClient {
     if (this.failing.has(name)) throw new GitHubApiError("HTTP 500", { method: "POST", path: "/graphql" }, 500);
     const all = this.repo(name).threads[Number(variables.number)] ?? [];
     const start = variables.after === null || variables.after === undefined ? 0 : Number(variables.after);
-    const nodes = all.slice(start, start + 100);
+    const nodes = all.slice(start, start + 100).map((thread, offset) => ({
+      id: thread.id ?? `PRRT_fake${start + offset}`,
+      isResolved: thread.isResolved,
+      comments: {
+        nodes: [
+          {
+            databaseId: thread.commentId ?? 8000 + start + offset,
+            pullRequestReview: thread.reviewId === undefined ? null : { databaseId: thread.reviewId },
+          },
+        ],
+      },
+    }));
     const next = start + nodes.length;
     return schema.parse({
       repository: {
@@ -185,9 +251,24 @@ export class FakeGitHub implements GitHubClient {
     });
   }
 
+  /** Removes and returns the first queued failure among `kinds`, if one is there. */
+  private take(...kinds: FakeFailure[]): FakeFailure | undefined {
+    const index = this.failOnce.findIndex((kind) => kinds.includes(kind));
+    if (index === -1) return undefined;
+    return this.failOnce.splice(index, 1)[0];
+  }
+
   private body(repo: FakeRepo, rest: string, query: URLSearchParams): unknown {
     if (rest === "/issues/events") return [...repo.issueEvents].reverse();
-    if (rest === "/issues") return page(repo.issues, query);
+    if (rest === "/issues") {
+      // GitHub filters by label; an issue with none (a follow-up ticket, #85) isn't listed for one.
+      const label = query.get("labels")?.toLowerCase();
+      const wanted =
+        label === undefined
+          ? repo.issues
+          : repo.issues.filter((i) => ((i as { labels?: { name: string }[] }).labels ?? []).some((l) => l.name.toLowerCase() === label));
+      return page(wanted, query);
+    }
     if (rest === "/issues/comments") {
       // GitHub's `since` is treated as inclusive here, so boundary dedupe is exercised.
       const since = Date.parse(query.get("since") ?? "1970-01-01T00:00:00Z");

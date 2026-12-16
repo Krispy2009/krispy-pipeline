@@ -3,7 +3,7 @@ import type { z } from "zod";
 import { GitHubApiError, GitHubGraphQLError, RateLimitedError } from "../github/errors.js";
 import type { LauncherEvent } from "../events.js";
 import { bodyHash } from "../events.js";
-import { BASE_SHA, FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, labeledEvent, SHA_A, SHA_B } from "../testing/fake-github.js";
+import { BASE_SHA, FAKE_MERGE_SHA, FakeGitHub, type FakeThread, ghComment, ghIssue, ghPull, ghReaction, ghSuite, labeledEvent, SHA_A, SHA_B } from "../testing/fake-github.js";
 import { combineChecks, GitHubTracker } from "./github.js";
 
 const REPO = "acme/widgets";
@@ -143,6 +143,7 @@ describe("GitHubTracker.read", () => {
       conflict: "none",
       reviews: [{ id: 600, authorId: HUMAN, commitId: SHA_A, body: "ok" }],
       unresolvedThreads: 0,
+      openThreads: [],
       comments: [],
     });
   });
@@ -276,7 +277,7 @@ describe("GitHubTracker.read", () => {
   });
 
   describe("review threads", () => {
-    const withThreads = (threads: { isResolved: boolean }[]): ReturnType<typeof setup> => {
+    const withThreads = (threads: FakeThread[]): ReturnType<typeof setup> => {
       const rig = setup();
       rig.github.repo(REPO).pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A));
       rig.github.repo(REPO).threads[30] = threads;
@@ -321,6 +322,84 @@ describe("GitHubTracker.read", () => {
         throw new GitHubApiError("HTTP 502", { method: "POST", path: "/graphql" }, 502);
       };
       await expect(tracker.read(REPO, 7)).rejects.toThrow("HTTP 502");
+    });
+
+    it("says which review each open thread belongs to, and builds its link from the repo and IDs (#85)", async () => {
+      const { tracker } = withThreads([
+        { isResolved: false, id: "PRRT_a", commentId: 501, reviewId: 6001 },
+        { isResolved: true, id: "PRRT_b", commentId: 502, reviewId: 6001 },
+        { isResolved: false, id: "PRRT_c", commentId: 503 },
+      ]);
+      const pr = (await tracker.read(REPO, 7)).pr;
+      expect(pr?.unresolvedThreads).toBe(2);
+      expect(pr?.openThreads).toEqual([
+        { id: "PRRT_a", commentId: 501, reviewId: 6001, url: `https://github.com/${REPO}/pull/30#discussion_r501` },
+        { id: "PRRT_c", commentId: 503, url: `https://github.com/${REPO}/pull/30#discussion_r503` },
+      ]);
+    });
+
+    it("a thread whose first comment can't be read has no review, so it is a person's (#85)", async () => {
+      const { github, tracker } = withThreads([]);
+      github.graphql = async <T>(_q: string, _v: Record<string, unknown>, schema: z.ZodType<T>) =>
+        schema.parse({
+          repository: {
+            pullRequest: {
+              reviewThreads: { nodes: [{ id: "PRRT_x", isResolved: false, comments: { nodes: [] } }], pageInfo: { hasNextPage: false, endCursor: null } },
+            },
+          },
+        });
+      expect((await tracker.read(REPO, 7)).pr?.openThreads).toEqual([{ id: "PRRT_x" }]);
+    });
+
+    it("has no thread list when the threads couldn't be read, never an empty one (#85)", async () => {
+      const { github, tracker } = withThreads([]);
+      github.graphql = async () => {
+        throw new GitHubGraphQLError({ method: "POST", path: "/graphql" }, ["NOT_FOUND"]);
+      };
+      expect((await tracker.read(REPO, 7)).pr).not.toHaveProperty("openThreads");
+    });
+  });
+
+  describe("the follow-up ticket (#85)", () => {
+    const MARKER = "<!-- krispy:followup pr=30 -->";
+
+    it("opens an issue with a title and a body and nothing else, so it carries no trigger label", async () => {
+      const { github, tracker } = setup();
+      const number = await tracker.openIssue(REPO, "A title", `body\n${MARKER}\n`);
+      expect(number).toBe(900);
+      expect(github.writes).toEqual([{ path: `/repos/${REPO}/issues`, body: { title: "A title", body: `body\n${MARKER}\n` } }]);
+      expect(github.writes[0]?.body).not.toHaveProperty("labels");
+    });
+
+    it("finds the ticket by its marker line and the token's own user ID", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      const mine = (number: number, body: string, authorId = 1001): unknown => ({ ...(ghIssue(number, body, authorId) as object), labels: [] });
+      repo.issues.push(
+        mine(11, `text\n${MARKER}\n`, 2002), // someone else wrote the marker
+        mine(12, `see ${MARKER} inline`), // not a line of its own
+        mine(13, "<!-- krispy:followup pr=31 -->"), // another PR
+        mine(14, `text\n${MARKER}\n`),
+        { ...(mine(15, `text\n${MARKER}\n`) as object), pull_request: {} }, // a PR, not an issue
+      );
+      expect(await tracker.findOpenedIssue(REPO, 30)).toBe(14);
+      expect(await tracker.findOpenedIssue(REPO, 99)).toBeUndefined();
+    });
+
+    it("replies in a thread to its first comment", async () => {
+      const { github, tracker } = setup();
+      await tracker.replyToThread(REPO, 30, 501, "moved");
+      expect(github.writes).toEqual([{ path: `/repos/${REPO}/pulls/30/comments/501/replies`, body: { body: "moved" } }]);
+    });
+
+    it("resolves a thread, and refuses to say so when GitHub says it isn't", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).threads[30] = [{ isResolved: false, id: "PRRT_a" }, { isResolved: false, id: "PRRT_b" }];
+      await tracker.resolveThread(REPO, "PRRT_a");
+      expect(github.repo(REPO).threads[30]?.map((t) => t.isResolved)).toEqual([true, false]);
+      github.failOnce.push("resolve-silent");
+      await expect(tracker.resolveThread(REPO, "PRRT_b")).rejects.toThrow("didn't say the thread is resolved");
+      expect(github.repo(REPO).threads[30]?.[1]?.isResolved).toBe(false);
     });
   });
 

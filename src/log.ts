@@ -27,6 +27,7 @@ const MARKS = {
   sync: ["🔄", "cyan"],
   merge: ["🔀", "green"],
   merged: ["🎉", "green"],
+  followup: ["🎫", "cyan"],
   handback: ["🙋", "yellow"],
   remind: ["🔔", "yellow"],
   reply: ["💬", "yellow"],

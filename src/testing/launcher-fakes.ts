@@ -40,6 +40,16 @@ export class FakeTracker implements Tracker {
   readonly labelledBys = new Map<number, LabelledBy | Error>();
   /** The repos `openTickets` was asked about, in order. */
   readonly listed: string[] = [];
+  /** The follow-up tickets `openIssue` made (#85), and the PR each is for, read from the marker in its body. */
+  readonly openedIssues: { number: number; pr: number | undefined; title: string; body: string }[] = [];
+  /** What `findOpenedIssue` answers per PR. `openIssue` adds to it, as the real tracker's search would find it. */
+  readonly existingIssues = new Map<number, number>();
+  /** Every reply left in a thread, and every thread resolved, in order (#85). */
+  readonly threadReplies: { pr: number; commentId: number; body: string }[] = [];
+  readonly resolvedThreads: string[] = [];
+  /** The next write of that kind rejects, once. `issue-lost` makes the ticket and then loses the answer. */
+  readonly failNext: { issue?: Error; issueLost?: Error; reply?: Error; resolve?: Error; find?: Error } = {};
+  private nextIssueNumber = 900;
   reads = 0;
   failNextRead = false;
   noTicket = false;
@@ -86,6 +96,58 @@ export class FakeTracker implements Tracker {
   async addLabel(_repo: string, number: number, label: string): Promise<void> {
     this.writes.push("label");
     this.labels.push({ number, label });
+  }
+  async openIssue(_repo: string, title: string, body: string): Promise<number> {
+    this.writes.push("issue");
+    if (this.failNext.issue !== undefined) {
+      const error = this.failNext.issue;
+      delete this.failNext.issue;
+      throw error;
+    }
+    const number = this.nextIssueNumber++;
+    const pr = /<!-- krispy:followup pr=(\d+) -->/.exec(body)?.[1];
+    this.openedIssues.push({ number, pr: pr === undefined ? undefined : Number(pr), title, body });
+    if (pr !== undefined) this.existingIssues.set(Number(pr), number);
+    if (this.failNext.issueLost !== undefined) {
+      const error = this.failNext.issueLost;
+      delete this.failNext.issueLost;
+      throw error;
+    }
+    return number;
+  }
+  async findOpenedIssue(_repo: string, pr: number): Promise<number | undefined> {
+    this.trace.push("findOpenedIssue");
+    if (this.failNext.find !== undefined) {
+      const error = this.failNext.find;
+      delete this.failNext.find;
+      throw error;
+    }
+    return this.existingIssues.get(pr);
+  }
+  async replyToThread(_repo: string, pr: number, commentId: number, body: string): Promise<void> {
+    this.writes.push("reply");
+    if (this.failNext.reply !== undefined) {
+      const error = this.failNext.reply;
+      delete this.failNext.reply;
+      throw error;
+    }
+    this.threadReplies.push({ pr, commentId, body });
+  }
+  async resolveThread(_repo: string, threadId: string): Promise<void> {
+    this.writes.push("resolve");
+    if (this.failNext.resolve !== undefined) {
+      const error = this.failNext.resolve;
+      delete this.failNext.resolve;
+      throw error;
+    }
+    this.resolvedThreads.push(threadId);
+    // What GitHub would say on the next read.
+    for (const state of this.states.values()) {
+      const pr = state.pr;
+      if (pr?.openThreads === undefined || !pr.openThreads.some((thread) => thread.id === threadId)) continue;
+      pr.openThreads = pr.openThreads.filter((thread) => thread.id !== threadId);
+      pr.unresolvedThreads = pr.openThreads.length;
+    }
   }
   async merge(_repo: string, number: number, options: MergeOptions): Promise<MergeResult> {
     this.writes.push("merge");

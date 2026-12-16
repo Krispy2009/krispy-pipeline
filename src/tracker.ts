@@ -6,7 +6,8 @@ import type { TicketState } from "./state.js";
  * interface, so GitHub-specific code stays behind it. No GitHub types here.
  *
  * Everything it returns is untrusted data: who wrote a comment is a numeric ID, and what a comment says is text.
- * Writes are limited to what the launcher itself does: a comment, a label, and its own merge step (ADR 0010). Agents
+ * Writes are limited to what the launcher itself does: a comment, a label, its own merge step (ADR 0010), and the follow-up
+ * ticket with the replies and resolves that go with it (#85). Agents
  * never get a `Tracker`, so they never get `merge`. Nothing here closes an issue: `Closes #N` on the merge does that.
  */
 export interface Tracker {
@@ -32,6 +33,21 @@ export interface Tracker {
   /** Posts a comment on an issue or PR and returns its ID. */
   comment(repo: string, number: number, body: string): Promise<number>;
   addLabel(repo: string, number: number, label: string): Promise<void>;
+  /**
+   * The follow-up ticket for the findings an approved PR left open (#85). Creates an issue with no labels, so nothing
+   * starts on it by itself, and returns its number. The launcher's own write, in fixed words (ADR 0003).
+   */
+  openIssue(repo: string, title: string, body: string): Promise<number>;
+  /**
+   * The follow-up ticket already opened for `pr`, if there is one (#85): an issue whose body has the follow-up marker for
+   * that PR and whose author is the token's own numeric user ID. Used after a launcher died or an answer was lost, so a
+   * second ticket is never created. `undefined` means none was found, and the caller never creates one then.
+   */
+  findOpenedIssue(repo: string, pr: number): Promise<number | undefined>;
+  /** Replies in a review thread, to its first comment (#85). */
+  replyToThread(repo: string, pr: number, commentId: number, body: string): Promise<void>;
+  /** Resolves a review thread by its node ID and checks GitHub says it is resolved. Throws if it isn't (#85). */
+  resolveThread(repo: string, threadId: string): Promise<void>;
   /**
    * The launcher's merge step (ADR 0010): marks a draft ready, then merges with `sha` pinned to the approved head, so a
    * push since the approval makes the tracker refuse. Never retries. Resolves with a refusal rather than throwing.

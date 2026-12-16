@@ -23,6 +23,14 @@ function run(command: string, issue: number, startMin: number, endMin: number, o
 
 const overall = (ledger: RunRecord[], window: Window = WINDOW): Metrics => computeStats(ledger, window).overall;
 
+describe("a follow-up record (#85)", () => {
+  it("is a note, not work: it adds no run, no cost and no human touch", () => {
+    const withIt = overall([run("build", 1, 0, 30), run("followup", 1, 30, 31, { followUp: { pr: 30, threads: ["PRRT_a"], issue: 900 } })]);
+    const without = overall([run("build", 1, 0, 30)]);
+    expect(withIt).toEqual(without);
+  });
+});
+
 describe("percentile: nearest-rank", () => {
   it.each([
     [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.5, 5],
