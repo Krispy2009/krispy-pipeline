@@ -119,7 +119,8 @@ export interface TicketState {
  *
  * `reply` (#63) is the one-time answer to a `/retry` or `/answer` that started nothing (nothing to retry, no open
  * question, a PR already open, ...). It is its own command for the same reason as `remind`. Its `retryCommentId` is the
- * command comment it answered, so an edit to that comment can't be answered twice.
+ * command comment it answered, so an edit to that comment can't be answered twice. A comment that only looks like a
+ * mistyped command (`/approve.`, #87) gets a `reply` too, recorded the same way.
  *
  * `sync` (#66) merges the default branch into a PR whose head conflicts with it. It is a Claude run like `fix`, on the PR's
  * head branch, and it always leads to a new review.
@@ -189,7 +190,8 @@ export interface RunRecord {
    */
   triggerReactionId?: number;
   /**
-   * The `/retry` or `/answer` comment a step was restarted by, or that a `reply` answered (#63). It is separate from
+   * The `/retry` or `/answer` comment a step was restarted by, or that a `reply` answered, a mistyped command included
+   * (#63, #87). It is separate from
    * `triggerCommentId` on purpose: a restarted `build` keeps the original `/approve` (or 👍) there, which the merge gate
    * reads (ADR 0010 condition 6). A comment listed in either field has been acted on and never counts again.
    */

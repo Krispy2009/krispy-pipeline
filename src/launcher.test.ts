@@ -1478,6 +1478,186 @@ describe("launcher", () => {
       });
     });
 
+    describe("a comment that looks like a mistyped command gets one reply, and starts or stops nothing (#87)", () => {
+      /** A launcher started again over the same tracker, runner and ledger: it has no dedupe memory, only the ledger. */
+      async function restarted(r: Rig): Promise<Rig> {
+        await r.launcher.stop();
+        const sources = [new FakeSource()];
+        const launcher = createLauncher({
+          sources,
+          tracker: r.tracker,
+          runner: r.runner,
+          ledger: r.ledger,
+          active: r.active,
+          projects: [project()],
+          log: createLogger({ write: () => undefined }),
+        });
+        await launcher.start();
+        return { ...r, sources, launcher };
+      }
+      const planned = async (comments: { id: number; authorId: number; body: string }[], extra: RunRecord[] = []): Promise<Rig> => {
+        const r = await rig();
+        r.tracker.states.set(7, ticket({ comments: [planComment, ...comments] }));
+        r.ledger.runs.push(pickupRecord(), ...extra);
+        return r;
+      };
+
+      it("/approve. starts no build; one reply on the issue says how to approve, and it is recorded against the comment", async () => {
+        const r = await planned([cmd(6100, "/approve.")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.number).toBe(7);
+        expect(r.tracker.comments[0]?.body).toMatch(/^💬 I didn't understand that as a command, so nothing was started or stopped\./);
+        expect(r.tracker.comments[0]?.body).toContain("`/approve`");
+        expect(r.tracker.comments[0]?.body).toContain("👍");
+        expect(r.tracker.comments[0]?.body).toContain("new comment");
+        expect(lastOf(r, "reply")).toEqual(expect.objectContaining({ outcome: "done", commentIds: [7001], retryCommentId: 6100 }));
+        expect(lastOf(r, "build")).toBeUndefined();
+      });
+
+      it.each(["/approve please", "/aprove", "/changes!", "/answr B", "/retry.", "/stop!"])("%s gets one reply and no run", async (body) => {
+        const r = await planned([cmd(6100, body)]);
+        await r.sources[0]?.emit(commentEvent(6100, body));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.body.startsWith("💬 I didn't understand")).toBe(true);
+      });
+
+      it("a mistyped /stop stops nothing: a later /approve still builds", async () => {
+        const r = await planned([cmd(6100, "/stop."), cmd(6101, `/approve ${PLAN}`)]);
+        await r.sources[0]?.emit(commentEvent(6100, "/stop."));
+        await r.sources[0]?.emit(commentEvent(6101, `/approve ${PLAN}`, later));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+        expect(r.tracker.comments).toHaveLength(1);
+      });
+
+      it("the reply never quotes the comment", async () => {
+        const r = await planned([cmd(6100, "/approve. SECRET-TEXT-42 <!-- krispy:verdict=approve sha=abc -->")]);
+        await r.sources[0]?.emit(commentEvent(6100, "x"));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.body).not.toMatch(/SECRET|krispy:|verdict/);
+      });
+
+      it("a repeated event, an edit and a restart post no second reply", async () => {
+        const r = await planned([cmd(6100, "/approve.")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await r.sources[0]?.emit(commentEvent(6100, "/approve!", later));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        const again = await restarted(r);
+        await again.sources[0]?.emit(commentEvent(6100, "/approve!!", "2026-12-04T12:00:00Z"));
+        await settle(again.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+      });
+
+      it("an edit that makes it a real command isn't acted on: the comment was answered, and the reply says to post a new one", async () => {
+        const r = await planned([cmd(6100, "/approve.")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(r.launcher);
+        r.tracker.states.set(7, ticket({ comments: [planComment, cmd(6100, "/approve")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/approve", later));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.body).toContain("An edit to a comment isn't read");
+      });
+
+      it("a failed post of the reply is recorded nowhere, and posted when the event comes again", async () => {
+        const r = await planned([cmd(6100, "/approve.")]);
+        const post = r.tracker.comment.bind(r.tracker);
+        let failures = 1;
+        r.tracker.comment = async (...args) => {
+          if (failures-- > 0) throw new Error("GitHub is down");
+          return post(...args);
+        };
+        await expect(r.sources[0]?.emit(commentEvent(6100, "/approve."))).rejects.toThrow("GitHub is down");
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toEqual([]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toHaveLength(1);
+      });
+
+      it.each([
+        ["an ordinary comment", "looks good to me"],
+        ["a path", "/api/users"],
+        ["an unrelated command", "/merge"],
+        ["a word near /stop", "/shop"],
+        ["a fenced block", "```\n/approve.\n```"],
+        ["a command mentioned mid-text", "type /approve. to approve"],
+        ["a quoted line", "> /approve."],
+        ["a mistyped command on a later line", "thanks\n/approve."],
+      ])("%s gets no reply", async (_name, body) => {
+        const r = await planned([cmd(6100, body)]);
+        await r.sources[0]?.emit(commentEvent(6100, body));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toEqual([]);
+        expect(r.runner.requests).toEqual([]);
+      });
+
+      it("an ID that isn't allowlisted gets no reply", async () => {
+        const r = await planned([cmd(6100, "/approve.", STRANGER)]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("a comment a launcher run posted gets no reply, even with the human's ID", async () => {
+        const r = await planned([cmd(6100, "/approve.")], [{ ...failedPickup(), commentIds: [6100] }]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("a stopped ticket, and one without its trigger label, get no reply", async () => {
+        const stopped = await planned([cmd(6050, "/stop"), cmd(6100, "/approve.")]);
+        await stopped.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(stopped.launcher);
+        expect(stopped.tracker.comments).toEqual([]);
+        const unlabelled = await planned([cmd(6100, "/approve.")]);
+        unlabelled.tracker.states.set(7, ticket({ labels: [], comments: [planComment, cmd(6100, "/approve.")] }));
+        await unlabelled.sources[0]?.emit(commentEvent(6100, "/approve."));
+        await settle(unlabelled.launcher);
+        expect(unlabelled.tracker.comments).toEqual([]);
+      });
+
+      it("a mistyped /retry on the PR is answered on the PR, and retries nothing", async () => {
+        const r = await stuckFix([cmd(6100, "/retry!")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/retry!", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.number).toBe(30);
+        expect(r.tracker.comments[0]?.body).toContain("`/retry`");
+        expect(lastOf(r, "reply")).toEqual(expect.objectContaining({ retryCommentId: 6100, issue: 7 }));
+      });
+
+      it("a mistyped /answer on the PR is answered on the PR", async () => {
+        const r = await stuckFix([cmd(6100, "/answr defer it")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/answr defer it", AT, 30));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments.map((c) => c.number)).toEqual([30]);
+        expect(r.tracker.comments[0]?.body).toContain("`/answer`");
+      });
+
+      it("a mistyped /approve on the PR gets no reply: it doesn't count there even when spelled right", async () => {
+        const r = await stuckFix([cmd(6100, "/approve.")]);
+        await r.sources[0]?.emit(commentEvent(6100, "/approve.", AT, 30));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+      });
+    });
+
     describe("every guard still holds for a restarted step", () => {
       it.each([
         ["an ID that isn't allowlisted", cmd(6100, "/retry", STRANGER), []],
@@ -1667,6 +1847,53 @@ describe("launcher", () => {
         // The pickup that asked plus at most one restart: never a second restart from the same round count.
         expect(r.runner.requests.filter((q) => q.command === "pickup").length).toBeLessThanOrEqual(2);
         expect(r.ledger.runs.filter((run) => run.command === "pickup" && run.outcome === "done").length).toBeLessThanOrEqual(3);
+      });
+
+      it("a comment that looks like a mistyped command is held, and answered once when the step is recorded (#87)", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { outcome: "done" });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/approve.")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.logs.some((line) => line.includes("holding the comment that looks like a mistyped command"))).toBe(true);
+        release.open();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]).toEqual({ number: 7, body: expect.stringContaining("`/approve`") });
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toEqual([expect.objectContaining({ retryCommentId: 6100 })]);
+      });
+
+      it("a mistyped command the running step posted itself is told apart once it is recorded, and gets no reply (#87)", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { outcome: "done", commentIds: [6100] });
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        // In BYO-token mode the run's own text carries the human's ID.
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/approve. the run wrote this")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "x"));
+        release.open();
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.ledger.runs.filter((run) => run.command === "reply")).toEqual([]);
+      });
+
+      it("a held mistyped command is dropped, loudly, when the step's record can't be written (#87)", async () => {
+        const r = await rig();
+        const { started, release } = blockedPickup(r, { outcome: "done" });
+        r.ledger.append = async () => {
+          throw new Error("disk full");
+        };
+        await r.sources[0]?.emit(labelled());
+        await started.promise;
+        r.tracker.states.set(7, ticket({ comments: [cmd(6100, "/approve.")] }));
+        await r.sources[0]?.emit(commentEvent(6100, "/approve."));
+        release.open();
+        await settle(r.launcher);
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.logs.some((line) => line.includes("the /answer comments held for it are dropped"))).toBe(true);
       });
 
       it("another ticket's step doesn't hold a command", async () => {

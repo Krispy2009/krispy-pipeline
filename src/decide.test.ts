@@ -363,11 +363,11 @@ const approveRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "/approve with words after it isn't an approval → ignore",
+    name: "/approve with words after it isn't an approval → one reply, no build (#87)",
     event: commentEvent(600),
     state: planned([comment(600, "/approve once CI is green")]),
     history: planLedger,
-    expected: ignore,
+    expected: { action: "reply", issue: ISSUE, retryCommentId: 600, reason: expect.stringContaining("`/approve`") },
   },
   {
     name: "a comment on another ticket → ignore",
@@ -2824,8 +2824,260 @@ describe("why a run failed (#74)", () => {
   });
 });
 
+// ---- A command that looks mistyped (#87) ----
+
+const typed = (body: string, over: Partial<TicketState> = {}): TicketState => planned([comment(RETRY, body)], over);
+const missReply = (form: string, over: Partial<Decision> = {}): Row["expected"] => reply(expect.stringContaining(form), over);
+
+const nearMissRows: Row[] = [
+  ...(
+    [
+      ["/approve.", "`/approve`"],
+      ["/approve please", "`/approve`"],
+      ["/aprove", "`/approve`"],
+      ["/changes!", "`/changes`"],
+      ["/chnages more detail", "`/changes`"],
+      ["/answr B", "`/answer`"],
+      ["/answer.", "`/answer`"],
+      ["/retry!", "`/retry`"],
+      ["/retyr", "`/retry`"],
+      ["/stop.", "`/stop`"],
+      ["/stpo", "`/stop`"],
+    ] as const
+  ).map(
+    ([body, form]): Row => ({
+      name: `${body} on the issue → one reply naming ${form}, nothing started or stopped`,
+      event: retryEvent(),
+      state: typed(body),
+      history: planLedger,
+      expected: missReply(form),
+    }),
+  ),
+  {
+    name: "/approve. after the plan starts no build, and the reply mentions the 👍",
+    event: retryEvent(),
+    state: typed("/approve."),
+    history: planLedger,
+    expected: missReply("👍"),
+  },
+  {
+    name: "a mistyped command before any plan → reply",
+    event: retryEvent(),
+    state: ticket({ comments: [retryCmd(RETRY, "/approve.")] }),
+    expected: missReply("`/approve`"),
+  },
+  {
+    name: "a /stop from before the latest plan doesn't silence the reply",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(400, "/stop"), planComment(500, PLAN1), retryCmd(RETRY, "/approve.")] }),
+    history: planLedger,
+    expected: missReply("`/approve`"),
+  },
+  {
+    name: "the reply is for the issue, not a PR, when typed on the issue",
+    event: retryEvent(),
+    state: typed("/retry!"),
+    history: planLedger,
+    expected: { action: "reply", issue: ISSUE, retryCommentId: RETRY },
+  },
+  {
+    name: "a /stop. after a mistyped /stop. doesn't count as a stop: a later /approve still builds",
+    event: commentEvent(700),
+    state: planned([comment(600, "/stop."), comment(700, "/approve")]),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 700 },
+  },
+  {
+    name: "a mistyped /changes. doesn't count as /changes: a later /approve still builds",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes."), comment(700, "/approve")]),
+    history: planLedger,
+    expected: { action: "build", planId: PLAN1, triggerCommentId: 700 },
+  },
+  // An answered mistyped command that is edited into a real one: `/approve` is never started by it, but `/stop` and
+  // `/changes` are read from every comment's current body, so they still count.
+  {
+    name: "an answered /stop. edited into /stop still stops the ticket: a later /approve builds nothing",
+    event: commentEvent(700),
+    state: planned([comment(600, "/stop"), comment(700, "/approve")]),
+    history: [...planLedger, run("reply", { commentIds: [800], retryCommentId: 600 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "an answered /changes. edited into /changes still blocks a later /approve of that plan",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes more detail"), comment(700, "/approve")]),
+    history: [...planLedger, run("reply", { commentIds: [800], retryCommentId: 600 })],
+    expected: { action: "ignore", reason: expect.stringContaining("changes were requested") },
+  },
+  // A mistyped /retry or /answer is answered wherever the correctly spelled one would restart the step.
+  {
+    name: "/retry! after a /stop, a relabel and a failed re-plan → reply: the /stop is before the run's seen comment",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/retry!")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: missReply("`/retry`"),
+  },
+  {
+    name: "/retry! after a /stop, a relabel and a failed first plan (no plan yet) → reply",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/retry!")] }),
+    history: [failedPickup({ seenCommentId: 590 })],
+    expected: missReply("`/retry`"),
+  },
+  {
+    name: "/answr after a /stop and a relabel, with the pickup waiting on a question → reply",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/answr B")]),
+    history: [...planLedger, run("pickup", { outcome: "question", seenCommentId: 590 })],
+    expected: missReply("`/answer`"),
+  },
+  {
+    name: "/retry! after a /stop that came after the failed pickup's seen comment → ignore, as /retry would",
+    event: retryEvent(),
+    state: planned([comment(590, "relabelled"), comment(595, "/stop"), retryCmd(RETRY, "/retry!")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/approve. after a /stop and a relabel still follows the latest plan: the /stop counts → ignore",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/approve.")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  // The same guards as every other command.
+  {
+    name: "a mistyped command from an ID that isn't allowlisted → ignore",
+    event: retryEvent(),
+    state: planned([retryCmd(RETRY, "/approve.", STRANGER)]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command in a comment a launcher run posted → ignore, even with the human's ID",
+    event: retryEvent(),
+    state: planned([retryCmd(RETRY, "/approve.")]),
+    history: [...planLedger, run("handback", { commentIds: [RETRY] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command on a closed issue → ignore",
+    event: retryEvent(),
+    state: typed("/approve.", { open: false }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command with the trigger label gone → ignore",
+    event: retryEvent(),
+    state: typed("/approve.", { labels: [] }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command on a stopped ticket → ignore",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(RETRY, "/approve.")]),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command that was already answered, then edited → ignore",
+    event: retryEvent(),
+    state: typed("/approve please"),
+    history: [...planLedger, run("reply", { commentIds: [800], retryCommentId: RETRY })],
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command on another ticket → ignore",
+    event: commentEvent(RETRY, { issue: 99 }),
+    state: typed("/approve."),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped command that is gone from the ticket → ignore",
+    event: retryEvent(),
+    state: planned([]),
+    history: planLedger,
+    expected: ignore,
+  },
+  // Silence.
+  ...(
+    [
+      ["an ordinary comment", "looks good to me"],
+      ["a path", "/api/users"],
+      ["an unknown command", "/merge"],
+      ["a word one edit from /stop", "/shop"],
+      ["two edits from a command", "/aproove"],
+      ["a mistyped command inside a fence", "```\n/approve.\n```"],
+      ["a mistyped command that isn't first", "thanks\n/approve."],
+      ["a mistyped command mentioned mid-text", "you could type /approve. here"],
+      ["a quoted mistyped command", "> /approve."],
+    ] as const
+  ).map(
+    ([what, body]): Row => ({
+      name: `${what} → ignore, no reply`,
+      event: retryEvent(),
+      state: typed(body),
+      history: planLedger,
+      expected: ignore,
+    }),
+  ),
+  // On the PR conversation.
+  ...(
+    [
+      ["/retry!", "`/retry`"],
+      ["/retyr", "`/retry`"],
+      ["/answr use B", "`/answer`"],
+    ] as const
+  ).map(
+    ([body, form]): Row => ({
+      name: `${body} typed on the PR → the reply goes to the PR`,
+      event: prEvent(),
+      state: prWith([review(1, "approve", SHA_A)], [retryCmd(RETRY, body)]),
+      history: [...reviewed(1), reviewRun([], SHA_A)],
+      expected: missReply(form, { pr: PR }),
+    }),
+  ),
+  ...(["/approve.", "/changes!", "/stop."] as const).map(
+    (body): Row => ({
+      name: `${body} typed on the PR → ignore: those commands don't count there`,
+      event: prEvent(),
+      state: prWith([review(1, "approve", SHA_A)], [retryCmd(RETRY, body)]),
+      history: [...reviewed(1), reviewRun([], SHA_A)],
+      expected: { action: "ignore", reason: expect.stringContaining("only /retry and /answer") },
+    }),
+  ),
+  {
+    name: "a mistyped /retry on the PR from an ID that isn't allowlisted → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "approve", SHA_A)], [retryCmd(RETRY, "/retry!", STRANGER)]),
+    history: [...reviewed(1), reviewRun([], SHA_A)],
+    expected: ignore,
+  },
+  {
+    name: "a mistyped /retry on the PR in a comment a launcher run posted → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "approve", SHA_A)], [retryCmd(RETRY, "/retry!")]),
+    history: [...reviewed(1), reviewRun([], SHA_A), run("handback", { commentIds: [RETRY] })],
+    config: byoToken,
+    expected: ignore,
+  },
+  {
+    name: "a mistyped /retry on the PR of a stopped ticket → ignore",
+    event: prEvent(),
+    state: prWith([review(1, "approve", SHA_A)], [retryCmd(RETRY, "/retry!")], {}, { comments: [planComment(500, PLAN1), approval, comment(550, "/stop")] }),
+    history: [...reviewed(1), reviewRun([], SHA_A)],
+    expected: ignore,
+  },
+];
+
 describe("decide", () => {
   const groups: [string, Row[]][] = [
+    ["a command that looks mistyped (#87)", nearMissRows],
     ["label", labelRows],
     ["/approve", approveRows],
     ["/changes", changesRows],
@@ -2875,6 +3127,43 @@ describe("decide", () => {
     expect(decision.action).toBe("reply");
     expect(JSON.stringify(decision)).not.toContain("SECRET");
     expect(decision.reason).not.toMatch(/krispy:/);
+  });
+
+  it("a mistyped command's reply is the same fixed words whatever was typed, and nothing of the comment is in the decision (#87)", () => {
+    const decide87 = (body: string): Decision => decide(retryEvent(), typed(body), planLedger, config);
+    const first = decide87("/approve.");
+    const second = decide87("/approve. SECRET-TEXT-42 krispy:plan id=p12-1 and more");
+    expect(first.action).toBe("reply");
+    expect(second).toEqual(first);
+    expect(JSON.stringify(second)).not.toMatch(/SECRET|more|krispy:/);
+    expect(decide87("/aprove").reason).toBe(first.reason);
+  });
+
+  it("every mistyped command gets a different reply that names its accepted form and says to post a new comment (#87)", () => {
+    const bodies = ["/approve.", "/changes.", "/answer.", "/stop.", "/retry."];
+    const reasons = bodies.map((body) => decide(retryEvent(), typed(body), planLedger, config).reason);
+    expect(new Set(reasons).size).toBe(bodies.length);
+    for (const [index, reason] of reasons.entries()) {
+      expect(reason).toContain(`\`${bodies[index]?.slice(0, -1)}\``);
+      expect(reason).toContain("new comment");
+      expect(reason.startsWith("/")).toBe(false);
+    }
+  });
+
+  it("the /stop and /changes replies don't claim an edit is ignored, since an edited one still counts (#87)", () => {
+    for (const body of ["/stop.", "/changes."]) {
+      const reason = decide(retryEvent(), typed(body), planLedger, config).reason;
+      expect(reason).not.toContain("isn't read");
+      expect(reason).toContain("rather than editing");
+    }
+    for (const body of ["/approve.", "/retry!", "/answer."]) {
+      expect(decide(retryEvent(), typed(body), planLedger, config).reason).toContain("An edit to a comment isn't read");
+    }
+  });
+
+  it("the sweep doesn't start anything for a ticket that holds a mistyped command (#87)", () => {
+    const sweep: Sweep = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-16T12:00:00Z") };
+    expect(decide(sweep, typed("/approve."), planLedger, config).action).toBe("ignore");
   });
 
   it("the /retry in an event's own text is never read: only the ticket's comment is (#63)", () => {
