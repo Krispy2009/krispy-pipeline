@@ -3,7 +3,19 @@ import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import { lastMarker, parseMarkers } from "./markers.js";
 import { isSafeBranchName } from "./runner.js";
-import { FAILURE_CODES, type Claim, type FailureCode, type History, type PrState, type RunCommand, type RunOutcome, type RunRecord, type TicketState } from "./state.js";
+import {
+  FAILURE_CODES,
+  type Claim,
+  type FailureCode,
+  type FollowUpRecord,
+  type History,
+  type PrState,
+  type ReviewerThread,
+  type RunCommand,
+  type RunOutcome,
+  type RunRecord,
+  type TicketState,
+} from "./state.js";
 
 /**
  * The launcher's brain (ADR 0008): given an event, the ticket's current state and the run ledger, choose the one next
@@ -17,7 +29,7 @@ import { FAILURE_CODES, type Claim, type FailureCode, type History, type PrState
  * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "remind" | "reply" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "followup" | "handback" | "remind" | "reply" | "ignore";
 
 export interface Decision {
   action: Action;
@@ -37,6 +49,13 @@ export interface Decision {
   sha?: string;
   /** `sync` (#66): the tip of the base branch it was decided for. With `sha` it is the pair that is never synced twice. */
   baseSha?: string;
+  /**
+   * `followup` (#85): the reviewer's threads that are still open and not yet moved to a ticket, and the ticket once it
+   * exists (absent when it hasn't been created, or a launcher died before it knew). The launcher reads the PR again and
+   * decides again before it writes anything.
+   */
+  threads?: ReviewerThread[];
+  followUpIssue?: number;
   /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
   triggerCommentId?: number;
   /**
@@ -525,7 +544,8 @@ function restartFix(
   if (halted !== undefined) return ignore(halted);
   const pr = state.pr;
   if (pr === undefined || !pr.open) return say("there is no open PR to fix");
-  if (latestVerdict(pr, runs, config)?.value !== "changes") {
+  // An approved head with the reviewer's threads still open is owed one fix too (#85); anything else needs `changes`.
+  if (latestVerdict(pr, runs, config)?.value !== "changes" && !extraFixAllowed(state, runs, config, pr)) {
     return say("the latest review of the current head doesn't ask for changes, so there is nothing to fix");
   }
   return { action: "fix", reason: `${by} restarts the fix`, pr: pr.number, sha: pr.headSha, ...base };
@@ -649,7 +669,9 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
         if (rounds >= config.limits.maxPrRounds) return drop(`${rounds} agent reviews are used (limit ${config.limits.maxPrRounds})`);
         return { action: "run", answerCommentIds };
       }
-      if (latestVerdict(pr, runs, config)?.value !== "changes") return drop("the latest review of the current head doesn't ask for changes");
+      if (latestVerdict(pr, runs, config)?.value !== "changes" && !extraFixAllowed(state, runs, config, pr)) {
+        return drop("the latest review of the current head doesn't ask for changes");
+      }
       if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha && run.outcome === "done")) {
         return drop("this head was already fixed");
       }
@@ -856,6 +878,14 @@ function onRunFinished(
   if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   // A `review` run doesn't ask questions, so it keeps the path below.
   if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs);
+  if (event.command === "fix" && event.outcome === "done" && state.pr?.open === true) {
+    // A `fix` of an approved head that pushed nothing (#85): the findings it left are the follow-up's. After a `changes`
+    // verdict, or a fix that pushed, the head or the verdict says nothing more and the next review is what follows.
+    if (latestVerdict(state.pr, runs, config)?.value === "approve") {
+      return conflictStep(state, runs, config, state.pr) ?? onVerdict(state, runs, config, { allowFix: true });
+    }
+    return ignore("this run doesn't lead to a next step");
+  }
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
   // A conflict comes before whatever the verdict leads to, as in `reviewHead` (#66).
   const conflict = state.pr === undefined ? undefined : conflictStep(state, runs, config, state.pr);
@@ -1170,15 +1200,151 @@ function onVerdict(
   }
   const gate = mergeGate(state, runs, config);
   if (gate.ok) return { action: "merge", reason: "every merge condition holds for the current head (ADR 0010)", ...target };
-  if (!gate.handback) return ignore(gate.reason);
+  // The reviewer's own open threads are worked or ticketed before anything else, but only on a PR that would merge without
+  // them: one that fails for another reason gets no fix and no ticket (#85).
+  const threads = reviewerThreadStep(state, runs, config, pr);
+  if (threads !== undefined) return threads;
+  // With the reviewer's threads open, say what else stops the merge, not only the threads: they will be dealt with once it holds.
+  const others = (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false }) : gate;
+  const shown = others.ok ? gate : others;
+  if (!shown.handback) return ignore(shown.reason);
   if (runs.some((run) => run.command === "handback" && run.headSha === pr.headSha)) {
-    return ignore(`${gate.reason}; this head was already handed back`);
+    return ignore(`${shown.reason}; this head was already handed back`);
   }
   return {
     action: "handback",
-    reason: `the PR is approved and its checks are green, but ${gate.reason}, so it won't be merged automatically`,
+    reason: `the PR is approved and its checks are green, but ${shown.reason}, so it won't be merged automatically`,
     ...target,
   };
+}
+
+// ---- Findings left open on an approval (#85) ----
+
+/**
+ * The open threads that belong to a verdict review in the ledger: the reviewer's own, and no one else's (ADR 0003). The
+ * author's ID alone can't tell them from a person's in BYO-token mode, so the review the thread starts in has to be one a
+ * launcher `review` run posted. `undefined` when the threads couldn't all be read, which never counts as "none".
+ */
+function reviewerThreads(pr: PrState, runs: readonly RunRecord[], config: DecideConfig): ReviewerThread[] | undefined {
+  if (pr.openThreads === undefined || pr.unresolvedThreads !== pr.openThreads.length) return undefined;
+  const reviews = new Set(trustedVerdicts(pr, runs, config).map((verdict) => verdict.reviewId));
+  const mine: ReviewerThread[] = [];
+  for (const thread of pr.openThreads) {
+    if (thread.reviewId === undefined || thread.commentId === undefined || thread.url === undefined) continue;
+    if (reviews.has(thread.reviewId)) mine.push({ id: thread.id, commentId: thread.commentId, url: thread.url });
+  }
+  return mine;
+}
+
+/** The latest `followup` record for a PR: "about to open" without `issue`, "opened" with it. */
+function latestFollowUp(runs: readonly RunRecord[], pr: number): FollowUpRecord | undefined {
+  return runs
+    .filter((run) => run.command === "followup" && run.followUp?.pr === pr)
+    .at(-1)?.followUp;
+}
+
+/**
+ * The extra `fix` an approval with open reviewer threads is owed (#85), once per PR: a `fix` recorded for any head a
+ * trusted verdict approved counts as it, whatever its outcome, so it is never started twice, and a replacement PR starts
+ * fresh. It needs a review left to check what it pushes.
+ */
+function extraFixesOf(pr: PrState, runs: readonly RunRecord[], config: DecideConfig): RunRecord[] {
+  const approved = new Set(trustedVerdicts(pr, runs, config).filter((verdict) => verdict.value === "approve").map((verdict) => verdict.sha));
+  return runs.filter((run) => run.command === "fix" && run.headSha !== undefined && approved.has(run.headSha));
+}
+
+/**
+ * Whether an approved head with open reviewer threads may still be fixed, for a resume or a /retry: only what lasts is
+ * checked (approved head, open reviewer threads, a review left, not stopped, no plan problem). The conflict state and the
+ * checks may be `unknown` or `pending` right after a restart, and they pass by themselves, so they don't drop the fix.
+ */
+function extraFixAllowed(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
+  if (latestVerdict(pr, runs, config)?.value !== "approve") return false;
+  if ((reviewerThreads(pr, runs, config) ?? []).length === 0) return false;
+  if (trustedVerdicts(pr, runs, config).length >= config.limits.maxPrRounds) return false;
+  return mergeGate(state, runs, config, { threads: false, lastingOnly: true }).ok;
+}
+
+/**
+ * What an approved, green PR is owed when the reviewer's own threads are still open: one `fix`, never more than one per
+ * PR, then, for what is still open (the fix pushed nothing, the next approval left some, or no review is left to check a
+ * fix), one follow-up ticket for the PR (`followup`). A person's thread is never in this list, so it is never worked,
+ * resolved or ticketed, and it still blocks the merge through the gate. `undefined` means this doesn't apply and the
+ * gate's own answer stands.
+ *
+ * Every other merge condition must hold first. A failure of the launcher's own (the ticket can't be created, a thread
+ * can't be resolved) is handed back once under its own marker, so it never hides another hand-back.
+ */
+function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  const mine = reviewerThreads(pr, runs, config);
+  if (mine === undefined || mine.length === 0) return undefined;
+  if (!mergeGate(state, runs, config, { threads: false }).ok) return undefined;
+  const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
+  const told = (marker: string): boolean => runs.some((run) => run.command === "handback" && run.failedRunId === marker);
+  const failed = `followup:${pr.number}`;
+
+  const record = latestFollowUp(runs, pr.number);
+  if (record !== undefined) {
+    const covered = mine.filter((thread) => record.threads.includes(thread.id));
+    if (covered.length > 0) {
+      if (told(failed)) return ignore("the follow-up ticket for this PR couldn't be finished and a person was told");
+      return {
+        action: "followup",
+        reason: record.issue === undefined ? "the follow-up ticket for the open findings is being opened" : `the open findings are moved to #${record.issue}`,
+        ...target,
+        threads: covered,
+        ...(record.issue === undefined ? {} : { followUpIssue: record.issue }),
+      };
+    }
+    // Open reviewer threads that the ticket doesn't hold: told once, because one ticket per PR is all this opens.
+    const marker = `followup-new:${pr.number}`;
+    if (told(marker)) return ignore("findings opened after the follow-up ticket were already handed back");
+    const where = record.issue === undefined ? "the follow-up ticket" : `follow-up ticket #${record.issue}`;
+    return {
+      action: "handback",
+      reason: `${mine.length} review thread${mine.length === 1 ? " was" : "s were"} opened after ${where} was made, so ${mine.length === 1 ? "it isn't" : "they aren't"} in it. One ticket is opened for each PR, so it won't be merged automatically`,
+      issue: state.issue,
+      pr: pr.number,
+      failedRunId: marker,
+    };
+  }
+
+  const extra = extraFixesOf(pr, runs, config);
+  if (extra.length === 0) {
+    if (trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
+      return { action: "fix", reason: "the PR is approved but the reviewer's threads are still open", ...target };
+    }
+  } else {
+    // Only an extra fix that ran on this head holds the ticket back. One that ended badly on an older head was told to a
+    // person already, and the new head was reviewed and approved since, so the one extra fix is spent and a ticket is owed.
+    const here = extra.filter((run) => run.headSha === pr.headSha).at(-1);
+    if (here !== undefined && here.outcome !== "done") {
+      // Its failure, question or stop was told to a person already, and a /retry starts it again.
+      return ignore("the extra fix of this PR didn't finish; it waits for a /retry, an /answer, or for the threads to be resolved");
+    }
+  }
+  return { action: "followup", reason: "the reviewer's threads are still open after the approval", ...target, threads: mine };
+}
+
+/**
+ * Whether the follow-up step still holds on the ticket as it is now (#85). The launcher calls it on a fresh read before it
+ * writes anything, and again after, as it does for the merge: the answer is `followup` while there is something to move,
+ * `merge` or `handback` once there isn't, and anything else means stop.
+ */
+export function checkFollowUp(repo: string, state: TicketState, history: History, config: DecideConfig): Decision {
+  return onVerdict(state, history.filter((run) => run.repo === repo && run.issue === state.issue), config, { allowFix: false });
+}
+
+/**
+ * The reviews a `fix` of an approved head is to work (#85): every verdict review a launcher `review` run posted, by ID. The
+ * run is told these and no one's say-so about who wrote a thread. Empty for a head that isn't approved.
+ */
+export function approvedReviewIds(state: TicketState, history: History, repo: string, config: DecideConfig): number[] {
+  const pr = state.pr;
+  if (pr === undefined) return [];
+  const runs = history.filter((run) => run.repo === repo && run.issue === state.issue);
+  if (latestVerdict(pr, runs, config)?.value !== "approve") return [];
+  return [...new Set(trustedVerdicts(pr, runs, config).map((verdict) => verdict.reviewId))];
 }
 
 // ---- The sweep (#65) ----
@@ -1409,7 +1575,11 @@ function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], c
   // `sync` or its hand-back, because a `/retry` of that review or fix would spend a run on a PR that can't merge.
   const conflict = conflictStep(state, runs, config, pr);
   if (conflict !== undefined) return conflict;
-  if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha) {
+  // An extra fix of an approved head (#85) that didn't finish stops waiting once the reviewer's threads are gone, so
+  // resolving them by hand lets the PR merge.
+  const settled =
+    stuck?.command === "fix" && latestVerdict(pr, runs, config)?.value === "approve" && reviewerThreads(pr, runs, config)?.length === 0;
+  if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha && !settled) {
     return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
   }
   if (!runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
@@ -1516,7 +1686,16 @@ export function checkMerge(repo: string, state: TicketState, history: History, c
   return mergeGate(state, history.filter((run) => run.repo === repo && run.issue === state.issue), config);
 }
 
-function mergeGate(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): MergeGate {
+/**
+ * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with.
+ * Nothing that merges uses it: `checkMerge` and the decision to merge always run the whole gate.
+ */
+function mergeGate(
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  options: { threads?: boolean; lastingOnly?: boolean } = {},
+): MergeGate {
   const wait = (reason: string): MergeGate => ({ ok: false, reason, handback: false });
   const back = (reason: string): MergeGate => ({ ok: false, reason, handback: true });
   const pr = state.pr;
@@ -1525,11 +1704,12 @@ function mergeGate(state: TicketState, runs: readonly RunRecord[], config: Decid
   const latest = latestVerdict(pr, runs, config);
   if (latest?.value !== "approve") return wait("the latest trusted verdict for the current head isn't an approval");
   // A conflicting PR can't merge, and GitHub doesn't run its checks. `unknown` waits for the next look, never merges (#66).
-  if (pr.conflict !== "none") {
+  // `lastingOnly` (a resume or a /retry of the extra fix, #85) skips this and the checks: `unknown` and `pending` pass by themselves.
+  if (options.lastingOnly !== true && pr.conflict !== "none") {
     return wait(pr.conflict === "conflicting" ? "approved, but the PR conflicts with its base branch" : "approved, but GitHub hasn't said whether the PR conflicts with its base branch");
   }
   // 2. The checks pass.
-  if (pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
+  if (options.lastingOnly !== true && pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
   // 5. Not stopped, and the trigger label is still on.
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return wait(halted);
@@ -1538,9 +1718,11 @@ function mergeGate(state: TicketState, runs: readonly RunRecord[], config: Decid
     return wait("this head was handed to the human for review before the launcher merged, so it stays with them");
   }
   // 3. No unresolved thread.
-  if (pr.unresolvedThreads === undefined) return back("its review threads couldn't all be read");
-  if (pr.unresolvedThreads > 0) {
-    return back(`${pr.unresolvedThreads} review thread${pr.unresolvedThreads === 1 ? " is" : "s are"} unresolved`);
+  if (options.threads !== false) {
+    if (pr.unresolvedThreads === undefined) return back("its review threads couldn't all be read");
+    if (pr.unresolvedThreads > 0) {
+      return back(`${pr.unresolvedThreads} review thread${pr.unresolvedThreads === 1 ? " is" : "s are"} unresolved`);
+    }
   }
   // 4. Within the review budget; an approve from the last allowed review counts.
   const rounds = trustedVerdicts(pr, runs, config).length;

@@ -145,7 +145,8 @@ export function computeStats(fullLedger: readonly RunRecord[], window: Window): 
   // A `remind` (#57) is a note about a plan the launcher didn't post, not part of the pipeline's work on a ticket: a
   // ticket planned and built by hand would otherwise count as a pipeline ticket, and the note could end a human wait.
   // A `reply` (#63) is the same kind of note: a refusal of a command, which must not end a human wait either.
-  const ledger = fullLedger.filter((run) => run.command !== "remind" && run.command !== "reply");
+  // A `followup` (#85) is the launcher's record of a ticket it opened, the same kind of note: it is no work on the ticket.
+  const ledger = fullLedger.filter((run) => run.command !== "remind" && run.command !== "reply" && run.command !== "followup");
   const from = window.from.getTime();
   const to = window.to.getTime();
   const inWindow = ledger.filter((run) => {

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkResume, decide, interruptedReason, runFinishedId, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -10,7 +10,7 @@ import {
   LauncherEvent,
   reactionEventId,
 } from "./events.js";
-import { FAILURE_CODES, type Claim, type CommentState, type FailureCode, type History, type PrState, type ReactionState, type ReviewState, type RunRecord, type TicketState } from "./state.js";
+import { FAILURE_CODES, type Claim, type CommentState, type FailureCode, type History, type OpenThread, type PrState, type ReactionState, type ReviewState, type RunRecord, type TicketState } from "./state.js";
 
 const REPO = "acme/widgets";
 const ISSUE = 12;
@@ -3733,6 +3733,291 @@ describe("a PR that conflicts with its base branch (#66)", () => {
     });
     it("no PR → drop", () => {
       expect(resume(claim(), ticket())).toMatchObject({ action: "drop" });
+    });
+  });
+});
+
+// ---- Findings left open on an approval (#85) ----
+
+describe("findings left open on an approval (#85)", () => {
+  const thread = (id: string, commentId: number, reviewId?: number): OpenThread => ({
+    id,
+    commentId,
+    url: `https://github.com/${REPO}/pull/${PR}#discussion_r${commentId}`,
+    ...(reviewId === undefined ? {} : { reviewId }),
+  });
+  /** The reviewer's: it starts in review 1, which a launcher review run posted. */
+  const A = thread("PRRT_a", 501, 1);
+  const B = thread("PRRT_b", 502, 1);
+  /** Not the reviewer's: review 777 isn't in the ledger, as a person's own review isn't. */
+  const PERSON = thread("PRRT_p", 601, 777);
+  /** Not in any review at all, as a standalone comment. */
+  const LOOSE = thread("PRRT_l", 602);
+
+  const withThreads = (threads: OpenThread[], over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState =>
+    approvedPr({ unresolvedThreads: threads.length, openThreads: threads, ...over }, ticketOver);
+  const act = (state: TicketState, history: History = reviewed(1), event: DecideEvent = finished(), cfg: DecideConfig = config): Decision =>
+    decide(event, state, history, cfg);
+  const fixOf = (outcome: RunRecord["outcome"] = "done", sha = SHA_A): RunRecord => run("fix", { headSha: sha, outcome });
+  const FIX = { action: "fix", issue: ISSUE, pr: PR, sha: SHA_A };
+  const marker = (name: string): string => `${name}:${PR}`;
+
+  describe("the one extra fix", () => {
+    it("an approved, green PR with the reviewer's threads open → fix", () => {
+      expect(act(withThreads([A, B]))).toMatchObject(FIX);
+    });
+    it("also when the checks finish after the review (checks-completed)", () => {
+      expect(act(withThreads([A]), reviewed(1), checksEvent(SHA_A))).toMatchObject(FIX);
+    });
+    it("also in byo-token mode, where the ledger is the proof of who wrote the review", () => {
+      expect(act(withThreads([A]), reviewed(1), finished(), byoToken)).toMatchObject(FIX);
+    });
+    it("also from the sweep", () => {
+      const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
+      expect(act(withThreads([A]), reviewed(1), sweepEvent)).toMatchObject(FIX);
+    });
+    it("never twice: a fix recorded for the approved head, however it ended, is the extra fix", () => {
+      for (const outcome of ["done", "failed", "question", "timeout", "cancelled"] as const) {
+        const history = [...reviewed(1), fixOf(outcome)];
+        expect(act(withThreads([A]), history).action, outcome).not.toBe("fix");
+      }
+    });
+    it("never twice on a later head: a fix of an earlier approved head already was the extra one", () => {
+      const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], {
+        headSha: SHA_B,
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 2 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_A), fixOf("done", SHA_A), reviewRun([2], SHA_B)];
+      expect(decide(finished(), state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
+    });
+    it.each(["failed", "timeout", "question", "cancelled"] as const)(
+      "an extra fix that ended %s on an earlier head doesn't hold back the ticket for a later approved head",
+      (outcome) => {
+        const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], {
+          headSha: SHA_B,
+          unresolvedThreads: 1,
+          openThreads: [{ ...A, reviewId: 2 }],
+        });
+        const history = [...builtLedger, reviewRun([1], SHA_A), fixOf(outcome, SHA_A), reviewRun([2], SHA_B)];
+        expect(decide(finished(), state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
+        const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
+        expect(decide(sweepEvent, state, history, config)).toMatchObject({ action: "followup", sha: SHA_B });
+      },
+    );
+    it("an extra fix that didn't finish on this head still waits", () => {
+      const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], {
+        headSha: SHA_B,
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 2 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_A), fixOf("done", SHA_A), reviewRun([2], SHA_B), fixOf("failed", SHA_B)];
+      expect(decide(finished(), state, history, config).action).toBe("ignore");
+    });
+    it("a fix after a `changes` verdict isn't the extra one", () => {
+      const state = withPr([review(1, "changes", SHA_B), review(2, "approve", SHA_A)], {
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 2 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_B), fixOf("done", SHA_B), reviewRun([2], SHA_A)];
+      expect(decide(finished(), state, history, config)).toMatchObject(FIX);
+    });
+    it("a fix that stopped, failed or asked something waits, and starts no ticket", () => {
+      expect(act(withThreads([A]), [...reviewed(1), fixOf("failed")])).toMatchObject({ action: "ignore" });
+    });
+    it("no review left to check a fix → no fix, straight to the ticket", () => {
+      const state = withPr([review(1, "changes", SHA_C), review(2, "changes", SHA_B), review(3, "approve", SHA_A)], {
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 3 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_C), reviewRun([2], SHA_B), reviewRun([3], SHA_A)];
+      expect(decide(finished(), state, history, config)).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }] });
+    });
+    it("the cap is the project's own: a project at 5 still has a review left after three", () => {
+      const state = withPr([review(1, "changes", SHA_C), review(2, "changes", SHA_B), review(3, "approve", SHA_A)], {
+        unresolvedThreads: 1,
+        openThreads: [{ ...A, reviewId: 3 }],
+      });
+      const history = [...builtLedger, reviewRun([1], SHA_C), reviewRun([2], SHA_B), reviewRun([3], SHA_A)];
+      const five: DecideConfig = { ...config, limits: { ...config.limits, maxPrRounds: 5 } };
+      expect(decide(finished(), state, history, five)).toMatchObject(FIX);
+    });
+    it("a fix that finished without pushing leads to the ticket", () => {
+      const history = [...reviewed(1), fixOf("done")];
+      expect(act(withThreads([A, B]), history, finished({ command: "fix" }))).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }, { id: "PRRT_b" }] });
+    });
+    it("a fix after a `changes` verdict still leads to nothing by itself", () => {
+      const state = withPr([review(1, "changes", SHA_A)]);
+      expect(decide(finished({ command: "fix" }), state, [...reviewed(1), fixOf("done")], config)).toMatchObject({ action: "ignore" });
+    });
+  });
+
+  describe("what holds it back", () => {
+    it.each(["pending", "failing", "unknown"] as const)("checks %s → no fix and no ticket", (checks) => {
+      expect(act(withThreads([A], { checks })).action).toBe("ignore");
+    });
+    it("a /stop after the approval → no fix", () => {
+      expect(act(withThreads([A], {}, withComments(comment(502, "/stop"))))).toMatchObject({ action: "ignore", reason: expect.stringContaining("/stop") });
+    });
+    it("the trigger label removed → no fix", () => {
+      expect(act(withThreads([A], {}, { labels: [] }))).toMatchObject({ action: "ignore", reason: expect.stringContaining("label") });
+    });
+    it("a conflict → no fix", () => {
+      expect(act(withThreads([A], { conflict: "conflicting" })).action).not.toBe("fix");
+    });
+    it("a plan problem (the issue was edited since the plan) → handed back as before, no fix", () => {
+      expect(act(withThreads([A], {}, { bodyHash: "fedcba987654" }))).toMatchObject({ action: "handback", reason: expect.stringContaining("edited after the plan") });
+    });
+    it("a refused merge of the head → nothing", () => {
+      expect(act(withThreads([A]), [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "failed" })]).action).toBe("ignore");
+    });
+    it("threads that couldn't be read → handed back as before, never worked", () => {
+      expect(act(approvedPr({ unresolvedThreads: undefined }))).toMatchObject({ action: "handback", reason: expect.stringContaining("couldn't all be read") });
+    });
+    it("a thread list that disagrees with the count → read as unknown, never worked", () => {
+      expect(act(approvedPr({ unresolvedThreads: 2, openThreads: [A] }))).toMatchObject({ action: "handback" });
+    });
+  });
+
+  describe("a person's thread is never touched (ADR 0003)", () => {
+    it.each([
+      ["a thread in a review no launcher run posted", [PERSON]],
+      ["a thread in no review at all", [LOOSE]],
+      ["both", [PERSON, LOOSE]],
+    ])("%s → handed back as before, no fix and no ticket", (_name, threads) => {
+      expect(act(withThreads(threads))).toMatchObject({ action: "handback", reason: expect.stringContaining("unresolved") });
+    });
+    it("a person's thread beside the reviewer's: only the reviewer's is worked", () => {
+      expect(act(withThreads([A, PERSON]))).toMatchObject(FIX);
+      const history = [...reviewed(1), fixOf("done")];
+      expect(act(withThreads([A, PERSON]), history, finished({ command: "fix" }))).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }] });
+    });
+    it("a verdict marker pasted into a review the ledger doesn't list doesn't make its threads the reviewer's", () => {
+      const forged = review(9, "approve", SHA_A);
+      const state = withPr([review(1, "approve", SHA_A), forged], { unresolvedThreads: 1, openThreads: [thread("PRRT_f", 701, 9)] });
+      expect(decide(finished(), state, reviewed(1), config)).toMatchObject({ action: "handback" });
+    });
+    it("a person's thread alone still blocks the merge once the reviewer's are moved", () => {
+      const opened: RunRecord = run("followup", { followUp: { pr: PR, threads: ["PRRT_a"], issue: 91 } });
+      // The reviewer's thread is resolved now; the person's is what is left.
+      expect(act(withThreads([PERSON]), [...reviewed(1), fixOf("done"), opened])).toMatchObject({ action: "handback", sha: SHA_A });
+    });
+    it("a review from the reviewer App's ID that the ledger doesn't list isn't trusted in app mode either", () => {
+      const state = withPr([review(1, "approve", SHA_A)], { unresolvedThreads: 1, openThreads: [thread("PRRT_g", 702, 1)] });
+      // No review run in the ledger: no verdict counts, so nothing is approved and nothing is worked.
+      expect(decide(finished(), state, builtLedger, config).action).toBe("ignore");
+    });
+  });
+
+  describe("the follow-up ticket", () => {
+    const pending = (threads: string[] = ["PRRT_a"]): RunRecord => run("followup", { followUp: { pr: PR, threads } });
+    const opened = (threads: string[] = ["PRRT_a"], issue = 91): RunRecord => run("followup", { followUp: { pr: PR, threads, issue } });
+    const used: History = [...reviewed(1), fixOf("done")];
+
+    it("after the extra fix, the open threads of the reviewer → one followup decision with them", () => {
+      expect(act(withThreads([A, B]), used)).toMatchObject({ action: "followup", issue: ISSUE, pr: PR, sha: SHA_A, threads: [{ id: "PRRT_a", commentId: 501 }, { id: "PRRT_b", commentId: 502 }] });
+    });
+    it("carries the link the tracker built, never text from the thread", () => {
+      const decision = act(withThreads([A]), used);
+      expect(decision.threads).toEqual([{ id: "PRRT_a", commentId: 501, url: `https://github.com/${REPO}/pull/${PR}#discussion_r501` }]);
+    });
+    it("a pending record (the launcher died before it knew) → followup again, with no ticket named", () => {
+      const decision = act(withThreads([A]), [...used, pending()]);
+      expect(decision).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }] });
+      expect(decision).not.toHaveProperty("followUpIssue");
+    });
+    it("an opened record → followup again for what is still open, naming the ticket", () => {
+      expect(act(withThreads([A, B]), [...used, opened(["PRRT_a", "PRRT_b"])])).toMatchObject({ action: "followup", followUpIssue: 91, threads: [{ id: "PRRT_a" }, { id: "PRRT_b" }] });
+      expect(act(withThreads([B]), [...used, opened(["PRRT_a", "PRRT_b"])])).toMatchObject({ followUpIssue: 91, threads: [{ id: "PRRT_b" }] });
+    });
+    it("every thread moved → the gate as it was: merge", () => {
+      expect(act(withThreads([]), [...used, opened()])).toMatchObject(mergeDecision);
+    });
+    it("a thread the ticket doesn't hold → handed back once, and no second ticket", () => {
+      const history = [...used, opened(["PRRT_a"])];
+      const decision = act(withThreads([B]), history);
+      expect(decision).toMatchObject({ action: "handback", pr: PR, failedRunId: marker("followup-new"), reason: expect.stringContaining("#91") });
+      const again = act(withThreads([B]), [...history, run("handback", { failedRunId: marker("followup-new") })]);
+      expect(again.action).toBe("ignore");
+    });
+    it("a ticket that failed and was handed back is never tried again", () => {
+      const history = [...used, pending(), run("handback", { failedRunId: marker("followup") })];
+      expect(act(withThreads([A]), history).action).toBe("ignore");
+      expect(act(withThreads([A]), [...used, opened(), run("handback", { failedRunId: marker("followup") })]).action).toBe("ignore");
+    });
+    it("that hand-back doesn't hide another one for the same head", () => {
+      const history = [...used, opened(), run("handback", { failedRunId: marker("followup") })];
+      expect(act(withThreads([A], {}, { bodyHash: "fedcba987654" }), history)).toMatchObject({ action: "handback", reason: expect.stringContaining("edited after the plan") });
+    });
+    it("another PR's record, or another ticket's, doesn't count", () => {
+      const other = run("followup", { followUp: { pr: PR + 1, threads: ["PRRT_a"], issue: 91 } });
+      expect(act(withThreads([A]), [...used, other])).toMatchObject({ action: "followup" });
+      expect(act(withThreads([A]), [...used, other])).not.toHaveProperty("followUpIssue");
+    });
+    it("a /stop or a removed label stops it", () => {
+      expect(act(withThreads([A], {}, withComments(comment(502, "/stop"))), used).action).toBe("ignore");
+      expect(act(withThreads([A], {}, { labels: [] }), used).action).toBe("ignore");
+    });
+    it("checkFollowUp answers the same on a fresh read", () => {
+      expect(checkFollowUp(REPO, withThreads([A]), used, config)).toMatchObject({ action: "followup" });
+      expect(checkFollowUp(REPO, withThreads([]), [...used, opened()], config)).toMatchObject({ action: "merge" });
+    });
+  });
+
+  describe("a restart, a /retry and a sweep", () => {
+    const retrying = withThreads([A], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+    it("/retry after a failed extra fix → the fix again", () => {
+      expect(decide(retryEvent(), retrying, [...reviewed(1), fixOf("failed")], config)).toMatchObject({ action: "fix", pr: PR, sha: SHA_A, retryCommentId: RETRY });
+    });
+    it("/retry once the threads are gone → a reply, nothing to fix", () => {
+      const state = withThreads([], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(retryEvent(), state, [...reviewed(1), fixOf("failed")], config)).toMatchObject({ action: "reply" });
+    });
+    it("a person's thread alone gives /retry nothing to fix", () => {
+      const state = withThreads([PERSON], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(retryEvent(), state, [...reviewed(1), fixOf("failed")], config)).toMatchObject({ action: "reply" });
+    });
+    const claim: Claim = {
+      runId: "run-1",
+      key: `${REPO}:${ISSUE}:fix:${SHA_A}:`,
+      repo: REPO,
+      issue: ISSUE,
+      command: "fix",
+      state: "running",
+      attempt: 1,
+      machine: "box",
+      queuedAt: "2026-12-16T10:00:00.000Z",
+      pr: PR,
+      headSha: SHA_A,
+    };
+    it("a fix claimed before a crash runs again while the threads are open", () => {
+      expect(checkResume(claim, withThreads([A]), reviewed(1), config)).toMatchObject({ action: "run" });
+    });
+    it.each([
+      ["a conflict state GitHub hasn't worked out yet", { conflict: "unknown" }],
+      ["checks that are still pending", { checks: "pending" }],
+    ] as const)("a fix cut off by a restart still runs again with %s", (_name, over) => {
+      const history = [...reviewed(1), fixOf("cancelled")];
+      expect(checkResume(claim, withThreads([A], over), reviewed(1), config)).toMatchObject({ action: "run" });
+      expect(checkResume(claim, withThreads([A], over), history, config)).toMatchObject({ action: "run" });
+    });
+    it.each([
+      ["a conflict state GitHub hasn't worked out yet", { conflict: "unknown" }],
+      ["checks that are still pending", { checks: "pending" }],
+    ] as const)("/retry of a failed extra fix still starts it with %s", (_name, over) => {
+      const state = withThreads([A], over, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(retryEvent(), state, [...reviewed(1), fixOf("failed")], config)).toMatchObject({ action: "fix", retryCommentId: RETRY });
+    });
+    it("and is dropped once there is nothing left for it", () => {
+      expect(checkResume(claim, withThreads([]), reviewed(1), config)).toMatchObject({ action: "drop" });
+      expect(checkResume(claim, withThreads([A]), [...reviewed(1), fixOf("done")], config)).toMatchObject({ action: "drop" });
+    });
+    it("the sweep stops waiting on an extra fix that never finished once the reviewer's threads are gone, so the PR merges", () => {
+      const failed = run("fix", { headSha: SHA_A, outcome: "failed" });
+      const history = [...reviewed(1), failed, run("handback", { commentIds: [800], failedRunId: runFinishedId(failed) })];
+      const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
+      expect(decide(sweepEvent, withThreads([A]), history, config).action).toBe("ignore");
+      expect(decide(sweepEvent, withThreads([]), history, config)).toMatchObject(mergeDecision);
     });
   });
 });

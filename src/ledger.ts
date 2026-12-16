@@ -32,7 +32,8 @@ const runRecordSchema = z.strictObject({
   issue: id,
   // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
   // `sync` (#66). An older launcher refuses a ledger that holds a `sync` record or a `baseSha` (the file schema is strict).
-  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply"]),
+  // `followup` (#85): an older launcher refuses a ledger that holds one, as for `sync`.
+  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),
@@ -54,6 +55,14 @@ const runRecordSchema = z.strictObject({
   failureCode: z.enum(FAILURE_CODES).optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   mergeCommitSha: sha.optional(),
+  // #85: the ticket opened for the findings an approved PR left open. Thread IDs are GitHub node IDs.
+  followUp: z
+    .strictObject({
+      pr: id,
+      threads: z.array(z.string().regex(/^PRRT_[A-Za-z0-9_-]{1,100}$/)).min(1).max(200),
+      issue: id.optional(),
+    })
+    .optional(),
   costUsd: z.number().finite().nonnegative().optional(),
   numTurns: z.number().int().nonnegative().optional(),
   tokens: z

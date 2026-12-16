@@ -464,6 +464,45 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("findings left open on an approval (#85)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const reviewer = (): string => read("claude/agents/pr-reviewer.md");
+    const cap = projectSchema.parse({ id: "w", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1], workdir: "/tmp/w" }).limits.maxPrRounds;
+
+    it("says the review cap everywhere the way the default has it", () => {
+      const text = ["claude/agents/pr-reviewer.md", "claude/commands/review-pr.md", "claude/commands/fix-review.md"].map(read).join("\n");
+      const numbers = [...text.matchAll(/\b(\d+) or more\b|\bof (\d+)\b|\b(\d+) agent reviews?\b|\bcount is (\d+)|number (\d+), it's the/g)]
+        .map((m) => Number(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]))
+        .filter((n) => !Number.isNaN(n));
+      expect(numbers.length).toBeGreaterThanOrEqual(5);
+      for (const n of numbers) expect(n, "a review count in claude/").toBe(cap);
+      expect(reviewer()).toContain(`review <1–${cap}> of ${cap}`);
+      expect(read("claude/commands/review-pr.md")).toContain(`out of ${cap}`);
+    });
+
+    it("has the reviewer resolve only the threads on its resolve list, and leave non-blocking ones open", () => {
+      const text = reviewer();
+      expect(text).toMatch(/resolve each thread on the resolve list from step 4, and no other/);
+      expect(text).not.toMatch(/\*\*`approve` only:\*\*/);
+      expect(text).toMatch(/A still-open `\[non-blocking\]` thread stays open/);
+    });
+
+    it("has the reviewer thread every promised follow-up that has no issue link, and skip a thread the launcher moved", () => {
+      const text = reviewer();
+      expect(text).toContain("Follow-ups the PR promises");
+      expect(text).toMatch(/that has no issue link, open one `\[non-blocking\]` thread/);
+      expect(text).toContain("`🎫 Moved to #`");
+    });
+
+    it("has the fixer work only the reviews it is given, and leave an out-of-scope non-blocking finding open", () => {
+      const text = read("claude/commands/fix-review.md");
+      expect(text).toContain("`reviews=<id>,<id>`");
+      expect(text).toMatch(/Work \*\*only\*\* the unresolved threads whose first comment's `pullRequestReview.databaseId` is one of those IDs/);
+      expect(text).toContain("⏭️ Left open: <reason>");
+      expect(text).toMatch(/The ask-first rule for a `\[blocking\]` finding doesn't change/);
+    });
+  });
+
   describe("Read this first (ADR 0004)", () => {
     const read = (file: string): string => readFileSync(join(root, file), "utf8");
     const WRITERS = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/agents/pr-reviewer.md"];

@@ -71,5 +71,5 @@ mergeMethod: merge         # merge | squash | rebase: how the launcher merges an
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
 limits:
   maxPlanRounds: 3
-  maxPrRounds: 3
+  maxPrRounds: 5
   runMinutes: 60

@@ -51,8 +51,12 @@ describe("projectSchema", () => {
       planApproval: "human",
       mergeMethod: "merge",
       triggerLabel: "agent:build",
-      limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
+      limits: { maxPlanRounds: 3, maxPrRounds: 5, runMinutes: 60 },
     });
+  });
+
+  it("keeps a project's own maxPrRounds: 3 until it is edited (#85)", () => {
+    expect(projectSchema.parse({ ...base, limits: { maxPrRounds: 3 } }).limits.maxPrRounds).toBe(3);
   });
 
   it.each([["squash"], ["merge"], ["rebase"]])("accepts the merge method %s", (mergeMethod) => {
@@ -66,7 +70,7 @@ describe("projectSchema", () => {
   it("fills in missing limits individually", () => {
     expect(projectSchema.parse({ ...base, limits: { runMinutes: 5 } }).limits).toEqual({
       maxPlanRounds: 3,
-      maxPrRounds: 3,
+      maxPrRounds: 5,
       runMinutes: 5,
     });
   });
@@ -160,7 +164,7 @@ describe("projectSchema", () => {
       planApproval: "human",
       mergeMethod: "merge",
       checks: ["pnpm typecheck", "pnpm lint", "pnpm test"],
-      limits: { maxPlanRounds: 3, maxPrRounds: 3, runMinutes: 60 },
+      limits: { maxPlanRounds: 3, maxPrRounds: 5, runMinutes: 60 },
     });
     expect(project?.setup).toHaveLength(3);
   });

@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The 3-review cap from [0009](0009-review-budget.md) stands. Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved.
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved.
 
 ## Context
 
@@ -18,7 +18,7 @@ Two facts about GitHub shape the answer:
   1. the latest trusted verdict for that head is `approve` (trust is by numeric ID and the run ledger, 0003 and its 2026-11-29 amendment);
   2. every required check passes on that head;
   3. no review thread is unresolved;
-  4. no more than 3 agent reviews have been used on the PR (0009), and an `approve` from the third counts. A PR that needs a fourth goes back to a human, as before;
+  4. no more than the cap of agent reviews (`maxPrRounds`, 5 by default) have been used on the PR (0009), and an `approve` from the last counts. A PR that needs one more goes back to a human, as before;
   5. the ticket has not been stopped (see below) and its trigger label is still on it;
   6. the plan the build followed was posted by a launcher `pickup` run and approved by an allowlisted numeric ID (a `/approve` comment that still stands, or a 👍 the ledger recorded, see the amendment below), and the issue body has not been edited since (a new plan and a new approval are needed first).
 - **The merge is pinned to the approved head.** It names the head SHA, so a push that lands between the check and the merge makes GitHub refuse it instead of merging code nobody reviewed.
@@ -41,6 +41,18 @@ Two facts about GitHub shape the answer:
 - The ticket body is the main place a bad instruction can get in: anyone who can edit it, or start a run, is effectively writing code that merges. That is why the allowlist, the plan approval and the "edited since approval" rule matter more than before.
 - The no-merge limit stops being something a token enforces. The ruleset covers direct pushes, force-pushes, deletion and merges without a PR and green checks, and an admin token (the human's, in BYO-token mode) can still change the ruleset itself. An agent merging or marking a PR ready, closing issues, changing repo settings and changing the ruleset all rest on the allowlist and the deny list, as they did.
 - Revoking this means a new ADR that supersedes it.
+
+## Amendment, 2026-12-16 (#85): condition 3 and the reviewer's open threads
+
+Condition 3 still means what it said, and a person's open thread still stops the merge. What changes is what the launcher does when the only open threads are the reviewer's own, on an approved, green PR whose other conditions hold. A thread is the reviewer's only if its first comment belongs to a verdict review the ledger trusts (0003); in BYO-token mode the author's ID can't tell it from a person's.
+
+- **One extra `fix` run per PR**, given the IDs of the approved reviews to work. A push from it gets a follow-up review as usual.
+- **Then one follow-up ticket** for the reviewer threads still open. It has no trigger label, so nothing starts by itself. It links the PR and every thread, and carries an Acceptance list. The launcher writes it in fixed words and copies no finding text, because finding text is untrusted.
+- **Each thread gets a reply linking the ticket and is resolved**, and the PR then merges through the unchanged gate. If a person's thread is still open, the PR waits for them, as before.
+- **A restart or a repeated event opens no second ticket.** The ledger holds a record before the ticket is opened and another after, and the ticket carries a marker the launcher can search for, under its own user ID.
+- **If the ticket can't be created or a thread can't be resolved, the PR isn't merged** and one hand-back says so. `/stop` and a removed label stop the extra fix and the ticket.
+- **New writes by the launcher:** creating an issue, replying in a review thread, and resolving a thread. These are the launcher's, never a run's. The agent deny list is unchanged: a `pickup`, `build` or `fix` run still can't resolve a thread or open an issue.
+- Rolling back to a launcher from before #85 fails on a ledger with a `followup` record, because the ledger is strict.
 
 ## Amendment, 2026-12-08: condition 6 and a 👍 approval
 

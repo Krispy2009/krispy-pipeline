@@ -3,9 +3,21 @@ import { hostname } from "node:os";
 import { requeue, type ActiveStore } from "./active.js";
 import { parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
-import { checkMerge, commentById, decide, runFinishedId, type DecideEvent, type Decision, type RunFinished, type Sweep } from "./decide.js";
+import {
+  approvedReviewIds,
+  checkFollowUp,
+  checkMerge,
+  commentById,
+  decide,
+  runFinishedId,
+  type DecideEvent,
+  type Decision,
+  type RunFinished,
+  type Sweep,
+} from "./decide.js";
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
+import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
 import { createQueue } from "./queue.js";
@@ -20,7 +32,7 @@ import {
   type RunRequest,
   type RunResult,
 } from "./runner.js";
-import type { Claim, FailureCode, RunRecord, TicketState } from "./state.js";
+import type { Claim, FailureCode, FollowUpRecord, RunRecord, TicketState } from "./state.js";
 import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
 
 /**
@@ -88,6 +100,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }));
   // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
   const merging = new Set<string>();
+  // Follow-up tickets in progress, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
+  const ticketing = new Set<string>();
   // Tickets (repo:issue) with a `pickup` queued or running. Its own plan comment can be polled before its ledger record
   // is written, so a plan comment seen meanwhile is held here and decided again once the record is in (#57).
   const picking = new Set<string>();
@@ -193,6 +207,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         return reply(project, decision, state);
       case "merge":
         return merge(project, decision);
+      case "followup":
+        return followUp(project, decision);
       case "pickup":
       case "build":
       case "review":
@@ -416,11 +432,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const resume = sessionToResume(history, repo, issue, command);
     // The IDs of the `/answer` comments to read, never their text (#63). A review reads none.
     const answers = command === "review" ? [] : (decision.answerCommentIds ?? []);
+    // A `fix` of an approved head is told which verdict reviews are the reviewer's, by ledger ID (#85).
+    const reviews = command === "fix" ? approvedReviewIds(state, history, repo, project) : [];
     const request: RunRequest = {
       project,
       ticket: issue,
       command,
       branch,
+      ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),
       ...(answers.length === 0 ? {} : { answerCommentIds: answers }),
@@ -797,6 +816,125 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       }
     } finally {
       merging.delete(key);
+    }
+  }
+
+  // ---- The follow-up ticket (#85) ----
+
+  /**
+   * The launcher's step for an approved PR whose reviewer threads are still open after the one extra fix (or with no review
+   * left to check one): one ticket for the PR, a reply with its link in each thread, and each thread resolved, then the
+   * merge gate as it was. Everything is read again before it writes anything, and decided again, so a `/stop`, a removed
+   * label or a push that came meanwhile starts nothing.
+   *
+   * Never two tickets. "About to open" is recorded before the ticket is made and "opened" after, and with only the first on
+   * record, or after an answer that was lost, the ticket is looked for (by its marker and the token's own user ID) and never
+   * created again. If it can't be made or found, or a thread can't be replied to or resolved, a person is told once and the PR
+   * doesn't merge. Nothing from a finding is copied anywhere: the ticket is written from fixed words (ADR 0003).
+   */
+  async function followUp(project: Project, decision: Decision): Promise<void> {
+    const repo = project.repo.toLowerCase();
+    const { issue, pr, sha } = decision;
+    if (issue === undefined || pr === undefined || sha === undefined) throw new Error("a follow-up decision needs an issue, a PR and a head");
+    const key = `${repo}:${pr}`;
+    if (ticketing.has(key)) {
+      log.info("a follow-up ticket for this PR is already in progress", { mark: "ignore", repo, issue, pr });
+      return;
+    }
+    ticketing.add(key);
+    try {
+      const state = await tracker.read(repo, issue);
+      if (state.pr?.number !== pr || state.pr.headSha !== sha) {
+        log.info("not opening a follow-up ticket: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
+        return;
+      }
+      const history = await ledger.load();
+      const again = checkFollowUp(repo, state, history, project);
+      if (again.action !== "followup" || again.threads === undefined) {
+        log.info(`not opening a follow-up ticket: ${again.reason}`, { mark: "ignore", repo, issue, pr });
+        return;
+      }
+      const threads = again.threads;
+      const told = async (reason: string): Promise<void> => {
+        log.warn(`the follow-up ticket couldn't be finished; handing the PR back: ${reason}`, { mark: "handback", repo, issue, pr });
+        await handback(project, { action: "handback", reason, issue, pr, failedRunId: `followup:${pr}` }, state);
+      };
+      const write = (followUp: FollowUpRecord): RunRecord => ({
+        repo,
+        issue,
+        command: "followup",
+        outcome: "done",
+        commentIds: [],
+        startedAt: iso(),
+        finishedAt: iso(),
+        followUp,
+      });
+
+      // A lookup that throws (GitHub unreachable) can't say whether the ticket exists, so it is handed back at once, not
+      // retried: a later round would find "about to open" on record and look again, and with the sweep off nothing would.
+      const lookupFailed =
+        "the launcher couldn't look for the follow-up ticket for the open review findings, so it can't tell whether one was made. Check whether the PR already has one, then settle the open threads yourself";
+      const find = async (): Promise<{ found: number | undefined } | undefined> => {
+        try {
+          return { found: await tracker.findOpenedIssue(repo, pr) };
+        } catch (error) {
+          log.error("couldn't look for the follow-up ticket", { repo, issue, pr, error });
+          return undefined;
+        }
+      };
+
+      let ticket = again.followUpIssue;
+      if (ticket === undefined) {
+        const recorded = history.some((run) => run.command === "followup" && run.repo === repo && run.issue === issue && run.followUp?.pr === pr);
+        let looked: { found: number | undefined } | undefined;
+        if (recorded) {
+          // A launcher died, or an answer was lost, between "about to open" and "opened": it may exist.
+          looked = await find();
+          if (looked === undefined) {
+            await told(lookupFailed);
+            return;
+          }
+          ticket = looked.found;
+        } else {
+          await ledger.append(write({ pr, threads: threads.map((thread) => thread.id) }));
+          try {
+            ticket = await tracker.openIssue(repo, followUpTitle(pr), followUpBody(repo, pr, threads));
+          } catch (error) {
+            log.warn("couldn't be sure the follow-up ticket was created; looking for it", { repo, issue, pr, error });
+            looked = await find();
+            if (looked === undefined) {
+              await told(lookupFailed);
+              return;
+            }
+            ticket = looked.found;
+          }
+        }
+        if (ticket === undefined) {
+          await told("the ticket for the open review findings couldn't be created, and none was found. Nothing was opened twice, so look at the open threads and settle them yourself");
+          return;
+        }
+        await ledger.append(write({ pr, threads: threads.map((thread) => thread.id), issue: ticket }));
+        log.info(`follow-up ticket #${ticket} opened for the open review findings`, { mark: "followup", repo, issue, pr });
+      }
+
+      for (const thread of threads) {
+        try {
+          await tracker.replyToThread(repo, pr, thread.commentId, threadReply(ticket));
+          await tracker.resolveThread(repo, thread.id);
+        } catch (error) {
+          log.error("couldn't move a review thread to the follow-up ticket", { repo, issue, pr, error });
+          await told(`a review thread couldn't be moved to the follow-up ticket #${ticket}, so the PR isn't merged automatically`);
+          return;
+        }
+      }
+
+      // The gate as it was: the PR merges now, or a person's own thread is what is left, and that is told once.
+      const fresh = await tracker.read(repo, issue);
+      const next = checkFollowUp(repo, fresh, await ledger.load(), project);
+      log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, pr });
+      if (next.action === "merge" || next.action === "handback") await act(project, next, fresh);
+    } finally {
+      ticketing.delete(key);
     }
   }
 

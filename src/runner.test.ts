@@ -198,6 +198,27 @@ describe("promptFor", () => {
     expect(() => promptFor({ command, ticket: 12 })).toThrow(/PR number/);
   });
 
+  describe("reviews to work (#85)", () => {
+    it("a fix gets reviews=<ids> right after the PR number, before saved work and answers", () => {
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewIds: [6001, 6002] })).toBe("/fix-review 32 reviews=6001,6002");
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewIds: [6001], answerCommentIds: [501] }, "restored")).toBe(
+        "/fix-review 32 reviews=6001 saved=restored answers=501",
+      );
+    });
+
+    it("no reviews leaves the prompt as it was", () => {
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewIds: [] })).toBe("/fix-review 32");
+    });
+
+    it.each(["pickup", "build", "review", "sync"] as const)("refuses to give %s a review to work", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, reviewIds: [6001] })).toThrow(/reviews to work/);
+    });
+
+    it.each([[[0]], [[-3]], [[1.5]], [["6001; rm -rf"]]])("refuses %j, so no text reaches a prompt", (ids) => {
+      expect(() => promptFor({ command: "fix", ticket: 12, pr: 32, reviewIds: ids as unknown as number[] })).toThrow(/isn't an ID/);
+    });
+  });
+
   describe("answers (#63)", () => {
     it.each([
       [{ command: "pickup", ticket: 12, answerCommentIds: [501] }, "/pickup 12 answers=501"],

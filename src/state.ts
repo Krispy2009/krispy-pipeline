@@ -42,6 +42,29 @@ export interface ReviewState {
  */
 export type ConflictState = "none" | "conflicting" | "unknown";
 
+/**
+ * An unresolved review thread, with who it belongs to (#85). `reviewId` is the review its first comment is part of, as
+ * GitHub says, and is what `decide()` matches against the ledger's verdict reviews: the author's ID alone can't tell a
+ * person's thread from the reviewer's in BYO-token mode. A thread whose first comment or review can't be read has neither,
+ * so it counts as a person's and is never worked, resolved or ticketed.
+ */
+export interface OpenThread {
+  /** GitHub's node ID, what a resolve call names. */
+  id: string;
+  /** The first comment's ID, which a reply goes to. */
+  commentId?: number;
+  reviewId?: number;
+  /** A link the launcher built from the repo, the PR number and the comment ID: never from any text. */
+  url?: string;
+}
+
+/** A thread the launcher may work: one that belongs to a verdict review in the ledger. */
+export interface ReviewerThread {
+  id: string;
+  commentId: number;
+  url: string;
+}
+
 export interface PrState {
   number: number;
   open: boolean;
@@ -64,6 +87,8 @@ export interface PrState {
    * (ADR 0010 condition 3).
    */
   unresolvedThreads: number | undefined;
+  /** The unresolved threads themselves (#85). Present exactly when `unresolvedThreads` is, and as many as it counts. */
+  openThreads?: OpenThread[];
   /**
    * The PR's conversation comments, oldest first (#63): where a `/retry` or `/answer` typed on the PR is read from. Kept
    * apart from `TicketState.comments`, because the plan, `/approve` and `/stop` rules depend on that list being the
@@ -98,8 +123,21 @@ export interface TicketState {
  *
  * `sync` (#66) merges the default branch into a PR whose head conflicts with it. It is a Claude run like `fix`, on the PR's
  * head branch, and it always leads to a new review.
+ *
+ * `followup` (#85) is the launcher's own record of the one ticket it opens for the review findings an approved PR still
+ * has open. A record without `followUp.issue` says "about to open", written before the ticket is created; one with it says
+ * "opened". It is its own command so no check that looks for a hand-back or a run ever sees it.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "ready" | "remind" | "reply";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "ready" | "remind" | "reply" | "followup";
+
+/** What a `followup` record holds (#85). */
+export interface FollowUpRecord {
+  pr: number;
+  /** The node IDs of the threads the ticket covers. */
+  threads: string[];
+  /** The ticket, once it exists. */
+  issue?: number;
+}
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
 /**
@@ -204,6 +242,8 @@ export interface RunRecord {
   bodyHash?: string;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
+  /** On a `followup` (#85). An older launcher refuses a ledger that holds one (the file schema is strict). */
+  followUp?: FollowUpRecord;
   /**
    * What Claude Code reported at the end of the run (#39). Each is absent when the run reported nothing valid for it
    * (a run that was stopped, timed out or crashed has none): absent means unknown, never zero or free.
