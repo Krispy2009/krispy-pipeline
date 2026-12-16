@@ -4270,6 +4270,19 @@ describe("the last silent dead ends (#81)", () => {
     });
   });
 
+  describe("a review that posted its approval and then timed out", () => {
+    const timedOut = [...builtLedger, reviewRun([1], SHA_A, { outcome: "timeout" })];
+    it("a merge-gate hand-back after it is a gate hand-back: a second checks-completed is ignored", () => {
+      const history = [...timedOut, run("handback", { headSha: SHA_A })];
+      expect(decide(finished(), approvedPr({ unresolvedThreads: 1 }), history, config).action).toBe("ignore");
+    });
+    it("it doesn't hide the reviews running out on a later head", () => {
+      const used = [...timedOut, run("handback", { headSha: SHA_A }), reviewRun([2], SHA_B), reviewRun([3], SHA_C)];
+      const state = withPr([review(1, "approve", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) });
+      expect(decide(headEvent("d".repeat(40)), state, used, config)).toMatchObject({ action: "handback", failedRunId: "reviews-used" });
+    });
+  });
+
   describe("the words", () => {
     it("are fixed, and copy nothing from the review, the branch or the thread", () => {
       const hostile = `PLANTED ${"x".repeat(20)} {{secret}}`;

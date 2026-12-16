@@ -1194,9 +1194,11 @@ type HandbackKind = "cap" | "unrecorded" | "gate" | "other";
 
 /**
  * What a recorded `handback` was about (#81), so one kind never stands in for another. A record with a `failedRunId` says
- * it itself. One from before that (a PR hand-back with only a `headSha`) is told apart by the `review` runs of its head
- * recorded before it: none that ended `done` → the reviews ran out; only ones that recorded no review ID → no recorded
- * review; otherwise the merge gate. A plan-round hand-back has no head and is `other`.
+ * it itself. One without it (from before, and a merge-gate hand-back, which `onVerdict` still records with only a
+ * `headSha`) is told apart by the `review` runs of its head recorded before it. A run counts if it ended `done` or
+ * recorded a review ID, because a review can post its approval and then time out or crash. None counted → the reviews
+ * ran out; only ones that recorded no review ID → no recorded review; otherwise the merge gate. A plan-round hand-back
+ * has no head and is `other`.
  */
 function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKind {
   if (record.command !== "handback") return "other";
@@ -1207,7 +1209,7 @@ function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKi
   if (record.headSha === undefined) return "other";
   const before = runs
     .slice(0, Math.max(runs.indexOf(record), 0))
-    .filter((run) => run.command === "review" && run.outcome === "done" && run.headSha === record.headSha);
+    .filter((run) => run.command === "review" && (run.outcome === "done" || run.commentIds.length > 0) && run.headSha === record.headSha);
   if (before.length === 0) return "cap";
   return before.every((run) => run.commentIds.length === 0) ? "unrecorded" : "gate";
 }
