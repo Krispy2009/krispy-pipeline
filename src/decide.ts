@@ -17,7 +17,7 @@ import { FAILURE_CODES, type Claim, type FailureCode, type History, type PrState
  * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "merge" | "handback" | "remind" | "reply" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "remind" | "reply" | "ignore";
 
 export interface Decision {
   action: Action;
@@ -30,11 +30,13 @@ export interface Decision {
   /** `build`: the plan the approval names. */
   planId?: string;
   /**
-   * `review`, `fix`, `merge` and a PR `handback`: the PR and the head the step is for. `merge` pins this head. A `reply`
-   * to a command typed on the PR: the PR, which is where the reply goes.
+   * `review`, `fix`, `sync`, `merge` and a PR `handback`: the PR and the head the step is for. `merge` pins this head. A
+   * `reply` to a command typed on the PR: the PR, which is where the reply goes.
    */
   pr?: number;
   sha?: string;
+  /** `sync` (#66): the tip of the base branch it was decided for. With `sha` it is the pair that is never synced twice. */
+  baseSha?: string;
   /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
   triggerCommentId?: number;
   /**
@@ -305,7 +307,7 @@ export function commentById(state: TicketState, id: number): Comment | undefined
 type Restart = { name: "retry" } | { name: "answer"; hasText: boolean };
 
 /** The steps `/retry` can start again: the ones a `Runner` carries out. */
-const RESTARTABLE: ReadonlySet<RunCommand> = new Set(["pickup", "build", "review", "fix"]);
+const RESTARTABLE: ReadonlySet<RunCommand> = new Set(["pickup", "build", "review", "fix", "sync"]);
 const RETRYABLE_OUTCOMES: ReadonlySet<RunOutcome> = new Set(["failed", "timeout", "question", "cancelled"]);
 
 const NO_QUESTION = "there is no open question: the latest run on this ticket didn't stop to ask anything";
@@ -370,6 +372,8 @@ function onRestart(
       return restartReview(base, by, say, state, runs, config);
     case "fix":
       return restartFix(base, by, say, state, runs, config);
+    case "sync":
+      return restartSync(base, by, say, state, runs, config);
     default:
       return ignore("this run doesn't lead to a next step");
   }
@@ -527,6 +531,34 @@ function restartFix(
   return { action: "fix", reason: `${by} restarts the fix`, pr: pr.number, sha: pr.headSha, ...base };
 }
 
+/**
+ * A person's `/retry` or `/answer` for a `sync` (#66). It skips the one check that stops a repeated event from starting a
+ * second `sync` for the same head and base branch, like `restartFix`, and keeps every other: the ticket isn't stopped, the
+ * PR is open and still conflicts (read now, so a conflict someone has fixed meanwhile starts nothing), and an agent review
+ * is left to check the result.
+ */
+function restartSync(
+  base: RestartBase,
+  by: string,
+  say: Say,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): Decision {
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  const pr = state.pr;
+  if (pr === undefined || !pr.open) return say("there is no open PR to fix a conflict on");
+  if (pr.conflict === "none") return say("the PR doesn't conflict with its base branch any more, so there is nothing to fix");
+  if (pr.conflict === "unknown" || pr.baseSha === undefined) {
+    return say("GitHub hasn't said yet whether the PR conflicts with its base branch, so try again in a few minutes");
+  }
+  const rounds = trustedVerdicts(pr, runs, config).length;
+  const max = config.limits.maxPrRounds;
+  if (rounds >= max) return say(`${rounds} agent reviews are used (limit ${max}), so this PR stays with you`);
+  return { action: "sync", reason: `${by} restarts the conflict fix`, pr: pr.number, sha: pr.headSha, baseSha: pr.baseSha, ...base };
+}
+
 // ---- Resuming a claim after an interruption (#64) ----
 
 /** What to do with a claim the launcher found left behind. `run` carries what changed since it was decided. */
@@ -621,6 +653,19 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
       if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha && run.outcome === "done")) {
         return drop("this head was already fixed");
       }
+      return { action: "run", answerCommentIds };
+    }
+    case "sync": {
+      const pr = state.pr;
+      if (pr === undefined || !pr.open) return drop("there is no open PR");
+      if (pr.number !== claim.pr) return drop("the open PR isn't the one this step was decided for");
+      if (pr.headSha !== claim.headSha) return drop("the PR head moved since this step was decided");
+      const halted = haltReason(state, runs, config);
+      if (halted !== undefined) return drop(halted);
+      // `unknown` still runs: after downtime GitHub often hasn't worked the answer out yet, and the merge itself is the test.
+      if (pr.conflict === "none") return drop("the PR no longer conflicts with its base branch");
+      const rounds = trustedVerdicts(pr, runs, config).length;
+      if (rounds >= config.limits.maxPrRounds) return drop(`${rounds} agent reviews are used (limit ${config.limits.maxPrRounds})`);
       return { action: "run", answerCommentIds };
     }
   }
@@ -776,6 +821,9 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
   if (!pr.open) return ignore("the PR is closed");
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
+  // A conflicting PR is owed its `sync` before anything else: no review, fix or merge can finish on it (#66).
+  const conflict = conflictStep(state, runs, config, pr);
+  if (conflict !== undefined) return conflict;
   // The head in `state` wins: a late event for an older commit still means "look at the PR as it is now".
   if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
     return ignore("the current head was already reviewed");
@@ -809,7 +857,9 @@ function onRunFinished(
   // A `review` run doesn't ask questions, so it keeps the path below.
   if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs);
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
-  return unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
+  // A conflict comes before whatever the verdict leads to, as in `reviewHead` (#66).
+  const conflict = state.pr === undefined ? undefined : conflictStep(state, runs, config, state.pr);
+  return conflict ?? unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
 }
 
 /**
@@ -820,7 +870,7 @@ function restartHint(command: RunCommand): string | undefined {
   return STEP_NAME[command] === undefined ? undefined : "comment `/retry` on this ticket or its PR";
 }
 
-const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: "build", review: "review", fix: "fix" };
+const STEP_NAME: Partial<Record<RunCommand, string>> = { pickup: "plan", build: "build", review: "review", fix: "fix", sync: "conflict fix" };
 
 /** `YYYY-MM-DD HH:MM UTC` from an ISO time the launcher wrote, or `undefined` when it isn't one. */
 function utcTime(iso: string | undefined): string | undefined {
@@ -1003,7 +1053,7 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
     return ignore("this failed run was already handed back");
   }
-  const onPr = (event.command === "review" || event.command === "fix") && state.pr?.open === true;
+  const onPr = (event.command === "review" || event.command === "fix" || event.command === "sync") && state.pr?.open === true;
   const where = {
     issue: state.issue,
     failedRunId: event.id,
@@ -1027,7 +1077,7 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
     };
   }
   // The PR's branch is a value from GitHub: it is used only for the step that works on it, and only if it is a safe name.
-  const head = event.command === "fix" ? state.pr?.headRef : undefined;
+  const head = event.command === "fix" || event.command === "sync" ? state.pr?.headRef : undefined;
   const branch = head !== undefined && isSafeBranchName(head) ? head : undefined;
   return {
     action: "handback",
@@ -1342,13 +1392,23 @@ function sweepLabel(event: Sweep, state: TicketState, runs: readonly RunRecord[]
 
 /**
  * The open PR's head: its review, and then what its verdict leads to (`fix`, `merge`, or the hand-back when something has
- * to be settled by a person), each through the function the event for it goes through. After a `review` or `fix` that
- * didn't end `done` for this head nothing starts: that waits for a person's `/retry` or a new push. Checks that stay
+ * to be settled by a person), each through the function the event for it goes through. A conflict comes first (#66), even
+ * after a `review` or `fix` that didn't finish; otherwise, after one that didn't end `done` for this head nothing
+ * starts: that waits for a person's `/retry` or a new push. Checks that stay
  * `pending` or `unknown` on an approved PR for more than `STUCK_CHECKS_MS` are told to a person once.
  */
 function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig, stuck: RunRecord | undefined): Decision {
   const pr = state.pr;
   if (pr === undefined || !pr.open) return ignore("there's no open PR");
+  // A `sync` that didn't finish waits for a person, unless the base branch has moved since: that is a new pair (#66). One that
+  // stopped to ask waits for its answer however far the base branch moves.
+  if (stuck?.command === "sync" && stuck.headSha === pr.headSha && (stuck.outcome === "question" || stuck.baseSha === pr.baseSha)) {
+    return ignore("the latest conflict fix of this head didn't finish; it waits for a /retry, an /answer or a new push");
+  }
+  // Before the check below, as the plan has it (#66): a conflicting PR whose last review or fix didn't finish still gets its
+  // `sync` or its hand-back, because a `/retry` of that review or fix would spend a run on a PR that can't merge.
+  const conflict = conflictStep(state, runs, config, pr);
+  if (conflict !== undefined) return conflict;
   if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha) {
     return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
   }
@@ -1358,6 +1418,67 @@ function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], c
   const next = unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
   if (next.action !== "ignore") return next;
   return stuckChecks(event, state, runs, config) ?? next;
+}
+
+/**
+ * What a PR whose head conflicts with its base branch is owed (#66): a `sync`, which merges the default branch into the PR
+ * branch, before any review, fix or merge, because none of them can finish on a conflicting PR. `undefined` when the PR
+ * isn't `conflicting` (an `unknown` conflict starts nothing and is looked at again next time). For a conflicting PR it
+ * always answers, `ignore` included, so the steps after it don't run on a PR that can't merge.
+ *
+ * - The ticket must not be stopped, and a `fix` or `sync` of this head that stopped to ask something waits for its answer.
+ * - With every agent review used there is no review left to check a merge, so the PR is handed back, once per PR (ADR 0009).
+ * - One head and base-branch tip get one automatic `sync`, whatever its outcome: a failed or cut-off one is said once, and only
+ *   a person's `/retry` starts it again. A base branch that has moved is a new pair. If a `sync` ended `done` and the same
+ *   head still conflicts, it pushed nothing, so a person is told once.
+ *
+ * The new head the push makes gets a review before any merge: the approval of the old head is tied to its SHA.
+ */
+function conflictStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  if (!pr.open || pr.conflict !== "conflicting") return undefined;
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  const latest = runs.filter((run) => RESTARTABLE.has(run.command)).at(-1);
+  if (latest?.outcome === "question" && (latest.command === "fix" || latest.command === "sync") && latest.headSha === pr.headSha) {
+    return ignore("a question about this PR is waiting for your answer, so its conflict isn't fixed until you answer");
+  }
+  const told = (marker: string): boolean => runs.some((run) => run.command === "handback" && run.failedRunId === marker);
+  const rounds = trustedVerdicts(pr, runs, config).length;
+  const max = config.limits.maxPrRounds;
+  if (rounds >= max) {
+    // No `sha`: the hand-back about the reviews running out looks for one, and this one must not stand in for it.
+    const marker = `conflict:${pr.number}`;
+    if (told(marker)) return ignore("the PR was already handed back with a conflict and no agent reviews left");
+    return {
+      action: "handback",
+      reason: `the PR conflicts with its base branch and ${rounds} agent reviews are used (limit ${max}), so no review is left to check a fix; it goes to the human (ADR 0009)`,
+      issue: state.issue,
+      pr: pr.number,
+      failedRunId: marker,
+    };
+  }
+  if (pr.baseSha === undefined) return ignore("the base branch's tip couldn't be read, so a conflict fix can't be recorded");
+  const tried = runs.filter((run) => run.command === "sync" && run.headSha === pr.headSha && run.baseSha === pr.baseSha);
+  if (tried.length > 0) {
+    if (!tried.some((run) => run.outcome === "done")) return ignore("a conflict fix of this head and base branch was already tried");
+    const marker = `conflict-left:${pr.number}:${pr.headSha}:${pr.baseSha}`;
+    if (told(marker)) return ignore("the conflict fix pushed nothing and a person was already told");
+    return {
+      action: "handback",
+      reason: "the conflict fix finished, but the PR still conflicts with its base branch",
+      issue: state.issue,
+      pr: pr.number,
+      failedRunId: marker,
+    };
+  }
+  return {
+    action: "sync",
+    reason: "the PR conflicts with its base branch",
+    issue: state.issue,
+    pr: pr.number,
+    sha: pr.headSha,
+    baseSha: pr.baseSha,
+  };
 }
 
 function stuckChecks(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
@@ -1403,6 +1524,10 @@ function mergeGate(state: TicketState, runs: readonly RunRecord[], config: Decid
   // 1. The latest trusted verdict for this head approves.
   const latest = latestVerdict(pr, runs, config);
   if (latest?.value !== "approve") return wait("the latest trusted verdict for the current head isn't an approval");
+  // A conflicting PR can't merge, and GitHub doesn't run its checks. `unknown` waits for the next look, never merges (#66).
+  if (pr.conflict !== "none") {
+    return wait(pr.conflict === "conflicting" ? "approved, but the PR conflicts with its base branch" : "approved, but GitHub hasn't said whether the PR conflicts with its base branch");
+  }
   // 2. The checks pass.
   if (pr.checks !== "green") return wait(`approved, but the checks are ${pr.checks}`);
   // 5. Not stopped, and the trigger label is still on.

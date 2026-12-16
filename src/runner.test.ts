@@ -8,6 +8,7 @@ import {
   KEEPS_EDITS,
   promptFor,
   RunOutcomeSchema,
+  RUNNER_COMMANDS,
   RUNS_SETUP,
   RunResult,
   sessionToResume,
@@ -123,13 +124,31 @@ describe("why a run failed (#74)", () => {
 
 describe("RUNS_SETUP (#76)", () => {
   it("runs setup before the steps that write code, and not before planning or review", () => {
-    expect(RUNS_SETUP).toEqual({ pickup: false, build: true, review: false, fix: true });
+    expect(RUNS_SETUP).toEqual({ pickup: false, build: true, review: false, fix: true, sync: true });
   });
 });
 
 describe("KEEPS_EDITS (#77)", () => {
   it("keeps the edits of the steps that write code, and of no other", () => {
-    expect(KEEPS_EDITS).toEqual({ pickup: false, build: true, review: false, fix: true });
+    // A `sync` (#66) keeps none: a patch taken in the middle of a merge isn't the merge.
+    expect(KEEPS_EDITS).toEqual({ pickup: false, build: true, review: false, fix: true, sync: false });
+  });
+});
+
+describe("the conflict fix's prompt (#66)", () => {
+  it("is /sync-pr with the PR number, and the answers as the last word", () => {
+    expect(promptFor({ command: "sync", ticket: 12, pr: 32 })).toBe("/sync-pr 32");
+    expect(promptFor({ command: "sync", ticket: 12, pr: 32, answerCommentIds: [501, 502] })).toBe("/sync-pr 32 answers=501,502");
+  });
+
+  it("needs a PR number, and is never given saved edits", () => {
+    expect(() => promptFor({ command: "sync", ticket: 12 })).toThrow(/needs a PR number/);
+    expect(() => promptFor({ command: "sync", ticket: 12, pr: 32 }, "restored")).toThrow(/has no saved work/);
+  });
+
+  it("is one of the steps a runner carries out, and resumes no session", () => {
+    expect(RUNNER_COMMANDS).toContain("sync");
+    expect(sessionToResume([], "acme/widgets", 12, "sync")).toBeUndefined();
   });
 });
 

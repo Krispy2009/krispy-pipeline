@@ -26,7 +26,8 @@ import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from
 const HOUR_MS = 3_600_000;
 const OUTCOMES: readonly RunOutcome[] = ["done", "question", "failed", "timeout", "cancelled"];
 const CLAUDE_COMMANDS: ReadonlySet<string> = new Set(RUNNER_COMMANDS);
-const LOOP_COMMANDS: ReadonlySet<string> = new Set(["review", "fix"]);
+// A `sync` (#66) is loop time like a `fix`: it is work a conflict made, and it always leads to another review.
+const LOOP_COMMANDS: ReadonlySet<string> = new Set(["review", "fix", "sync"]);
 
 export interface Window {
   from: Date;
@@ -40,7 +41,7 @@ export interface Metrics {
   reviewRounds: { tickets: number; mean: number | null; max: number | null; distribution: Record<string, number> };
   /** Among tickets with a `review` run, the share with no `fix` run after their first `review`. */
   firstPassYield: { reviewed: number; clean: number; rate: number | null };
-  /** Time in `review` and `fix` runs ÷ time in all Claude runs, over runs with both timestamps. */
+  /** Time in `review`, `fix` and `sync` runs ÷ time in all Claude runs, over runs with both timestamps. */
   loopTax: { rate: number | null; loopHours: number; totalHours: number; perTicket: TicketLoopTax[] };
   /** Tickets with a human-touch run ÷ tickets. */
   humanTouch: { touched: number; tickets: number; rate: number | null };

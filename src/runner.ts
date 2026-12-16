@@ -12,8 +12,8 @@ import { FAILURE_CODES, type FailureCode, type History, type ProcessRef, type Ru
  * limits wherever it runs: it can't merge, mark a PR ready, close an issue or push to the default branch (rule 4).
  */
 
-/** The steps a runner can carry out. `decide()` calls them pickup, build, review and fix. */
-export const RUNNER_COMMANDS = ["pickup", "build", "review", "fix"] as const;
+/** The steps a runner can carry out. `decide()` calls them pickup, build, review, fix and sync (#66). */
+export const RUNNER_COMMANDS = ["pickup", "build", "review", "fix", "sync"] as const;
 export type RunnerCommand = (typeof RUNNER_COMMANDS)[number];
 
 /**
@@ -26,18 +26,22 @@ export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
   build: true,
   review: false,
   fix: true,
+  sync: true,
 };
 
 /**
  * Which steps keep their uncommitted edits when they stop to ask a question (#77). The steps that write code do: a restarted
- * `build` or `fix` finds them again. `pickup` writes only its plan, and a `review` must start fresh. A `Record`, so a step
- * added later doesn't compile until someone decides.
+ * `build` or `fix` finds them again. `pickup` writes only its plan, and a `review` must start fresh. A `sync` keeps none (#66):
+ * a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it
+ * would push that work as the PR's own. A restarted `sync` merges again from the start. A `Record`, so a step added later
+ * doesn't compile until someone decides.
  */
 export const KEEPS_EDITS: Readonly<Record<RunnerCommand, boolean>> = {
   pickup: false,
   build: true,
   review: false,
   fix: true,
+  sync: false,
 };
 
 /**
@@ -55,9 +59,9 @@ export interface RunRequest {
   /** The issue number. */
   ticket: number;
   command: RunnerCommand;
-  /** The PR number. Required for `review` and `fix`, which take a PR, not an issue. */
+  /** The PR number. Required for `review`, `fix` and `sync`, which take a PR, not an issue. */
   pr?: number;
-  /** `new` for `pickup` and `build`; the PR's head branch (`existing`) for `fix`. */
+  /** `new` for `pickup` and `build`; the PR's head branch (`existing`) for `fix` and `sync`. */
   branch: RunBranch;
   /** A Claude session to continue, found with `sessionToResume`. */
   resumeSessionId?: string;
@@ -191,6 +195,8 @@ export function promptFor(
       return `/review-pr ${requirePr(request)}`;
     case "fix":
       return `/fix-review ${requirePr(request)}${tail()}`;
+    case "sync":
+      return `/sync-pr ${requirePr(request)}${tail()}`;
   }
 }
 

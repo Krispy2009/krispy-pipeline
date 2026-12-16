@@ -1,6 +1,6 @@
 # 0009 — Three agent reviews per PR, follow-ups review only the new diff
 
-**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap.
+**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all 3 reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution.
 
 ## Context
 

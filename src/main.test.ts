@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { LauncherEvent } from "./events.js";
 import { createLedger } from "./ledger.js";
 import { createLogger } from "./log.js";
-import { buildConcrete, main, SHUTDOWN_MS, type BuildContext, type MainDeps, type Parts } from "./main.js";
+import { buildConcrete, main, SHUTDOWN_MS, warnAboutSyncRule, type BuildContext, type MainDeps, type Parts } from "./main.js";
 import type { RunRecord } from "./state.js";
 import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
 
@@ -270,6 +270,40 @@ export function valueImports(text: string): string[] {
   }
   return found;
 }
+
+describe("the conflict-fix rule check at startup (#66)", () => {
+  const project = async (id: string, allowedTools?: string[]) =>
+    (await import("./config.js")).projectSchema.parse({
+      id,
+      repo: `acme/${id}`,
+      auth: "byo-token",
+      commandUserIds: [1001],
+      workdir: `/tmp/${id}`,
+      ...(allowedTools === undefined ? {} : { allowedTools }),
+    });
+  const logger = () => {
+    const warn = vi.fn();
+    return { warn, log: { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Parameters<typeof warnAboutSyncRule>[2] };
+  };
+  const local = { runner: "local" } as Parameters<typeof warnAboutSyncRule>[1];
+
+  it("warns once for a project without the merge rule, naming it and the line to add", async () => {
+    const { warn, log } = logger();
+    const ok = await project("ok", ["Bash(git merge --no-edit origin/*)"]);
+    const missing = await project("missing", ["Bash(git status:*)"]);
+    warnAboutSyncRule([ok, missing], local, log);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn.mock.calls[0]?.[0]).toContain("missing");
+    expect(warn.mock.calls[0]?.[0]).toContain("Bash(git merge --no-edit origin/*)");
+  });
+
+  it("accepts the broader merge rule too, and says nothing for another runner", async () => {
+    const { warn, log } = logger();
+    warnAboutSyncRule([await project("broad", ["Bash(git merge:*)"])], local, log);
+    warnAboutSyncRule([await project("none", ["Bash(git status:*)"])], { runner: "fake" } as unknown as Parameters<typeof warnAboutSyncRule>[1], log);
+    expect(warn).not.toHaveBeenCalled();
+  });
+});
 
 describe("concrete implementations", () => {
   it("valueImports tells value imports from type imports", () => {

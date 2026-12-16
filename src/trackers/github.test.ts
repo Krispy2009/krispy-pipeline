@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
-import { GitHubApiError, GitHubGraphQLError } from "../github/errors.js";
+import { GitHubApiError, GitHubGraphQLError, RateLimitedError } from "../github/errors.js";
 import type { LauncherEvent } from "../events.js";
 import { bodyHash } from "../events.js";
-import { FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, labeledEvent, SHA_A, SHA_B } from "../testing/fake-github.js";
+import { BASE_SHA, FAKE_MERGE_SHA, FakeGitHub, ghComment, ghIssue, ghPull, ghReaction, ghSuite, labeledEvent, SHA_A, SHA_B } from "../testing/fake-github.js";
 import { combineChecks, GitHubTracker } from "./github.js";
 
 const REPO = "acme/widgets";
@@ -140,9 +140,87 @@ describe("GitHubTracker.read", () => {
       headSha: SHA_A,
       headRef: "krispy/7-widgets",
       checks: "green",
+      conflict: "none",
       reviews: [{ id: 600, authorId: HUMAN, commitId: SHA_A, body: "ok" }],
       unresolvedThreads: 0,
       comments: [],
+    });
+  });
+
+  describe("whether the PR merges cleanly (#66)", () => {
+    const readPr = async (mergeable: unknown, mutate?: (repo: ReturnType<ReturnType<typeof setup>["github"]["repo"]>) => void) => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      const pull = ghPull(30, REPO, "krispy/7-widgets", SHA_A) as Record<string, unknown>;
+      if (mergeable === "missing") delete pull.mergeable;
+      else pull.mergeable = mergeable;
+      repo.pulls.push(pull);
+      mutate?.(repo);
+      return (await tracker.read(REPO, 7)).pr;
+    };
+
+    it("is none when GitHub says it merges, and reads no base branch", async () => {
+      const pr = await readPr(true);
+      expect(pr?.conflict).toBe("none");
+      expect(pr).not.toHaveProperty("baseSha");
+    });
+
+    it("is conflicting when GitHub says it doesn't, with the base branch's tip", async () => {
+      const pr = await readPr(false);
+      expect(pr?.conflict).toBe("conflicting");
+      expect(pr?.baseSha).toBe(BASE_SHA);
+    });
+
+    it.each([null, "missing"])("is unknown when GitHub says %s (not worked out yet)", async (value) => {
+      const pr = await readPr(value);
+      expect(pr?.conflict).toBe("unknown");
+      expect(pr).not.toHaveProperty("baseSha");
+    });
+
+    it("is unknown, not a failed read, when the base branch's tip can't be read", async () => {
+      const pr = await readPr(false, (repo) => {
+        delete repo.branches.main;
+      });
+      expect(pr?.conflict).toBe("unknown");
+      expect(pr).not.toHaveProperty("baseSha");
+    });
+
+    /** A tracker whose read of the single PR (`GET /pulls/30`, not the list) goes through `change`. */
+    const withSinglePr = (change: (path: string, answer: () => Promise<unknown>) => Promise<unknown>) => {
+      const { github, tracker } = setup();
+      github.repo(REPO).pulls.push({ ...(ghPull(30, REPO, "krispy/7-widgets", SHA_A) as Record<string, unknown>), mergeable: false });
+      const get = github.get.bind(github) as (path: string, schema: z.ZodType<unknown>) => Promise<unknown>;
+      github.get = (async (path: string, schema: z.ZodType<unknown>) =>
+        path === `/repos/${REPO}/pulls/30` ? change(path, () => get(path, schema)) : get(path, schema)) as typeof github.get;
+      return tracker;
+    };
+
+    it("is unknown, with no base branch tip, when the single-PR read fails", async () => {
+      const tracker = withSinglePr(async (path) => {
+        throw new GitHubApiError("HTTP 500", { method: "GET", path }, 500);
+      });
+      const pr = (await tracker.read(REPO, 7)).pr;
+      expect(pr?.conflict).toBe("unknown");
+      expect(pr).not.toHaveProperty("baseSha");
+    });
+
+    it("lets a rate limit on the single-PR read through, so the sweep can pause", async () => {
+      const resetAt = new Date("2026-12-04T11:00:00Z");
+      const tracker = withSinglePr(async (path) => {
+        throw new RateLimitedError({ method: "GET", path }, 403, resetAt);
+      });
+      await expect(tracker.read(REPO, 7)).rejects.toBeInstanceOf(RateLimitedError);
+    });
+
+    it("is unknown when the single-PR answer is for a different head than the listed one", async () => {
+      const tracker = withSinglePr(async (_path, answer) => {
+        const result = (await answer()) as { data: { head: { sha: string } } };
+        result.data.head.sha = SHA_B;
+        return result;
+      });
+      const pr = (await tracker.read(REPO, 7)).pr;
+      expect(pr?.conflict).toBe("unknown");
+      expect(pr).not.toHaveProperty("baseSha");
     });
   });
 

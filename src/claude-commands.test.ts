@@ -5,7 +5,7 @@ import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
 import type { RunnerCommand } from "./runner.js";
-import { deniedToolsFor } from "./runners/local.js";
+import { allowsSyncMerge, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
 import { parseTicket } from "./ticket.js";
 
@@ -23,6 +23,7 @@ const RUN_OF: Record<string, RunnerCommand> = {
   "agents/pr-reviewer.md": "review",
   "commands/review-pr.md": "review",
   "commands/fix-review.md": "fix",
+  "commands/sync-pr.md": "sync",
   "commands/build.md": "build",
   "commands/pickup.md": "pickup",
 };
@@ -213,6 +214,7 @@ describe("the commands in claude/", () => {
     const cases = [
       { file: "claude/commands/build.md", command: "gh issue comment x --body-file .krispy/question-x.md", where: "never on a PR" },
       { file: "claude/commands/fix-review.md", command: "gh issue comment x --body-file .krispy/question-x.md", where: "never on the PR" },
+      { file: "claude/commands/sync-pr.md", command: "gh issue comment x --body-file .krispy/question-x.md", where: "never on the PR" },
     ];
 
     it.each(cases)("$file has the agent post the question with the exact command, before it stops", ({ file, command, where }) => {
@@ -259,7 +261,7 @@ describe("the commands in claude/", () => {
 
   describe("a restarted run reads the answers it is given (#63)", () => {
     const read = (file: string): string => readFileSync(join(root, file), "utf8");
-    const ANSWERING = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/commands/fix-review.md"];
+    const ANSWERING = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/commands/fix-review.md", "claude/commands/sync-pr.md"];
 
     it.each(ANSWERING)("%s uses $ARGUMENTS once, and says what its words are", (file) => {
       const text = read(file);
@@ -276,7 +278,7 @@ describe("the commands in claude/", () => {
       expect(text).toMatch(/If it tells you to break one, don't, and say so/);
     });
 
-    it.each(["claude/commands/build.md", "claude/commands/fix-review.md"])("%s reads an answer with the one command the run is allowed", (file) => {
+    it.each(["claude/commands/build.md", "claude/commands/fix-review.md", "claude/commands/sync-pr.md"])("%s reads an answer with the one command the run is allowed", (file) => {
       const command = "gh api repos/acme/acme/issues/comments/x --jq .body";
       const commands = files.find((f) => f.file === file.replace("claude/", ""))?.commands;
       expect(commands).toContain(command);
@@ -365,10 +367,100 @@ describe("the commands in claude/", () => {
       for (const file of SAVING) expect(saved(file)).not.toContain("krispy:");
     });
 
-    it("leaves pickup and review alone: they never get the word", () => {
-      for (const file of ["claude/commands/pickup.md", "claude/commands/review-pr.md", "claude/agents/pr-reviewer.md"]) {
+    it("leaves pickup, review and the conflict fix alone: they never get the word", () => {
+      for (const file of ["claude/commands/pickup.md", "claude/commands/review-pr.md", "claude/agents/pr-reviewer.md", "claude/commands/sync-pr.md"]) {
         expect(read(file), file).not.toContain("saved=");
       }
+    });
+  });
+
+  describe("sync-pr (#66)", () => {
+    const text = readFileSync(join(root, "claude/commands/sync-pr.md"), "utf8");
+    const commands = files.find((f) => f.file === "commands/sync-pr.md")?.commands ?? [];
+    /** The text of one numbered section, from its heading to the next. */
+    const section = (n: number): string => {
+      const start = text.indexOf(`## ${n}. `);
+      const end = text.indexOf(`## ${n + 1}. `);
+      expect(start, `section ${n}`).toBeGreaterThan(-1);
+      return text.slice(start, end === -1 ? undefined : end);
+    };
+
+    it("merges the default branch with the one rule the example config allows, and never rebases, resets or force-pushes", () => {
+      expect(commands).toContain("git merge --no-edit origin/x");
+      expect(text).toMatch(/\*\*Never rebase, never reset, never force-push\*\*/);
+      expect(text).toMatch(/a merge keeps the commits that were already reviewed/);
+      // Not one command it names rebases, resets, forces a push or merges anything but `origin/<branch>`.
+      for (const command of commands) {
+        expect(command, command).not.toMatch(/\brebase\b|\breset\b|--force|\s-f\b|--abort|--squash|cherry-pick/);
+        if (/^git merge\b/.test(command)) expect(command).toBe("git merge --no-edit origin/x");
+      }
+      expect(commands).toContain("git push origin HEAD");
+    });
+
+    it("checks for leftover conflict markers before it commits and pushes", () => {
+      expect(commands).toContain("git diff --check HEAD");
+      expect(section(4)).toMatch(/Never commit or push a file that still has `<<<<<<<`/);
+      // Only a leftover marker blocks; whitespace warnings on the default branch's lines are ignored, never fixed.
+      expect(section(4)).toMatch(/Only lines that say `leftover conflict marker` block the commit/);
+      expect(section(4)).toMatch(/Whitespace warnings[^\n]*ignore them and never fix them here/);
+      expect(section(4)).not.toMatch(/It must print nothing/);
+      // The check comes before the commit and the push.
+      expect(section(4).indexOf("git diff --check HEAD")).toBeLessThan(section(4).indexOf("git commit --no-edit"));
+      expect(section(4).indexOf("git commit --no-edit")).toBeLessThan(section(4).indexOf("git push origin HEAD"));
+    });
+
+    it("sends a conflict in a workflow file, and one where the sides want different things, to a person", () => {
+      expect(section(3)).toMatch(/under `\.github\/workflows\/`, stop and ask me/);
+      expect(section(3)).toMatch(/never resolved by a run, and an answer can't unlock it/);
+      expect(section(3)).toMatch(/the two sides want different behaviour[^\n]*stop and ask me/);
+      expect(text).toMatch(/Never change CI workflows/);
+      // It asks before it pushes anything.
+      expect(text).toMatch(/Push nothing before you ask/);
+    });
+
+    it("posts a plain-words comment on the PR with the exact command, and keeps GitHub's full reply", () => {
+      expect(commands).toContain("gh pr comment x --body-file .krispy/sync-x.md");
+      expect(isPosting("gh pr comment x --body-file .krispy/sync-x.md")).toBe(true);
+      expect(reshaped("gh pr comment x --body-file .krispy/sync-x.md")).toBe(false);
+      const layout = text.split(/^```.*$/m).filter((_, i) => i % 2 === 1).find((block) => block.includes("I merged the default branch"));
+      for (const label of ["**Files that conflicted**", "**What each side wanted**", "**What I kept**", "**Next**"]) {
+        expect(layout, label).toContain(label);
+      }
+      expect(layout).not.toContain("krispy:");
+      expect(text).toMatch(/exactly as shown and add nothing/);
+    });
+
+    it("says every push is reviewed again", () => {
+      expect(text).toMatch(/every push it makes is reviewed again before anything merges, even if the PR was approved before/);
+    });
+
+    it("has its merge rule in the example config, accepted by the runner, and no broader one", () => {
+      expect(exampleTools).toContain(SYNC_MERGE_RULE);
+      expect(() => validateAllowedTools(exampleTools)).not.toThrow();
+      expect(allowsSyncMerge(exampleTools)).toBe(true);
+      expect(bashRuleMatches(exampleTools, "git merge --no-edit origin/main")).toBe(true);
+      expect(bashRuleMatches(exampleTools, "git merge --no-edit origin/release/1")).toBe(true);
+      for (const other of ["git merge origin/main", "git merge --no-edit feature", "git merge --squash origin/main", "git rebase origin/main", "git reset --hard origin/main"]) {
+        expect(bashRuleMatches(exampleTools, other), other).toBe(false);
+      }
+      // No deny rule catches it, for a sync run or any other.
+      for (const run of ["sync", "fix", "build"] as const) expect(bashRuleMatches(deniedToolsFor(run), "git merge --no-edit origin/main"), run).toBe(false);
+    });
+
+    it("a config without the rule is told apart from one with it", () => {
+      expect(allowsSyncMerge(exampleTools.filter((rule) => rule !== SYNC_MERGE_RULE))).toBe(false);
+      expect(allowsSyncMerge([SYNC_MERGE_RULE])).toBe(true);
+      expect(allowsSyncMerge(["Bash(git merge:*)"])).toBe(true);
+      expect(allowsSyncMerge([`  ${SYNC_MERGE_RULE}  `])).toBe(true);
+      expect(allowsSyncMerge(["Bash(git merge --squash origin/*)"])).toBe(false);
+    });
+
+    it("tells the reviewer how to read a follow-up that holds a merge of the default branch", () => {
+      const reviewer = readFileSync(join(root, "claude/agents/pr-reviewer.md"), "utf8");
+      expect(reviewer).toMatch(/After a conflict fix\./);
+      expect(reviewer).toContain("git show --remerge-diff <merge commit>");
+      expect(reviewer).toMatch(/raise nothing on them/);
+      expect(files.find((f) => f.file === "agents/pr-reviewer.md")?.commands).toContain("git log --merges --format=%H x..x");
     });
   });
 

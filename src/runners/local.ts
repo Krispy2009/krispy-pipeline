@@ -174,6 +174,21 @@ export function validateAllowedTools(tools: readonly string[]): void {
   }
 }
 
+/**
+ * The one rule a conflict fix (`sync`, #66) needs that the other steps don't: merging the default branch into the PR's
+ * branch. It names `--no-edit` and an `origin/` ref, so it allows no other merge. A project's `allowedTools` is private
+ * config outside this repo, so an existing one has to get this line by hand: `allowsSyncMerge` says whether it has.
+ */
+export const SYNC_MERGE_RULE = "Bash(git merge --no-edit origin/*)";
+
+/** True when `tools` lets a run merge `origin/<default>` into its branch: the rule above, or a broader `git merge` rule. */
+export function allowsSyncMerge(tools: readonly string[]): boolean {
+  return tools.some((rule) => {
+    const trimmed = rule.trim();
+    return trimmed === SYNC_MERGE_RULE || trimmed === "Bash(git merge:*)";
+  });
+}
+
 export interface LocalRunnerOptions {
   tokens: TokenProvider;
   /** The `claude` executable. Default `claude`. */
@@ -211,6 +226,10 @@ export class LocalRunner implements Runner {
     const { project } = request;
     this.#checkRequest(request);
     validateAllowedTools(project.allowedTools);
+    // The step can't work without the merge rule, and Claude Code would refuse the command partway through, so say so now.
+    if (request.command === "sync" && !allowsSyncMerge(project.allowedTools)) {
+      throw new RunnerConfigError(`allowedTools has no rule for merging the default branch: add ${SYNC_MERGE_RULE} to the project's config`);
+    }
     const now = this.#options.now ?? Date.now;
     const started = now();
     const baseEnv = this.#options.env ?? process.env;
@@ -414,12 +433,13 @@ export class LocalRunner implements Runner {
   #checkRequest(request: RunRequest): void {
     if (process.platform === "win32") throw new RunnerConfigError("LocalRunner needs process groups, which Windows doesn't have");
     if (!Number.isSafeInteger(request.ticket) || request.ticket <= 0) throw new RunnerConfigError("ticket must be a positive integer");
-    const needsPr = request.command === "review" || request.command === "fix";
+    const needsPr = request.command === "review" || request.command === "fix" || request.command === "sync";
     if (needsPr && (request.pr === undefined || !Number.isSafeInteger(request.pr) || request.pr <= 0)) {
       throw new RunnerConfigError(`${request.command} needs a PR number`);
     }
-    if (request.command === "fix" ? request.branch.kind !== "existing" : request.branch.kind !== "new") {
-      throw new RunnerConfigError(request.command === "fix" ? "fix works on the PR's existing head branch" : `${request.command} starts on a new branch`);
+    const onExisting = request.command === "fix" || request.command === "sync";
+    if (onExisting ? request.branch.kind !== "existing" : request.branch.kind !== "new") {
+      throw new RunnerConfigError(onExisting ? `${request.command} works on the PR's existing head branch` : `${request.command} starts on a new branch`);
     }
     if (request.resumeSessionId !== undefined && !SESSION_ID.test(request.resumeSessionId)) {
       throw new RunnerConfigError("resumeSessionId isn't a session ID");
@@ -552,6 +572,7 @@ function classify(
       return marker?.kind === "result" && marker.value === "pr" ? { outcome: "done", marker } : missing;
     case "review":
     case "fix":
+    case "sync":
       return { outcome: "done", marker };
   }
 }

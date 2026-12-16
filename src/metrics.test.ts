@@ -173,6 +173,13 @@ describe("loop tax", () => {
     expect(tax.rate).toBeCloseTo(50 / 90);
   });
 
+  it("counts a conflict fix as loop time (#66)", () => {
+    const tax = overall([run("build", 1, 0, 30), run("sync", 1, 30, 40, { baseSha: "d".repeat(40), costUsd: 1.5 })]).loopTax;
+    expect(tax.loopHours).toBeCloseTo(10 / 60);
+    expect(tax.totalHours).toBeCloseTo(40 / 60);
+    expect(overall([run("sync", 1, 0, 5, { costUsd: 1.5 })]).cost.totalUsd).toBeCloseTo(1.5);
+  });
+
   it("is also given per ticket, worst first", () => {
     const { perTicket } = overall(ledger).loopTax;
     expect(perTicket.map((t) => t.ticket)).toEqual(["acme/widgets#2", "acme/widgets#1", "acme/widgets#3"]);

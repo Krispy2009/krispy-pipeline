@@ -37,6 +37,10 @@ allowedTools:
   - Bash(git rev-parse:*)
   - Bash(git fetch origin:*)
   - Bash(git switch:*)
+  # Only for `/sync-pr`, the conflict fix (#66): merges the default branch into the PR's branch. `--no-edit` and an `origin/`
+  # ref are part of the rule, so it allows no other merge. A project config that predates this needs the line added by
+  # hand, and the launcher says at startup which project is missing it.
+  - Bash(git merge --no-edit origin/*)
   - Bash(git add:*)
   - Bash(git commit:*)
   - Bash(git push origin:*)
@@ -46,8 +50,8 @@ allowedTools:
   - Bash(pnpm lint)
   - Bash(pnpm test)
 # Run by the launcher, not by the agent, so they need no `allowedTools` rule. They run in order, in the run's fresh
-# worktree, before Claude starts, for `build` and `fix` runs only: `pickup` and `review` runs skip them, so a broken list
-# can't stop those. Each command is run with `/bin/sh -c`, with stdin closed, and with the launcher's environment minus
+# worktree, before Claude starts, for `build`, `fix` and `sync` runs only (a `sync` merges the default branch into a conflicting PR,
+# so it runs them too, migrations included): `pickup` and `review` runs skip them, so a broken list can't stop those. Each command is run with `/bin/sh -c`, with stdin closed, and with the launcher's environment minus
 # every GitHub token variable (GH_TOKEN, GITHUB_TOKEN, GH_HOST, ...), plus SLOT=1 for ${SLOT}. The launcher runs one job at
 # a time, so every ticket of a project shares slot 1 and its containers. They share the run's `limits.runMinutes` with
 # Claude. If one fails or times out, the run stops there: later commands and Claude never start, the log names the command

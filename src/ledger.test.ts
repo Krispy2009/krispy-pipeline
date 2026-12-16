@@ -38,6 +38,12 @@ describe("ledger", () => {
     expect(await createLedger(file).load()).toEqual([record()]);
   });
 
+  it("round-trips a sync record with the head and the base branch's tip it was tried for (#66)", async () => {
+    const sync = record({ command: "sync", outcome: "cancelled", headSha: "a".repeat(40), baseSha: "c".repeat(40) });
+    await createLedger(file).append(sync);
+    expect(await createLedger(file).load()).toEqual([sync]);
+  });
+
   it("keeps records in the order they were appended, even when appends overlap", async () => {
     const ledger = createLedger(file);
     await Promise.all([1, 2, 3, 4, 5].map((issue) => ledger.append(record({ issue }))));

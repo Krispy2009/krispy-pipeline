@@ -100,6 +100,7 @@ const request = (command: RunRequest["command"], setup: string[]): RunRequest =>
     case "review":
       return { ...base, command, pr: 32, branch: { kind: "new" } };
     case "fix":
+    case "sync":
       return { ...base, command, pr: 32, branch: { kind: "existing", name: "krispy/12-widgets" } };
   }
 };

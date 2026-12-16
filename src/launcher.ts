@@ -196,7 +196,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       case "pickup":
       case "build":
       case "review":
-      case "fix": {
+      case "fix":
+      case "sync": {
         const command = decision.action;
         const issue = decision.issue ?? state.issue;
         return schedule(project, newClaim(project, command, decision, state, issue), decision, state, false);
@@ -214,7 +215,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const seen = command === "pickup" ? state.comments.at(-1)?.id : undefined;
     return {
       runId: newId(),
-      key: [repo, issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? ""].join(":"),
+      // A `sync` is named by its head and the base branch's tip too, so the same pair is one job (#66). Other keys are as they were.
+      key: [repo, issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? "", ...(command === "sync" ? [decision.baseSha ?? ""] : [])].join(":"),
       repo,
       issue,
       command,
@@ -232,6 +234,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.planId === undefined ? {} : { planId: decision.planId }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+      ...(command !== "sync" || decision.baseSha === undefined ? {} : { baseSha: decision.baseSha }),
     };
   }
 
@@ -401,10 +404,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       throw error;
     }
     let branch: RunBranch = { kind: "new" };
-    if (command === "fix") {
+    if (command === "fix" || command === "sync") {
       const ref = state.pr?.headRef;
       if (ref === undefined) {
-        log.error("fix has no PR head branch to work on", { repo, issue });
+        log.error(`${command} has no PR head branch to work on`, { repo, issue });
         await release(claim, "a step that couldn't start");
         return;
       }
@@ -478,6 +481,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
+      ...(command !== "sync" || decision.baseSha === undefined ? {} : { baseSha: decision.baseSha }),
       ...(failureCode === undefined ? {} : { failureCode }),
       ...(writtenFrom === undefined ? {} : { bodyHash: writtenFrom }),
       // What the run reported about its cost, only when it reported it: absent means unknown, never zero (#39).

@@ -71,6 +71,7 @@ const prState = (over: Partial<PrState> = {}): PrState => ({
   headSha: SHA_A,
   headRef: HEAD_REF,
   checks: "green",
+  conflict: "none",
   reviews: [],
   unresolvedThreads: 0,
   ...over,
@@ -2948,6 +2949,93 @@ describe("interrupted work (#64)", () => {
         ["pickup", "cancelled"],
         ["pickup", "done"],
       ]);
+    });
+  });
+
+  describe("a conflict fix (#66)", () => {
+    const BASE = "c".repeat(40);
+    const conflicting = (over: Partial<PrState> = {}): TicketState => ticket({ pr: prState({ conflict: "conflicting", baseSha: BASE, ...over }) });
+    const syncs = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "sync");
+
+    /** A rig whose clock the test moves, so a sweep isn't held back by the quiet time after a run (#65). */
+    const clock = { ms: Date.parse("2026-12-10T12:00:00Z") };
+    const timed = (): Promise<Rig> => rig({ deps: { now: () => clock.ms } });
+    const later = (minutes: number): void => {
+      clock.ms += minutes * 60_000;
+    };
+
+    it("a sweep over a conflicting PR runs one sync on the PR's own branch, and the claim and the record hold both SHAs", async () => {
+      const r = await timed();
+      r.tracker.states.set(7, conflicting());
+      r.tracker.open.set(REPO, [7]);
+      let during: Claim | undefined;
+      r.runner.replies.set("sync", async () => {
+        during = r.active.claims[0];
+        return done;
+      });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => [q.command, q.branch, q.pr])).toEqual([["sync", { kind: "existing", name: HEAD_REF }, 30]]);
+      expect(during).toEqual(expect.objectContaining({ command: "sync", pr: 30, headSha: SHA_A, baseSha: BASE, key: `${REPO}:7:sync:${SHA_A}::${BASE}` }));
+      expect(syncs(r)).toEqual([expect.objectContaining({ outcome: "done", headSha: SHA_A, baseSha: BASE })]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it.each(["failed", "timeout", "done"] as const)("a second sweep on the same head and base branch tip starts no second sync after one that ended %s", async (outcome) => {
+      const r = await timed();
+      r.tracker.states.set(7, conflicting());
+      r.tracker.open.set(REPO, [7]);
+      r.runner.replies.set("sync", { outcome });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      later(60);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["sync"]);
+      expect(syncs(r)).toHaveLength(1);
+      // The same pair after a restart, from the ledger alone.
+      later(60);
+      const again = await boot(r, { now: () => clock.ms });
+      await again.launcher.sweep();
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["sync"]);
+    });
+
+    it("a base branch that has moved is a new pair, so it gets its own sync", async () => {
+      const r = await timed();
+      r.tracker.states.set(7, conflicting());
+      r.tracker.open.set(REPO, [7]);
+      r.runner.replies.set("sync", { outcome: "failed" });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      later(60);
+      r.tracker.states.set(7, conflicting({ baseSha: "d".repeat(40) }));
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(syncs(r).map((run) => run.baseSha)).toEqual([BASE, "d".repeat(40)]);
+    });
+
+    it("a sync cut off by a crash is recorded cancelled with its baseSha, and resumed once", async () => {
+      const r = await rig();
+      r.tracker.states.set(7, conflicting());
+      await crash(r, "sync", headEvent());
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "sync", state: "running", pr: 30, headSha: SHA_A, baseSha: BASE })]);
+      r.runner.replies.delete("sync");
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(syncs(r).map((run) => [run.outcome, run.headSha, run.baseSha])).toEqual([
+        ["cancelled", SHA_A, BASE],
+        ["done", SHA_A, BASE],
+      ]);
+      expect(r.runner.requests.map((q) => [q.command, q.branch])).toEqual([
+        ["sync", { kind: "existing", name: HEAD_REF }],
+        ["sync", { kind: "existing", name: HEAD_REF }],
+      ]);
+      expect(r.active.claims).toEqual([]);
+      // The same pair isn't tried a third time.
+      await again.sources[0]?.emit(headEvent());
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["sync", "sync"]);
     });
   });
 });

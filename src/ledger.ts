@@ -31,7 +31,8 @@ const runRecordSchema = z.strictObject({
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
   // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
-  command: z.enum(["pickup", "build", "review", "fix", "merge", "handback", "ready", "remind", "reply"]),
+  // `sync` (#66). An older launcher refuses a ledger that holds a `sync` record or a `baseSha` (the file schema is strict).
+  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),
@@ -46,6 +47,7 @@ const runRecordSchema = z.strictObject({
   sessionId: z.string().min(1).optional(),
   planId: z.string().min(1).optional(),
   headSha: sha.optional(),
+  baseSha: sha.optional(),
   failedRunId: z.string().min(1).optional(),
   // #74: why a run ended `failed`, from a closed list. An older launcher refuses a ledger that holds one (the file schema
   // is strict).
