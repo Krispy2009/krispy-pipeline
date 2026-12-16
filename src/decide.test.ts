@@ -3651,6 +3651,13 @@ describe("a PR that conflicts with its base branch (#66)", () => {
       const state = changes();
       expect(decide(finished(), state, reviewedHistory, config)).toMatchObject(syncDecision);
     });
+    it("after a sync's push the new head is reviewed first: the old approval merges nothing", () => {
+      const state = withPr([review(1, "approve", SHA_A)], { headSha: SHA_B, conflict: "none" });
+      const history = [...reviewedHistory, sync("done")];
+      expect(decide(headEvent(SHA_B), state, history, config)).toMatchObject({ action: "review", pr: PR, sha: SHA_B });
+      expect(decide(checksEvent(SHA_B), state, history, config).action).not.toBe("merge");
+      expect(decideSweep(state, history)).toMatchObject({ action: "review", sha: SHA_B });
+    });
     it("checks completing start nothing on a conflicting PR", () => {
       const decision = decide(checksEvent(SHA_A), approved(), reviewedHistory, config);
       expect(decision.action).not.toBe("sync");

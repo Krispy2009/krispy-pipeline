@@ -91,7 +91,7 @@ export function buildConcrete(context: BuildContext): Parts {
  * Say so once per project at startup, naming the project and the line, so it is found before a conflict is. The launcher
  * still starts: every other step works.
  */
-function warnAboutSyncRule(projects: readonly Project[], config: LauncherConfig, log: Logger): void {
+export function warnAboutSyncRule(projects: readonly Project[], config: LauncherConfig, log: Logger): void {
   if (config.runner !== "local") return;
   for (const project of projects) {
     if (allowsSyncMerge(project.allowedTools)) continue;
