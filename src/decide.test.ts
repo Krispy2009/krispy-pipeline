@@ -2894,6 +2894,58 @@ const nearMissRows: Row[] = [
     history: planLedger,
     expected: { action: "build", planId: PLAN1, triggerCommentId: 700 },
   },
+  // An answered mistyped command that is edited into a real one: `/approve` is never started by it, but `/stop` and
+  // `/changes` are read from every comment's current body, so they still count.
+  {
+    name: "an answered /stop. edited into /stop still stops the ticket: a later /approve builds nothing",
+    event: commentEvent(700),
+    state: planned([comment(600, "/stop"), comment(700, "/approve")]),
+    history: [...planLedger, run("reply", { commentIds: [800], retryCommentId: 600 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "an answered /changes. edited into /changes still blocks a later /approve of that plan",
+    event: commentEvent(700),
+    state: planned([comment(600, "/changes more detail"), comment(700, "/approve")]),
+    history: [...planLedger, run("reply", { commentIds: [800], retryCommentId: 600 })],
+    expected: { action: "ignore", reason: expect.stringContaining("changes were requested") },
+  },
+  // A mistyped /retry or /answer is answered wherever the correctly spelled one would restart the step.
+  {
+    name: "/retry! after a /stop, a relabel and a failed re-plan → reply: the /stop is before the run's seen comment",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/retry!")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: missReply("`/retry`"),
+  },
+  {
+    name: "/retry! after a /stop, a relabel and a failed first plan (no plan yet) → reply",
+    event: retryEvent(),
+    state: ticket({ comments: [comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/retry!")] }),
+    history: [failedPickup({ seenCommentId: 590 })],
+    expected: missReply("`/retry`"),
+  },
+  {
+    name: "/answr after a /stop and a relabel, with the pickup waiting on a question → reply",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/answr B")]),
+    history: [...planLedger, run("pickup", { outcome: "question", seenCommentId: 590 })],
+    expected: missReply("`/answer`"),
+  },
+  {
+    name: "/retry! after a /stop that came after the failed pickup's seen comment → ignore, as /retry would",
+    event: retryEvent(),
+    state: planned([comment(590, "relabelled"), comment(595, "/stop"), retryCmd(RETRY, "/retry!")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
+  {
+    name: "/approve. after a /stop and a relabel still follows the latest plan: the /stop counts → ignore",
+    event: retryEvent(),
+    state: planned([comment(550, "/stop"), comment(590, "relabelled"), retryCmd(RETRY, "/approve.")]),
+    history: [...planLedger, failedPickup({ seenCommentId: 590 })],
+    expected: { action: "ignore", reason: expect.stringContaining("/stop") },
+  },
   // The same guards as every other command.
   {
     name: "a mistyped command from an ID that isn't allowlisted → ignore",
@@ -3095,6 +3147,17 @@ describe("decide", () => {
       expect(reason).toContain(`\`${bodies[index]?.slice(0, -1)}\``);
       expect(reason).toContain("new comment");
       expect(reason.startsWith("/")).toBe(false);
+    }
+  });
+
+  it("the /stop and /changes replies don't claim an edit is ignored, since an edited one still counts (#87)", () => {
+    for (const body of ["/stop.", "/changes."]) {
+      const reason = decide(retryEvent(), typed(body), planLedger, config).reason;
+      expect(reason).not.toContain("isn't read");
+      expect(reason).toContain("rather than editing");
+    }
+    for (const body of ["/approve.", "/retry!", "/answer."]) {
+      expect(decide(retryEvent(), typed(body), planLedger, config).reason).toContain("An edit to a comment isn't read");
     }
   });
 

@@ -324,15 +324,17 @@ function onComment(
 
 const NOT_UNDERSTOOD = "I didn't understand that as a command, so nothing was started or stopped";
 const POST_NEW = "An edit to a comment isn't read";
+// An edited `/stop.` or `/changes.` is still read where those are (`haltReason()`, `approveLatestPlan()`), so no claim here.
+const POST_NEW_ONLY = "Post a new comment rather than editing this one";
 
 /** The reply for each mistyped command: fixed words, the accepted form, and "post a new comment". Nothing from the comment. */
 const NEAR_MISS_REPLY: Record<CommandName, string> = {
   approve:
     `${NOT_UNDERSTOOD}. To approve the latest plan, post a new comment that says exactly \`/approve\` (or \`/approve\` and the plan's ID), ` +
     `or give the plan a 👍. ${POST_NEW}`,
-  changes: `${NOT_UNDERSTOOD}. To ask for a new plan, post a new comment that starts with \`/changes\` and says what to change. ${POST_NEW}`,
+  changes: `${NOT_UNDERSTOOD}. To ask for a new plan, post a new comment that starts with \`/changes\` and says what to change. ${POST_NEW_ONLY}`,
   answer: `${NOT_UNDERSTOOD}. To answer a question, post a new comment that starts with \`/answer\` and gives your decision. ${POST_NEW}`,
-  stop: `${NOT_UNDERSTOOD}. To stop the ticket, post a new comment that says exactly \`/stop\`, or remove the trigger label. ${POST_NEW}`,
+  stop: `${NOT_UNDERSTOOD}. To stop the ticket, post a new comment that says exactly \`/stop\`, or remove the trigger label. ${POST_NEW_ONLY}`,
   retry: `${NOT_UNDERSTOOD}. To start the last step again, post a new comment that says exactly \`/retry\`. ${POST_NEW}`,
 };
 
@@ -352,10 +354,14 @@ function onNearMiss(
   config: DecideConfig,
   typedOnPr: boolean,
 ): Decision {
-  // With a PR open the default position stands (the approval the build ran on); before it, a `/stop` after the latest plan.
+  // With a PR open the default position stands (the approval the build ran on). Otherwise a `/stop` after the latest plan
+  // counts, except for a `/retry` or `/answer` that would restart a `pickup` that didn't end `done`: that counts a `/stop`
+  // only after the run's `seenCommentId`, as `restartPickup()` does, so the reply is there whenever the command would work.
+  const stuck = runs.filter((run) => RESTARTABLE.has(run.command)).at(-1);
+  const restartsPickup = (name === "retry" || name === "answer") && stuck?.command === "pickup" && stuck.outcome !== "done";
   const halted = state.pr?.open
     ? haltReason(state, runs, config)
-    : haltReason(state, runs, config, latestPlan(state, runs)?.index ?? -1);
+    : haltReason(state, runs, config, restartsPickup ? pickupStopPosition(stuck, state, runs) : (latestPlan(state, runs)?.index ?? -1));
   if (halted !== undefined) return ignore(halted);
   return {
     action: "reply",
@@ -472,6 +478,18 @@ function standingAnswers(ids: readonly number[], state: TicketState, runs: reado
 type Say = (reason: string) => Decision;
 type RestartBase = { issue: number; retryCommentId: number; answerCommentIds?: number[] };
 
+/**
+ * Where a `/stop` starts to count for a restart of the `pickup` run `stuck`: only after the run being restarted was
+ * decided. One from before a relabel doesn't: adding the label again is how a stopped ticket is restarted (ADR 0010). A
+ * record from before `seenCommentId` existed falls back to the latest plan; a comment that is gone makes every `/stop`
+ * count. Shared by `restartPickup()` and the reply to a mistyped `/retry` or `/answer`, so the two agree.
+ */
+function pickupStopPosition(stuck: RunRecord, state: TicketState, runs: readonly RunRecord[]): number {
+  return stuck.seenCommentId === undefined
+    ? (latestPlan(state, runs)?.index ?? -1)
+    : state.comments.findIndex((comment) => comment.id === stuck.seenCommentId);
+}
+
 function restartPickup(
   base: RestartBase,
   by: string,
@@ -481,14 +499,7 @@ function restartPickup(
   runs: readonly RunRecord[],
   config: DecideConfig,
 ): Decision {
-  // A `/stop` counts only if it came after the run being restarted was decided. One from before a relabel doesn't: adding
-  // the label again is how a stopped ticket is restarted (ADR 0010). A record from before `seenCommentId` existed falls
-  // back to the latest plan; a comment that is gone makes every `/stop` count.
-  const after =
-    stuck.seenCommentId === undefined
-      ? (latestPlan(state, runs)?.index ?? -1)
-      : state.comments.findIndex((comment) => comment.id === stuck.seenCommentId);
-  const halted = haltReason(state, runs, config, after);
+  const halted = haltReason(state, runs, config, pickupStopPosition(stuck, state, runs));
   if (halted !== undefined) return ignore(halted);
   if (state.pr?.open) return say("a PR is already open for this ticket, so it isn't planned again");
   const rounds = planRounds(runs);
