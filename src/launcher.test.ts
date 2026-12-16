@@ -2134,7 +2134,8 @@ describe("launcher", () => {
       const r = await reviewed("changes");
       expect(r.runner.requests.map((q) => q.command)).toEqual(["review", "fix"]);
       expect(r.runner.requests[1]).toEqual(expect.objectContaining({ pr: 30, branch: { kind: "existing", name: HEAD_REF } }));
-      expect(r.tracker.writes).toEqual([]);
+      // The fake fix pushes nothing, so the head is as it was: a person is told once (#81), and nothing else is written.
+      expect(r.tracker.writes).toEqual(["comment"]);
     });
 
     it("a review that isn't in the ledger doesn't count, however it reads", async () => {
@@ -3608,6 +3609,82 @@ describe("the sweep (#65)", () => {
       r.ledger.runs.push(...approvedLedger(-30));
       await r.launcher.sweep();
       expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("unknown for over an hour") }]);
+    });
+
+    describe("the last silent dead ends (#81): one comment each, on the PR, also across a restart", () => {
+      const fixRecord = (): RunRecord => ({
+        repo: REPO,
+        issue: 7,
+        command: "fix",
+        outcome: "done",
+        commentIds: [],
+        headSha: SHA_A,
+        startedAt: at(-20),
+        finishedAt: at(-10),
+      });
+      const D = "d".repeat(40);
+      const cases: { name: string; state: () => TicketState; ledger: () => RunRecord[]; says: string; failedRunId: string }[] = [
+        {
+          name: "failing checks on an approved head",
+          state: () => approvedPr("failing"),
+          ledger: () => approvedLedger(),
+          says: "checks are failing",
+          failedRunId: `checks-failing:30:${SHA_A}`,
+        },
+        {
+          name: "a fix that pushed nothing",
+          state: () => ticket({ comments: [planComment, approval], pr: prState({ reviews: [verdictReview(6001, "changes")] }) }),
+          ledger: () => [...approvedLedger(), fixRecord()],
+          says: "without pushing anything",
+          failedRunId: `fix-no-push:30:${SHA_A}`,
+        },
+        {
+          name: "a review with a recorded ID and no verdict that counts",
+          state: () => ticket({ comments: [planComment, approval], pr: prState({ reviews: [verdictReview(6001, "approve", D)] }) }),
+          ledger: () => approvedLedger(),
+          says: "no verdict the launcher can trust",
+          failedRunId: `no-verdict:30:${SHA_A}`,
+        },
+        {
+          name: "the reviews running out",
+          state: () =>
+            ticket({
+              comments: [planComment, approval],
+              pr: prState({ headSha: D, reviews: [1, 2, 3, 4, 5].map((n) => verdictReview(6000 + n, "changes")) }),
+            }),
+          ledger: () => [
+            planned(),
+            built(),
+            ...[1, 2, 3, 4, 5].map((n): RunRecord => ({ ...reviewRecord(-30 + n), commentIds: [6000 + n] })),
+          ],
+          says: "agent reviews are used",
+          failedRunId: "reviews-used",
+        },
+      ];
+      it.each(cases)("$name", async ({ state, ledger, says, failedRunId }) => {
+        const r = await swept();
+        r.tracker.states.set(7, state());
+        r.ledger.runs.push(...ledger());
+        await r.launcher.sweep();
+        await r.launcher.sweep();
+        expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining(says) }]);
+        expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId }));
+        const again = await restart(r);
+        await again.launcher.sweep();
+        await again.launcher.sweep();
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+      it("a stopped ticket, or one whose label was removed, is told nothing", async () => {
+        for (const stopped of [{ comments: [planComment, approval, { id: 5003, authorId: HUMAN, body: "/stop" }] }, { labels: [] as string[] }]) {
+          const r = await swept();
+          r.tracker.states.set(7, { ...approvedPr("failing"), ...stopped });
+          r.ledger.runs.push(...approvedLedger());
+          await r.launcher.sweep();
+          expect(r.tracker.comments).toEqual([]);
+        }
+      });
     });
 
     it("a comment that was posted but couldn't be recorded isn't posted again every round", async () => {

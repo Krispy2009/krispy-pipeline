@@ -227,6 +227,10 @@ export interface RunRecord {
    * of the `run-finished` event for that run. The name is from the first use and stays, because existing ledgers hold
    * it. It makes the comment once per run, and marks the handback as not one of the "rounds ran out" or "reviews ran
    * out" hand-overs that other decisions look for.
+   *
+   * Since #81 it also names what a PR hand-back was about, so one kind never hides another: `checks-failing:<pr>:<head>`,
+   * `fix-no-push:<pr>:<head>`, `no-verdict:<pr>:<head>` and `reviews-used` (the last two also carry `headSha`). A PR
+   * hand-back from before that, with a `headSha` and no `failedRunId`, is sorted by the `review` runs of its head.
    */
   failedRunId?: string;
   /**

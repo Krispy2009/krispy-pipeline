@@ -520,6 +520,9 @@ const headRows: Row[] = [
   { name: "a different PR number → ignore", event: headEvent(SHA_A, 41), state: withPr([]), history: planLedger, expected: ignore },
 ];
 
+/** A finished review whose recorded review has no verdict that counts for the head: a person is told (#81). */
+const noVerdict: Row["expected"] = { action: "handback", issue: ISSUE, pr: PR, sha: SHA_A, failedRunId: `no-verdict:${PR}:${SHA_A}` };
+
 const verdictRows: Row[] = [
   {
     name: "changes verdict → fix",
@@ -535,7 +538,7 @@ const verdictRows: Row[] = [
     history: reviewed(1),
     expected: { action: "merge", pr: PR, sha: SHA_A },
   },
-  ...(["pending", "failing", "unknown"] as const).map(
+  ...(["pending", "unknown"] as const).map(
     (checks): Row => ({
       name: `approve verdict with ${checks} checks → ignore`,
       event: finished(),
@@ -545,6 +548,13 @@ const verdictRows: Row[] = [
     }),
   ),
   {
+    name: "approve verdict with failing checks → handback for the checks (#81)",
+    event: finished(),
+    state: withPr([review(1, "approve", SHA_A)], { checks: "failing" }),
+    history: reviewed(1),
+    expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: `checks-failing:${PR}:${SHA_A}`, reason: expect.stringContaining("checks are failing") },
+  },
+  {
     name: "a head handed to the human by the old ready step stays with them → ignore",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A)]),
@@ -552,11 +562,18 @@ const verdictRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "this head was already fixed → ignore",
+    name: "this head was already fixed, and the fix didn't finish → ignore",
+    event: finished(),
+    state: withPr([review(1, "changes", SHA_A)]),
+    history: [...reviewed(1), run("fix", { headSha: SHA_A, outcome: "failed" })],
+    expected: ignore,
+  },
+  {
+    name: "this head was already fixed and the fix ended done, so it pushed nothing → handback (#81)",
     event: finished(),
     state: withPr([review(1, "changes", SHA_A)]),
     history: [...reviewed(1), run("fix", { headSha: SHA_A })],
-    expected: ignore,
+    expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: `fix-no-push:${PR}:${SHA_A}` },
   },
   {
     name: "a changes verdict on the last agent review still → fix (ADR 0009)",
@@ -587,33 +604,33 @@ const verdictRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "a review left on a different commit than its marker says → ignore",
+    name: "a review left on a different commit than its marker says → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { commitId: SHA_B })]),
     history: reviewed(1),
-    expected: ignore,
+    expected: noVerdict,
   },
   {
-    name: "app mode: a verdict whose author is the App ID rather than the bot user ID → ignore",
+    name: "app mode: a verdict whose author is the App ID rather than the bot user ID → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { authorId: REVIEWER_APP_ID })]),
     history: reviewed(1),
-    expected: ignore,
+    expected: noVerdict,
   },
   {
-    name: "app mode: a verdict from someone other than the reviewer bot → ignore",
+    name: "app mode: a verdict from someone other than the reviewer bot → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { authorId: HUMAN })]),
     history: reviewed(1),
-    expected: ignore,
+    expected: noVerdict,
   },
   {
-    name: "app mode with no reviewer bot user ID configured → ignore",
+    name: "app mode with no reviewer bot user ID configured → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A)]),
     history: reviewed(1),
     config: appWithoutId,
-    expected: ignore,
+    expected: noVerdict,
   },
   {
     name: "BYO-token mode: the ledger is the proof, so a verdict posted as the human counts",
@@ -632,7 +649,7 @@ const verdictRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "a review with two verdict markers is ambiguous → ignore",
+    name: "a review with two verdict markers is ambiguous → handback, no merge",
     event: finished(),
     state: withPr([
       review(1, "approve", SHA_A, {
@@ -640,14 +657,14 @@ const verdictRows: Row[] = [
       }),
     ]),
     history: reviewed(1),
-    expected: ignore,
+    expected: noVerdict,
   },
   {
-    name: "a verdict marker only inside a code fence → ignore",
+    name: "a verdict marker only inside a code fence → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { body: `\`\`\`\n<!-- krispy:verdict=approve sha=${SHA_A} -->\n\`\`\`` })]),
     history: reviewed(1),
-    expected: ignore,
+    expected: noVerdict,
   },
   {
     name: "the latest verdict for the head wins: approve, then changes → fix",
@@ -664,11 +681,11 @@ const verdictRows: Row[] = [
     expected: { action: "merge" },
   },
   {
-    name: "a review with no verdict marker → ignore",
+    name: "a review with no verdict marker → handback, no merge",
     event: finished(),
     state: withPr([review(1, "approve", SHA_A, { body: "Looks fine." })]),
     history: reviewed(1),
-    expected: ignore,
+    expected: { ...noVerdict, reason: expect.stringContaining("no verdict the launcher can trust") },
   },
   { name: "no PR in state → ignore", event: finished(), state: planned(), history: planLedger, expected: ignore },
   { name: "closed PR → ignore", event: finished(), state: withPr([review(1, "approve", SHA_A)], { open: false }), history: reviewed(1), expected: ignore },
@@ -711,11 +728,11 @@ const checksRows: Row[] = [
     expected: { action: "merge", sha: SHA_B },
   },
   {
-    name: "the event says success but state says the checks are failing → ignore",
+    name: "the event says success but state says the checks are failing → no merge, a handback for the checks (#81)",
     event: checksEvent(SHA_A),
     state: withPr([review(1, "approve", SHA_A)], { checks: "failing" }),
     history: reviewed(1),
-    expected: ignore,
+    expected: { action: "handback", failedRunId: `checks-failing:${PR}:${SHA_A}` },
   },
   {
     name: "checks completed on a head with only a changes verdict → ignore, not fix",
@@ -769,9 +786,16 @@ const mergeRows: Row[] = [
     expected: ignore,
   },
   // 2. The checks pass.
-  ...(["pending", "failing", "unknown"] as const).map(
+  ...(["pending", "unknown"] as const).map(
     (checks): Row => ({ name: `2: checks ${checks} → no merge`, event: finished(), state: approvedPr({ checks }), history: reviewed(1), expected: ignore }),
   ),
+  {
+    name: "2: checks failing → no merge, a handback for the checks (#81)",
+    event: finished(),
+    state: approvedPr({ checks: "failing" }),
+    history: reviewed(1),
+    expected: { action: "handback", failedRunId: `checks-failing:${PR}:${SHA_A}` },
+  },
   // 3. No unresolved thread.
   {
     name: "3: one unresolved thread → handback, no merge",
@@ -3305,7 +3329,7 @@ describe("the sweep (#65)", () => {
       history: [1, 2, 3].map((n) => run("pickup", { commentIds: [n], planId: `p12-20261129000${n}`, startedAt: ago(100 - n), finishedAt: ago(90 - n) })).concat(run("handback", { commentIds: [900] })),
       expected: none,
     },
-    { name: "label with an open PR starts no plan", event: sweep({ label: added() }), state: ticket({ pr: pr({ headSha: SHA_A }) }), history: [planned1(), built1(), reviewedA()], expected: none },
+    { name: "label with an open PR starts no plan, only the hand-back the PR is owed", event: sweep({ label: added() }), state: ticket({ pr: pr({ headSha: SHA_A }) }), history: [planned1(), built1(), reviewedA()], expected: { action: "handback", failedRunId: `no-verdict:${PR}:${SHA_A}` } },
 
     // Plan posted, not approved → nothing
     { name: "plan posted, not approved → nothing", state: planned(), history: [planned1()], expected: none },
@@ -3396,7 +3420,7 @@ describe("the sweep (#65)", () => {
     {
       name: "PR head not reviewed, the reviews ran out and it was handed back → nothing",
       state: withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) }),
-      history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C), run("handback", { headSha: SHA_C })],
+      history: [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C), run("handback", { headSha: SHA_C, failedRunId: "reviews-used" })],
       expected: none,
     },
     {
@@ -3420,7 +3444,8 @@ describe("the sweep (#65)", () => {
 
     // Verdict `changes` for this head, no fix yet → fix
     { name: "verdict changes for this head, no fix yet → fix", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA()], expected: { action: "fix", pr: PR, sha: SHA_A } },
-    { name: "verdict changes and the head was already fixed → nothing", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA(), run("fix", { headSha: SHA_A, startedAt: ago(20), finishedAt: ago(10) })], expected: none },
+    { name: "verdict changes and the head was already fixed, but the head is the same → handback, once", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA(), run("fix", { headSha: SHA_A, startedAt: ago(20), finishedAt: ago(10) })], expected: { action: "handback", pr: PR, failedRunId: `fix-no-push:${PR}:${SHA_A}` } },
+    { name: "verdict changes, the head was fixed and the person was told → nothing", state: withPr([review(1, "changes", SHA_A)]), history: [...builtLedger, reviewedA(), run("fix", { headSha: SHA_A, startedAt: ago(20), finishedAt: ago(10) }), run("handback", { commentIds: [900], failedRunId: `fix-no-push:${PR}:${SHA_A}` })], expected: none },
     {
       name: "a fix that failed on this head waits for /retry: it is said once, and not started again",
       state: withPr([review(1, "changes", SHA_A)]),
@@ -3465,7 +3490,7 @@ describe("the sweep (#65)", () => {
       history: [...builtLedger, reviewedA(200), reviewRun([2], SHA_B, { startedAt: ago(62), finishedAt: ago(61) }), run("handback", { commentIds: [900], failedRunId: marker(SHA_A) })],
       expected: { action: "handback", failedRunId: marker(SHA_B) },
     }),
-    stuckChecks("failing", 200, { name: "approved, checks failing → nothing (not a case the sweep covers)" }),
+    stuckChecks("failing", 200, { name: "approved, checks failing → one handback for the head, whatever the time", expected: { action: "handback", pr: PR, failedRunId: `checks-failing:${PR}:${SHA_A}` } }),
     stuckChecks("green", 200, { name: "approved, checks green for ever → merge", expected: { action: "merge", sha: SHA_A } }),
     stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes, after a /stop → nothing", state: planned([approval, comment(700, "/stop")], { pr: pr({ reviews: [review(1, "approve", SHA_A)], checks: "pending" }) }) }),
     stuckChecks("pending", 61, { name: "approved, checks pending, with no time on the review run → nothing", history: [...builtLedger, reviewRun([1], SHA_A)] }),
@@ -3846,15 +3871,22 @@ describe("findings left open on an approval (#85)", () => {
       const history = [...reviewed(1), fixOf("done")];
       expect(act(withThreads([A, B]), history, finished({ command: "fix" }))).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }, { id: "PRRT_b" }] });
     });
-    it("a fix after a `changes` verdict still leads to nothing by itself", () => {
+    it("a fix after a `changes` verdict that pushed nothing is handed back once (#81), not ticketed", () => {
       const state = withPr([review(1, "changes", SHA_A)]);
+      expect(decide(finished({ command: "fix" }), state, [...reviewed(1), fixOf("done")], config)).toMatchObject({ action: "handback", failedRunId: `fix-no-push:${PR}:${SHA_A}` });
+    });
+    it("a fix after a `changes` verdict that moved the head leads to nothing: the new head is reviewed", () => {
+      const state = withPr([review(1, "changes", SHA_A)], { headSha: SHA_B });
       expect(decide(finished({ command: "fix" }), state, [...reviewed(1), fixOf("done")], config)).toMatchObject({ action: "ignore" });
     });
   });
 
   describe("what holds it back", () => {
-    it.each(["pending", "failing", "unknown"] as const)("checks %s → no fix and no ticket", (checks) => {
+    it.each(["pending", "unknown"] as const)("checks %s → no fix and no ticket", (checks) => {
       expect(act(withThreads([A], { checks })).action).toBe("ignore");
+    });
+    it("checks failing → no fix and no ticket, but the failing checks are handed back (#81)", () => {
+      expect(act(withThreads([A], { checks: "failing" }))).toMatchObject({ action: "handback", failedRunId: `checks-failing:${PR}:${SHA_A}` });
     });
     it("a /stop after the approval → no fix", () => {
       expect(act(withThreads([A], {}, withComments(comment(502, "/stop"))))).toMatchObject({ action: "ignore", reason: expect.stringContaining("/stop") });
@@ -4018,6 +4050,239 @@ describe("findings left open on an approval (#85)", () => {
       const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
       expect(decide(sweepEvent, withThreads([A]), history, config).action).toBe("ignore");
       expect(decide(sweepEvent, withThreads([]), history, config)).toMatchObject(mergeDecision);
+    });
+  });
+});
+
+describe("the last silent dead ends (#81)", () => {
+  const NOW = Date.parse("2026-12-10T12:00:00Z");
+  const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: NOW };
+  const fixOf = (outcome: RunRecord["outcome"] = "done", sha = SHA_A): RunRecord => run("fix", { headSha: sha, outcome });
+  const told = (failedRunId: string, over: Partial<RunRecord> = {}): RunRecord => run("handback", { commentIds: [900], failedRunId, ...over });
+  const mark = {
+    checks: (sha = SHA_A): string => `checks-failing:${PR}:${sha}`,
+    noPush: (sha = SHA_A): string => `fix-no-push:${PR}:${sha}`,
+    noVerdict: (sha = SHA_A): string => `no-verdict:${PR}:${sha}`,
+  };
+  const failing = (over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState => approvedPr({ checks: "failing", ...over }, ticketOver);
+  const unpushed = (over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState => withPr([review(1, "changes", SHA_A)], over, ticketOver);
+  const noVerdictState = (over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState => withPr([], over, ticketOver);
+  const threadA: OpenThread = { id: "PRRT_a", commentId: 501, reviewId: 1, url: `https://github.com/${REPO}/pull/${PR}#discussion_r501` };
+  const events: [string, DecideEvent][] = [
+    ["a finished review", finished()],
+    ["checks completing", checksEvent(SHA_A)],
+    ["a sweep", sweepEvent],
+  ];
+
+  describe("an approved head whose checks are failing", () => {
+    it.each(events)("%s → one handback for that head", (_name, event) => {
+      expect(decide(event, failing(), reviewed(1), config)).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: mark.checks() });
+    });
+    it("is said once, and not again by a later event or sweep", () => {
+      for (const [, event] of events) {
+        expect(decide(event, failing(), [...reviewed(1), told(mark.checks())], config).action).toBe("ignore");
+      }
+    });
+    it("a new head that is approved and failing is told again, for that head", () => {
+      const state = withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], { checks: "failing", headSha: SHA_B });
+      const history = [...builtLedger, reviewRun([1], SHA_A), told(mark.checks(SHA_A)), reviewRun([2], SHA_B)];
+      expect(decide(sweepEvent, state, history, config)).toMatchObject({ action: "handback", failedRunId: mark.checks(SHA_B) });
+    });
+    it("carries no sha, so the other hand-backs of this head don't take it for theirs", () => {
+      expect(decide(finished(), failing(), reviewed(1), config)).not.toHaveProperty("sha");
+    });
+    it("starts no fix, however many threads the reviewer left", () => {
+      const state = failing({ unresolvedThreads: 1, openThreads: [threadA] });
+      expect(decide(finished(), state, reviewed(1), config).action).toBe("handback");
+    });
+    it("a /stop or a removed label → nothing is said", () => {
+      expect(decide(sweepEvent, failing({}, withComments(comment(502, "/stop"))), reviewed(1), config).action).toBe("ignore");
+      expect(decide(sweepEvent, failing({}, { labels: [] }), reviewed(1), config).action).toBe("ignore");
+    });
+    it("a head a merge was already tried for is with the human: nothing is said", () => {
+      expect(decide(finished(), failing(), [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "failed" })], config).action).toBe("ignore");
+    });
+    it("a conflict comes first: a sync, not a handback", () => {
+      const state = failing({ conflict: "conflicting", baseSha: SHA_B });
+      expect(decide(sweepEvent, state, reviewed(1), config)).toMatchObject({ action: "sync", sha: SHA_A });
+      expect(decide(finished(), state, reviewed(1), config)).toMatchObject({ action: "sync", sha: SHA_A });
+    });
+    it("pending and unknown checks are still not told here", () => {
+      for (const checks of ["pending", "unknown"] as const) {
+        expect(decide(finished(), approvedPr({ checks }), reviewed(1), config).action).toBe("ignore");
+      }
+    });
+    it("doesn't hide the thread hand-back for the same head once the checks pass", () => {
+      const state = approvedPr({ unresolvedThreads: 1, openThreads: [{ ...threadA, reviewId: 777 }] });
+      expect(decide(finished(), state, [...reviewed(1), told(mark.checks())], config)).toMatchObject({ action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") });
+    });
+    it("isn't hidden by a thread hand-back for the same head", () => {
+      const history = [...reviewed(1), run("handback", { headSha: SHA_A, commentIds: [901] })];
+      expect(decide(finished(), failing({ unresolvedThreads: 1, openThreads: [{ ...threadA, reviewId: 777 }] }), history, config)).toMatchObject({ action: "handback", failedRunId: mark.checks() });
+    });
+    it("the reviewer's open threads are worked once the checks pass", () => {
+      const state = approvedPr({ unresolvedThreads: 1, openThreads: [threadA] });
+      expect(decide(finished(), state, [...reviewed(1), told(mark.checks())], config)).toMatchObject({ action: "fix" });
+    });
+  });
+
+  describe("a fix that ended done and left the head as it was", () => {
+    const history = [...reviewed(1), fixOf("done")];
+    it.each([
+      ["a finished fix", finished({ command: "fix" })],
+      ["a sweep", sweepEvent],
+    ])("%s → one handback for that head", (_name, event) => {
+      expect(decide(event, unpushed(), history, config)).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: mark.noPush() });
+    });
+    it("is said once, and not again", () => {
+      for (const event of [finished({ command: "fix" }), sweepEvent, finished()]) {
+        expect(decide(event, unpushed(), [...history, told(mark.noPush())], config).action).toBe("ignore");
+      }
+    });
+    it("a fix that moved the head says nothing: the new head is reviewed", () => {
+      expect(decide(finished({ command: "fix" }), unpushed({ headSha: SHA_B }), history, config).action).toBe("ignore");
+      expect(decide(sweepEvent, unpushed({ headSha: SHA_B }), history, config)).toMatchObject({ action: "review", sha: SHA_B });
+    });
+    it("a fix that failed, timed out or asked a question is not this case", () => {
+      for (const outcome of ["failed", "timeout", "question", "cancelled"] as const) {
+        expect(decide(finished(), unpushed(), [...reviewed(1), fixOf(outcome)], config).action, outcome).toBe("ignore");
+      }
+    });
+    it("a /stop or a removed label → nothing is said", () => {
+      expect(decide(sweepEvent, unpushed({}, withComments(comment(502, "/stop"))), history, config).action).toBe("ignore");
+      expect(decide(finished({ command: "fix" }), unpushed({}, { labels: [] }), history, config).action).toBe("ignore");
+    });
+    it("a conflict comes first: a sync", () => {
+      expect(decide(finished({ command: "fix" }), unpushed({ conflict: "conflicting", baseSha: SHA_B }), history, config)).toMatchObject({ action: "sync" });
+    });
+    it("a checks event alone starts nothing and says nothing", () => {
+      expect(decide(checksEvent(SHA_A), unpushed(), history, config).action).toBe("ignore");
+    });
+    it("carries no sha, so the other hand-backs of this head don't take it for theirs", () => {
+      expect(decide(sweepEvent, unpushed(), history, config)).not.toHaveProperty("sha");
+    });
+  });
+
+  describe("a review that ended done with a recorded review and no trusted verdict", () => {
+    const history = [...builtLedger, reviewRun([1], SHA_A)];
+    // A checks event isn't one of them: it only ever looks at a verdict, and the finished review and the sweep look first.
+    const reviewEvents = events.filter(([name]) => name !== "checks completing");
+    it.each(reviewEvents)("%s → one handback for that head, in words about a verdict that can't be trusted", (_name, event) => {
+      const state = noVerdictState({ reviews: [review(1, "approve", SHA_A, { commitId: SHA_B })] });
+      expect(decide(event, state, history, config)).toMatchObject({
+        action: "handback",
+        sha: SHA_A,
+        failedRunId: mark.noVerdict(),
+        reason: expect.stringContaining("no verdict the launcher can trust"),
+      });
+    });
+    it("a review that isn't in the state at all (the ID is recorded, nothing is on the PR) is told too", () => {
+      expect(decide(sweepEvent, noVerdictState(), history, config)).toMatchObject({ action: "handback", failedRunId: mark.noVerdict() });
+    });
+    it("is said once, and not again", () => {
+      const again = [...history, told(mark.noVerdict(), { headSha: SHA_A })];
+      for (const [, event] of events) expect(decide(event, noVerdictState(), again, config).action, event.type).toBe("ignore");
+    });
+    it("a new head is told again for that head", () => {
+      const state = noVerdictState({ headSha: SHA_B });
+      const both = [...history, told(mark.noVerdict(), { headSha: SHA_A }), reviewRun([2], SHA_B)];
+      expect(decide(sweepEvent, state, both, config)).toMatchObject({ action: "handback", sha: SHA_B, failedRunId: mark.noVerdict(SHA_B) });
+    });
+    it("one with no recorded ID keeps its words, and the same marker", () => {
+      expect(decide(finished(), noVerdictState(), [...builtLedger, reviewRun([], SHA_A)], config)).toMatchObject({
+        action: "handback",
+        failedRunId: mark.noVerdict(),
+        reason: expect.stringContaining("could be recorded"),
+      });
+    });
+    it("a hand-back from before the marker existed, for a review with no recorded ID, still counts as told", () => {
+      const old = [...builtLedger, reviewRun([], SHA_A), run("handback", { headSha: SHA_A, commentIds: [900] })];
+      expect(decide(finished(), noVerdictState(), old, config).action).toBe("ignore");
+      expect(decide(sweepEvent, noVerdictState(), old, config).action).toBe("ignore");
+    });
+    it("a trusted verdict for the head, from this run or an earlier one, is not this case", () => {
+      expect(decide(finished(), withPr([review(1, "approve", SHA_A)]), reviewed(1), config)).toMatchObject({ action: "merge" });
+    });
+    it("a /stop or a removed label → nothing is said", () => {
+      expect(decide(sweepEvent, noVerdictState({}, withComments(comment(502, "/stop"))), history, config).action).toBe("ignore");
+      expect(decide(sweepEvent, noVerdictState({}, { labels: [] }), history, config).action).toBe("ignore");
+    });
+    it("a conflict comes first: a sync", () => {
+      expect(decide(finished(), noVerdictState({ conflict: "conflicting", baseSha: SHA_B }), history, config)).toMatchObject({ action: "sync" });
+    });
+  });
+
+  describe("the reviews running out", () => {
+    const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) });
+    const used = [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C)];
+    const capped = { action: "handback", pr: PR, sha: "d".repeat(40), failedRunId: "reviews-used" };
+    it("is told on a new head and by a sweep", () => {
+      expect(decide(headEvent("d".repeat(40)), state, used, config)).toMatchObject(capped);
+      expect(decide(sweepEvent, state, used, config)).toMatchObject(capped);
+    });
+    it.each([
+      ["a thread hand-back for an earlier head", run("handback", { headSha: SHA_A, commentIds: [901] })],
+      ["a hand-back about failing checks", told(mark.checks(SHA_A))],
+      ["a hand-back about a fix that pushed nothing", told(mark.noPush(SHA_B))],
+      ["a hand-back about a review with no verdict", told(mark.noVerdict(SHA_B), { headSha: SHA_B })],
+      ["a hand-back of a failed run", told("run-finished:acme/widgets:12:fix:x")],
+      ["a hand-back about a conflict", told(`conflict:${PR}`)],
+      ["the follow-up ticket's hand-back", told(`followup:${PR}`)],
+    ])("is told even after %s", (_name, earlier) => {
+      expect(decide(headEvent("d".repeat(40)), state, [...used, earlier], config)).toMatchObject(capped);
+      expect(decide(sweepEvent, state, [...used, earlier], config)).toMatchObject(capped);
+    });
+    it("is told once per ticket, however the head moves after it", () => {
+      const history = [...used, told("reviews-used", { headSha: SHA_C })];
+      expect(decide(headEvent("d".repeat(40)), state, history, config).action).toBe("ignore");
+      expect(decide(sweepEvent, state, history, config).action).toBe("ignore");
+      expect(decide(sweepEvent, { ...state, pr: { ...pr({ reviews: state.pr?.reviews ?? [] }), headSha: "e".repeat(40) } }, history, config).action).toBe("ignore");
+    });
+    it("a hand-back about the reviews running out from before the marker existed still counts as told", () => {
+      const old = [...used, run("handback", { headSha: "d".repeat(40) })];
+      expect(decide(sweepEvent, state, old, config).action).toBe("ignore");
+    });
+    it("another ticket's hand-back doesn't count", () => {
+      expect(decide(sweepEvent, state, [...used, told("reviews-used", { issue: 77, headSha: SHA_C })], config)).toMatchObject(capped);
+    });
+    it("doesn't hide the merge-gate hand-back on the same head, nor the other way round", () => {
+      const approved = approvedPr({ unresolvedThreads: 1 });
+      const gate = [...reviewed(1), told("reviews-used", { headSha: SHA_A })];
+      expect(decide(finished(), approved, gate, config)).toMatchObject({ action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") });
+      const after = [...reviewed(1), run("handback", { headSha: SHA_A, commentIds: [901] })];
+      const cappedAfter = decide(headEvent("d".repeat(40)), state, [...used, ...after], config);
+      expect(cappedAfter).toMatchObject(capped);
+    });
+    it("a /stop → nothing is said", () => {
+      expect(decide(sweepEvent, { ...state, comments: [...state.comments, comment(502, "/stop")] }, used, config).action).toBe("ignore");
+    });
+  });
+
+  describe("hand-backs recorded before the markers existed are told apart by the reviews of their head", () => {
+    it("a gate hand-back (a review with a recorded ID came first) still blocks a second gate hand-back, and nothing else", () => {
+      const history = [...reviewed(1), run("handback", { headSha: SHA_A })];
+      expect(decide(finished(), approvedPr({ unresolvedThreads: 2 }), history, config).action).toBe("ignore");
+      expect(decide(finished(), failing(), history, config)).toMatchObject({ action: "handback", failedRunId: mark.checks() });
+    });
+    it("a hand-back for a head with no finished review is the one about the reviews running out", () => {
+      const history = [...reviewed(1), run("handback", { headSha: SHA_B })];
+      expect(decide(finished(), approvedPr({ unresolvedThreads: 2 }), history, config)).toMatchObject({ action: "handback", sha: SHA_A });
+    });
+  });
+
+  describe("the words", () => {
+    it("are fixed, and copy nothing from the review, the branch or the thread", () => {
+      const hostile = `PLANTED ${"x".repeat(20)} {{secret}}`;
+      const states: [TicketState, History][] = [
+        [failing({ headRef: hostile }), reviewed(1)],
+        [unpushed({ headRef: hostile }), [...reviewed(1), fixOf("done")]],
+        [withPr([review(1, "approve", SHA_A, { commitId: SHA_B, body: hostile })], { headRef: hostile }), reviewed(1)],
+      ];
+      for (const [state, history] of states) {
+        const decision = decide(sweepEvent, state, history, config);
+        expect(decision.action).toBe("handback");
+        expect(JSON.stringify(decision)).not.toContain("PLANTED");
+      }
     });
   });
 });

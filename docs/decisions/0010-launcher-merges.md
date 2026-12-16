@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved.
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved. Amended 2026-12-16 (#81): failing checks on an approved head are told to a person once; see the amendment below.
 
 ## Context
 
@@ -53,6 +53,14 @@ Condition 3 still means what it said, and a person's open thread still stops the
 - **If the ticket can't be created or a thread can't be resolved, the PR isn't merged** and one hand-back says so. `/stop` and a removed label stop the extra fix and the ticket.
 - **New writes by the launcher:** creating an issue, replying in a review thread, and resolving a thread. These are the launcher's, never a run's. The agent deny list is unchanged: a `pickup`, `build` or `fix` run still can't resolve a thread or open an issue.
 - Rolling back to a launcher from before #85 fails on a ledger with a `followup` record, because the ledger is strict.
+
+## Amendment, 2026-12-16 (#81): condition 2 and failing checks
+
+Condition 2 still means what it said. What changes is that a PR stuck on it no longer sits in silence. An approved head whose checks are `failing` gets one hand-back for that head, with the other conditions unchanged: a conflict is fixed first, a stopped ticket or one without its trigger label is told nothing, and a head a merge was already tried for is left to the human. `pending` and `unknown` are still waited on, with the hand-back after an hour that was already there.
+
+- **No fix starts because checks fail.** A run that fixes failing checks needs its own limits, so it is a separate decision.
+- **Three more silent states are told the same way**, each once, under its own `failedRunId` so none hides another: a `fix` that ended `done` with the head unchanged, a `review` that ended `done` with no verdict that counts for the head, and the agent reviews running out (once per ticket, whatever the PR was handed back for before).
+- **A hand-back from before this change** is sorted by the `review` runs of its head. Nothing in the ledger changes shape.
 
 ## Amendment, 2026-12-08: condition 6 and a 👍 approval
 
