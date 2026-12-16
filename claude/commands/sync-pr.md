@@ -62,7 +62,7 @@ When a file is done, run `git add <path>`.
 
 ## 4. Check, commit, push
 
-1. Run `git diff --check HEAD`. It must print nothing: any output means a conflict marker is left in a file, or a file was staged with one. Fix it before going on. **Never commit or push a file that still has `<<<<<<<`, `=======` or `>>>>>>>` from the merge.**
+1. Run `git diff --check HEAD`. It exits nonzero for two kinds of output, so read it. Only lines that say `leftover conflict marker` block the commit: fix those before going on. Whitespace warnings (trailing spaces, blank lines at the end of a file) on lines that came in from the default branch are not yours: ignore them and never fix them here. **Never commit or push a file that still has `<<<<<<<`, `=======` or `>>>>>>>` from the merge.**
 2. If the merge changed the lockfile or the dependencies, run the install check the project lists (for a pnpm project, `pnpm install --frozen-lockfile`).
 3. Run the same checks as `/build`. They must pass. Fix failures that come from the merge. Don't skip or disable tests. A check that can't pass is a reason to stop and ask me.
 4. If the merge stopped on a conflict, run `git commit --no-edit`. A clean merge is already committed.

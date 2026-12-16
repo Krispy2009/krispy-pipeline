@@ -400,6 +400,10 @@ describe("the commands in claude/", () => {
     it("checks for leftover conflict markers before it commits and pushes", () => {
       expect(commands).toContain("git diff --check HEAD");
       expect(section(4)).toMatch(/Never commit or push a file that still has `<<<<<<<`/);
+      // Only a leftover marker blocks; whitespace warnings on the default branch's lines are ignored, never fixed.
+      expect(section(4)).toMatch(/Only lines that say `leftover conflict marker` block the commit/);
+      expect(section(4)).toMatch(/Whitespace warnings[^\n]*ignore them and never fix them here/);
+      expect(section(4)).not.toMatch(/It must print nothing/);
       // The check comes before the commit and the push.
       expect(section(4).indexOf("git diff --check HEAD")).toBeLessThan(section(4).indexOf("git commit --no-edit"));
       expect(section(4).indexOf("git commit --no-edit")).toBeLessThan(section(4).indexOf("git push origin HEAD"));

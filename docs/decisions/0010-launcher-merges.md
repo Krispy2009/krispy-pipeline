@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The 3-review cap from [0009](0009-review-budget.md) stands. Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below.
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The 3-review cap from [0009](0009-review-budget.md) stands. Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved.
 
 ## Context
 

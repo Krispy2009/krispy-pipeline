@@ -1392,23 +1392,26 @@ function sweepLabel(event: Sweep, state: TicketState, runs: readonly RunRecord[]
 
 /**
  * The open PR's head: its review, and then what its verdict leads to (`fix`, `merge`, or the hand-back when something has
- * to be settled by a person), each through the function the event for it goes through. After a `review` or `fix` that
- * didn't end `done` for this head nothing starts: that waits for a person's `/retry` or a new push. Checks that stay
+ * to be settled by a person), each through the function the event for it goes through. A conflict comes first (#66), even
+ * after a `review` or `fix` that didn't finish; otherwise, after one that didn't end `done` for this head nothing
+ * starts: that waits for a person's `/retry` or a new push. Checks that stay
  * `pending` or `unknown` on an approved PR for more than `STUCK_CHECKS_MS` are told to a person once.
  */
 function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig, stuck: RunRecord | undefined): Decision {
   const pr = state.pr;
   if (pr === undefined || !pr.open) return ignore("there's no open PR");
-  if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha) {
-    return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
-  }
   // A `sync` that didn't finish waits for a person, unless the base branch has moved since: that is a new pair (#66). One that
   // stopped to ask waits for its answer however far the base branch moves.
   if (stuck?.command === "sync" && stuck.headSha === pr.headSha && (stuck.outcome === "question" || stuck.baseSha === pr.baseSha)) {
     return ignore("the latest conflict fix of this head didn't finish; it waits for a /retry, an /answer or a new push");
   }
+  // Before the check below, as the plan has it (#66): a conflicting PR whose last review or fix didn't finish still gets its
+  // `sync` or its hand-back, because a `/retry` of that review or fix would spend a run on a PR that can't merge.
   const conflict = conflictStep(state, runs, config, pr);
   if (conflict !== undefined) return conflict;
+  if ((stuck?.command === "review" || stuck?.command === "fix") && stuck.headSha === pr.headSha) {
+    return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
+  }
   if (!runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
     return reviewHead(state, runs, config, pr);
   }

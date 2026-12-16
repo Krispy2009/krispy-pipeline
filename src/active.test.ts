@@ -56,6 +56,12 @@ describe("the active store", () => {
     expect(await createActiveStore(file).list()).toEqual([full()]);
   });
 
+  it("round-trips a sync claim with the base branch's tip it was decided for (#66)", async () => {
+    const sync = claim({ key: `acme/widgets:7:sync:${SHA}::${"c".repeat(40)}`, command: "sync", pr: 30, headSha: SHA, baseSha: "c".repeat(40) });
+    await createActiveStore(file).claim(sync);
+    expect(await createActiveStore(file).list()).toEqual([sync]);
+  });
+
   it("keeps claims in the order they were made, even when the calls overlap", async () => {
     const store = createActiveStore(file);
     const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.claim(claim({ runId: `run-${n}`, key: `key-${n}`, issue: n }))));

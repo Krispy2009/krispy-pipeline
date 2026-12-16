@@ -3577,6 +3577,15 @@ describe("a PR that conflicts with its base branch (#66)", () => {
     it("a head with changes asked for → a sync, not a fix", () => {
       expect(decideSweep(changes(), reviewedHistory)).toMatchObject(syncDecision);
     });
+    it.each(["review", "fix"] as const)("a head whose last %s didn't finish still gets its sync (the conflict comes first)", (command) => {
+      const failed = run(command, { headSha: SHA_A, outcome: "failed" });
+      expect(decideSweep(changes(), [...builtLedger, failed, told(failed)])).toMatchObject(syncDecision);
+    });
+    it("the same head without a conflict still waits for a /retry after a failed review", () => {
+      const failed = run("review", { headSha: SHA_A, outcome: "failed" });
+      const state = withPr([], { conflict: "none" });
+      expect(decideSweep(state, [...builtLedger, failed, told(failed)]).action).toBe("ignore");
+    });
     it("a conflict that GitHub hasn't worked out yet starts nothing", () => {
       const state = approved({ conflict: "unknown", baseSha: undefined });
       expect(decideSweep(state, reviewedHistory).action).not.toBe("sync");
