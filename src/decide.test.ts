@@ -2616,6 +2616,21 @@ describe("why a run failed (#74)", () => {
       ),
     ],
     [
+      "setup-command",
+      "build",
+      paragraphs(
+        "🙋 **The build couldn't start: a setup command failed**",
+        `**Why:** one of the project's \`setup\` commands didn't finish cleanly, so Claude Code wasn't started. ${LOOK}`,
+        [
+          "**What to do**",
+          "1. Look in the launcher's log for the command and what it printed, and fix the cause",
+          "2. If you changed the project's `setup` list, restart the launcher: it reads the settings only when it starts",
+          `3. ${RETRY_ITEM}`,
+        ].join("\n"),
+        "Claude Code wasn't started, so no work was lost. `/retry` won't help until that is done.",
+      ),
+    ],
+    [
       "could-not-start",
       "review",
       paragraphs(
@@ -2786,7 +2801,7 @@ describe("why a run failed (#74)", () => {
 
   it("a comment says no work was lost only for a step that never started", () => {
     const text = (code: FailureCode): string => failed("build", { failureCode: code }).comment ?? "";
-    for (const code of ["branch-in-the-way", "workspace", "no-token", "setup", "could-not-start"] as const) {
+    for (const code of ["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start"] as const) {
       expect(text(code)).toContain("no work was lost");
       expect(text(code)).not.toContain("thrown away");
     }

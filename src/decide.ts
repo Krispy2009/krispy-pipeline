@@ -807,6 +807,8 @@ interface Explained {
   started: boolean;
   /** The reason is in the launcher's log, so the comment says when to look. */
   log: boolean;
+  /** Replaces the closing line for a step that didn't start, when "nothing was started" would be untrue (#76). */
+  noWorkLost?: string;
 }
 
 /** Capitalises the first letter, for a hint that starts a sentence. */
@@ -867,6 +869,20 @@ function explainFailure(code: FailureCode, step: string, command: RunCommand, re
         started: false,
         log: true,
       };
+    case "setup-command":
+      return {
+        head: `${couldntStart}: a setup command failed`,
+        why: "one of the project's `setup` commands didn't finish cleanly, so Claude Code wasn't started.",
+        todo: [
+          "Look in the launcher's log for the command and what it printed, and fix the cause",
+          "If you changed the project's `setup` list, restart the launcher: it reads the settings only when it starts",
+          sentence(retry),
+        ],
+        started: false,
+        log: true,
+        // Earlier setup commands may have run (a container started, packages installed), but nothing of the ticket's own.
+        noWorkLost: "Claude Code wasn't started, so no work was lost. `/retry` won't help until that is done.",
+      };
     case "could-not-start":
       return {
         head: `${couldntStart}: Claude Code didn't launch`,
@@ -906,7 +922,7 @@ function explainFailure(code: FailureCode, step: string, command: RunCommand, re
 
 /** Lays an explanation out: what happened, why, what to do, and whether any work was lost. */
 function failureComment(explained: Explained, startedAt: string | undefined): string {
-  const { head, why, todo, started, log } = explained;
+  const { head, why, todo, started, log, noWorkLost } = explained;
   const parts = [`🙋 **${head}**`, `**Why:** ${why}${log ? ` ${logPointer(startedAt)}` : ""}`];
   parts.push(
     todo.length === 1
@@ -916,7 +932,7 @@ function failureComment(explained: Explained, startedAt: string | undefined): st
   parts.push(
     started
       ? "`/retry` starts this step again; anything it hadn't pushed is thrown away."
-      : "Nothing was started, so no work was lost. `/retry` won't help until that is done.",
+      : (noWorkLost ?? "Nothing was started, so no work was lost. `/retry` won't help until that is done."),
   );
   return parts.join("\n\n");
 }
