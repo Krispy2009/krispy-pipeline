@@ -7,6 +7,7 @@ import {
   isSafeBranchName,
   promptFor,
   RunOutcomeSchema,
+  RUNS_SETUP,
   RunResult,
   sessionToResume,
   type RunRequest,
@@ -56,7 +57,7 @@ describe("RunResult", () => {
 });
 
 describe("why a run failed (#74)", () => {
-  const CODES = ["branch-in-the-way", "workspace", "no-token", "setup", "could-not-start", "usage-limit", "crashed", "no-result"];
+  const CODES = ["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start", "usage-limit", "crashed", "no-result"];
 
   it("the closed list is the one in the ledger's types, in the same order", () => {
     expect(FailureCodeSchema.options).toEqual(CODES);
@@ -116,6 +117,12 @@ describe("why a run failed (#74)", () => {
         expect(isSafeBranchName(name)).toBe(false);
       },
     );
+  });
+});
+
+describe("RUNS_SETUP (#76)", () => {
+  it("runs setup before the steps that write code, and not before planning or review", () => {
+    expect(RUNS_SETUP).toEqual({ pickup: false, build: true, review: false, fix: true });
   });
 });
 

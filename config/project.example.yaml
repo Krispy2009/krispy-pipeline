@@ -45,6 +45,18 @@ allowedTools:
   - Bash(pnpm typecheck)
   - Bash(pnpm lint)
   - Bash(pnpm test)
+# Run by the launcher, not by the agent, so they need no `allowedTools` rule. They run in order, in the run's fresh
+# worktree, before Claude starts, for `build` and `fix` runs only: `pickup` and `review` runs skip them, so a broken list
+# can't stop those. Each command is run with `/bin/sh -c`, with stdin closed, and with the launcher's environment minus
+# every GitHub token variable (GH_TOKEN, GITHUB_TOKEN, GH_HOST, ...), plus SLOT=1 for ${SLOT}. The launcher runs one job at
+# a time, so every ticket of a project shares slot 1 and its containers. They share the run's `limits.runMinutes` with
+# Claude. If one fails or times out, the run stops there: later commands and Claude never start, the log names the command
+# and shows its output (token removed), and the ticket gets a comment saying what to do. A process a command leaves
+# running in the background is stopped when that command ends, so use `docker compose up -d`, not `&`. One that detaches
+# into its own session (`setsid`) is not stopped: the launcher stops waiting for it a moment after the command ends.
+# Not a sandbox: a command runs as the launcher's user, so it could still ask `gh` for the token. List only commands you
+# trust, and know that on a `fix` they run in the PR's branch, so scripts a PR changed (an install script, say) run too.
+# The list is read when the launcher starts: restart it after changing it.
 setup:
   - docker compose -p widgets-slot${SLOT} up -d db
   - pnpm install --frozen-lockfile

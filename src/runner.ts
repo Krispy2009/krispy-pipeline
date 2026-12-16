@@ -16,6 +16,18 @@ import { FAILURE_CODES, type FailureCode, type History, type ProcessRef, type Ru
 export const RUNNER_COMMANDS = ["pickup", "build", "review", "fix"] as const;
 export type RunnerCommand = (typeof RUNNER_COMMANDS)[number];
 
+/**
+ * Which steps run the project's `setup` commands before Claude starts (#76). Only the steps that write code and run its
+ * checks need packages and a database; `pickup` and `review` don't, so they stay fast and still work when setup is broken.
+ * A `Record`, so a step added later doesn't compile until someone decides.
+ */
+export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
+  pickup: false,
+  build: true,
+  review: false,
+  fix: true,
+};
+
 /** Where the run works. A fresh branch from the default branch, or an existing branch such as a PR's head. */
 export type RunBranch = { kind: "new" } | { kind: "existing"; name: string };
 
@@ -111,9 +123,9 @@ export type LeftoverResult = "gone" | "stopped" | "unknown";
 /** Hooks a caller may give `run()`. */
 export interface RunHooks {
   /**
-   * Called once, as soon as the run's process exists, with what `stopLeftover` needs to find it again. The run waits for
-   * it. If it rejects, the run is stopped and ends `failed`: a process nobody has a record of is one that a restart
-   * could not find.
+   * Called for each process the run starts, as soon as it exists, with what `stopLeftover` needs to find it again: a
+   * `setup` command (#76) and then Claude each get a call, and the latest one counts. The run waits for it. If it
+   * rejects, the run is stopped and ends `failed`: a process nobody has a record of is one that a restart could not find.
    */
   onProcess?(process: ProcessRef): Promise<void>;
 }

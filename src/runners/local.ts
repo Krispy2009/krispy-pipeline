@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
 import {
   areCommentIds,
   promptFor,
+  RUNS_SETUP,
   RunResult,
   type LeftoverResult,
   type RunHooks,
@@ -13,7 +13,9 @@ import {
   type Runner,
 } from "../runner.js";
 import type { FailureCode, ProcessRef } from "../state.js";
-import { processIdentity, stopLeftover } from "./process.js";
+import { runChild } from "./child.js";
+import { stopLeftover } from "./process.js";
+import { runSetup, type SetupResult } from "./setup.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import {
   BranchInTheWayError,
@@ -281,6 +283,52 @@ export class LocalRunner implements Runner {
     ];
     const env = { ...scrubbedEnv(baseEnv), GH_TOKEN: token };
     const timeoutMs = this.#options.timeoutMs ?? project.limits.runMinutes * 60_000;
+    const graceMs = this.#options.killGraceMs ?? 5000;
+    const redactText = (text: string): string => stripControl(redact(text, [token]));
+    // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
+    // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
+    // person can look at it. The next run of the same ticket replaces it.
+    const cleanUp = async (outcome: RunResult["outcome"]): Promise<void> => {
+      await recordRunBranch(project.workdir, request.ticket, branchesBefore, baseEnv).catch((err: unknown) => {
+        log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
+      });
+      if (outcome !== "question" && outcome !== "failed") {
+        await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch((err: unknown) => {
+          log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
+        });
+      }
+    };
+
+    // The project's `setup` commands (#76), for the steps that write code. They and Claude share the run's time.
+    let claudeTimeoutMs = timeoutMs;
+    if (RUNS_SETUP[request.command] && project.setup.length > 0) {
+      const deadline = now() + timeoutMs;
+      const setup = await runSetup({
+        commands: project.setup,
+        cwd: worktree.path,
+        baseEnv,
+        deadline,
+        now,
+        graceMs,
+        signal,
+        // Output is kept with its line breaks. `log` takes the control characters out.
+        redactText: (text) => redact(text, [token]),
+        ...(hooks.onProcess === undefined ? {} : { onProcess: hooks.onProcess }),
+        log,
+      });
+      if (setup.kind !== "ok") {
+        const ended = describeSetup(request.command, request.ticket, setup);
+        log(ended.line);
+        await cleanUp(ended.outcome);
+        return finish(ended.outcome, undefined, null, ended.failureCode);
+      }
+      claudeTimeoutMs = deadline - now();
+      if (claudeTimeoutMs <= 0) {
+        log(`${request.command} #${request.ticket} ran out of time while its setup commands were running`);
+        await cleanUp("timeout");
+        return finish("timeout");
+      }
+    }
 
     const exit = await execute({
       bin: this.#options.claudeBin ?? "claude",
@@ -288,10 +336,10 @@ export class LocalRunner implements Runner {
       cwd: worktree.path,
       env,
       repo: project.repo,
-      timeoutMs,
-      graceMs: this.#options.killGraceMs ?? 5000,
+      timeoutMs: claudeTimeoutMs,
+      graceMs,
       signal,
-      redactText: (text) => stripControl(redact(text, [token])),
+      redactText,
       ...(hooks.onProcess === undefined ? {} : { onProcess: hooks.onProcess }),
       log,
     });
@@ -311,17 +359,7 @@ export class LocalRunner implements Runner {
       log(`${request.command} #${request.ticket} failed${exit.code === null ? "" : ` (exit ${exit.code})`}${detail === undefined ? "" : `: ${detail}`}`);
     }
 
-    await recordRunBranch(project.workdir, request.ticket, branchesBefore, baseEnv).catch((err: unknown) => {
-      log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
-    });
-
-    // A run that asked a question or failed keeps its worktree so a person can look at it. The next run of the same
-    // ticket replaces it.
-    if (outcome !== "question" && outcome !== "failed") {
-      await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch((err: unknown) => {
-        log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
-      });
-    }
+    await cleanUp(outcome);
     return finish(outcome, exit.summary, marker, failureCode);
   }
 
@@ -367,97 +405,59 @@ interface ExecuteOptions {
   log: (message: string) => void;
 }
 
-function killGroup(pid: number | undefined, signal: NodeJS.Signals): void {
-  if (pid === undefined) return;
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    // The group is already gone.
-  }
+/** Runs Claude as its own process group (see `runChild`) and reads its stream. */
+async function execute(options: ExecuteOptions): Promise<Execution> {
+  const reader = new StreamReader(options.repo);
+  let stderrTail = "";
+  const exit = await runChild({
+    bin: options.bin,
+    args: options.args,
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+    graceMs: options.graceMs,
+    signal: options.signal,
+    redactText: options.redactText,
+    onStdout: (chunk) => reader.write(chunk),
+    onStderr: (chunk) => {
+      stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL);
+    },
+    ...(options.onProcess === undefined ? {} : { onProcess: options.onProcess }),
+    log: options.log,
+  });
+  return {
+    ...(exit.stopped === undefined ? {} : { stopped: exit.stopped }),
+    code: exit.code,
+    ...(exit.spawnError === undefined ? {} : { spawnError: exit.spawnError }),
+    stderrTail: options.redactText(stderrTail),
+    summary: reader.end(),
+  };
 }
 
-/** Starts the child as its own process group leader and waits for it. Stops the whole group on timeout or abort. */
-function execute(options: ExecuteOptions): Promise<Execution> {
-  return new Promise((resolve) => {
-    const reader = new StreamReader(options.repo);
-    let stderrTail = "";
-    let spawnError: string | undefined;
-    let stopped: Execution["stopped"];
-    let code: number | null = null;
-    let settled = false;
-    let killTimer: NodeJS.Timeout | undefined;
-
-    const child = spawn(options.bin, options.args, {
-      cwd: options.cwd,
-      env: options.env,
-      detached: true,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    const pid = child.pid;
-
-    const stop = (reason: "timeout" | "cancelled" | "failed"): void => {
-      if (stopped !== undefined || settled) return;
-      stopped = reason;
-      killGroup(pid, "SIGTERM");
-      killTimer = setTimeout(() => killGroup(pid, "SIGKILL"), options.graceMs);
-    };
-    const timer = setTimeout(() => stop("timeout"), options.timeoutMs);
-    const onAbort = (): void => stop("cancelled");
-    options.signal.addEventListener("abort", onAbort, { once: true });
-    if (options.signal.aborted) onAbort();
-
-    // Tells the caller which process this is, so a restart can find it (#64). A process that is already gone has nothing
-    // to find. One that can't be recorded is stopped: a restart couldn't tell that it is still running.
-    const reporting: Promise<void> =
-      options.onProcess === undefined || pid === undefined
-        ? Promise.resolve()
-        : (async (): Promise<void> => {
-            try {
-              const identity = await processIdentity(pid);
-              if (identity !== null) await options.onProcess?.({ pgid: pid, identity });
-            } catch (err) {
-              options.log(`could not record the run's process: ${err instanceof Error ? err.message : "unexpected error"}`);
-              stop("failed");
-            }
-          })();
-
-    const settle = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      clearTimeout(killTimer);
-      options.signal.removeEventListener("abort", onAbort);
-      // Anything the run left behind in its group is stopped with it.
-      killGroup(pid, "SIGKILL");
-      const finished: Execution = {
-        ...(stopped === undefined ? {} : { stopped }),
-        code,
-        ...(spawnError === undefined ? {} : { spawnError }),
-        stderrTail: options.redactText(stderrTail),
-        summary: reader.end(),
-      };
-      // Not before the process is recorded, so the caller never sees the run end with a record still being written.
-      void reporting.then(() => resolve(finished));
-    };
-
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => reader.write(chunk));
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
-      stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL);
-    });
-    child.once("error", (err) => {
-      spawnError = options.redactText(err.message);
-      if (pid === undefined) settle();
-    });
-    child.once("exit", (exitCode) => {
-      code = exitCode;
-      // The leader is gone, so whatever is left in its group is stray. Without this, a stray holding the output pipe
-      // open would keep `close` from firing.
-      killGroup(pid, "SIGKILL");
-    });
-    child.once("close", settle);
-  });
+/**
+ * How a run that ended during setup (#76) is reported: how it ended, the line for the log, and the failure code. The line
+ * names the command and shows what it printed; `log` removes the token from it. A process that couldn't be recorded is a
+ * failed run with no code, as for Claude (#64): the command did nothing wrong.
+ */
+function describeSetup(
+  command: RunnerCommand,
+  ticket: number,
+  setup: Exclude<SetupResult, { kind: "ok" }>,
+): { outcome: "failed" | "timeout" | "cancelled"; line: string; failureCode?: FailureCode } {
+  const step = `${command} #${ticket}`;
+  const which = `setup command ${setup.position} of ${setup.total}: ${setup.command}`;
+  const shown = (name: string, text: string): string => (text.trim() === "" ? "" : `\n${name}: ${text.trim()}`);
+  if (setup.kind === "stopped") {
+    const outcome = setup.reason === "timeout" ? "timeout" : "cancelled";
+    const what = outcome === "timeout" ? "ran out of time during" : "was stopped during";
+    return { outcome, line: `${step} ${what} ${which}${shown("stdout", setup.stdout)}${shown("stderr", setup.stderr)}` };
+  }
+  const how =
+    setup.reason !== undefined ? `couldn't start (${setup.reason})` : setup.code === null ? "was ended by a signal" : `failed (exit ${setup.code})`;
+  const line = `${step}: ${which} ${how}; Claude Code was not started${shown("stdout", setup.stdout)}${shown("stderr", setup.stderr)}`;
+  return setup.unrecorded === true
+    ? { outcome: "failed", line: `${step}: could not record the process of ${which}` }
+    : { outcome: "failed", line, failureCode: "setup-command" };
 }
 
 /** A system error's code (`ENOSPC`), for the log line, when an error isn't one of the worktree's own. Never its message. */

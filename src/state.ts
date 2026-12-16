@@ -90,6 +90,7 @@ export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled
  * - `workspace`: the copy of the repo couldn't be prepared (a failed fetch, a missing branch, a full disk);
  * - `no-token`: the GitHub token couldn't be read;
  * - `setup`: the project's settings on the launcher machine need fixing;
+ * - `setup-command` (#76): one of the project's `setup` commands failed, so Claude Code wasn't started;
  * - `could-not-start`: Claude Code couldn't be started;
  * - `usage-limit`: Claude Code hit its usage limit;
  * - `crashed`: Claude Code stopped with an error or without a final result;
@@ -100,6 +101,7 @@ export const FAILURE_CODES = [
   "workspace",
   "no-token",
   "setup",
+  "setup-command",
   "could-not-start",
   "usage-limit",
   "crashed",
