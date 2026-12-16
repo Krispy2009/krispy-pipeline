@@ -71,6 +71,7 @@ const prState = (over: Partial<PrState> = {}): PrState => ({
   headSha: SHA_A,
   headRef: HEAD_REF,
   checks: "green",
+  conflict: "none",
   reviews: [],
   unresolvedThreads: 0,
   ...over,

@@ -136,7 +136,7 @@ function block(title: string, m: Metrics): string[] {
     `${pad("tickets")}${m.tickets}`,
     `${pad("review rounds")}mean ${num(m.reviewRounds.mean)}, max ${num(m.reviewRounds.max)}, over ${plural(m.reviewRounds.tickets, "ticket")}${rounds === "" ? "" : ` (${rounds})`}`,
     `${pad("first-pass yield")}${percent(m.firstPassYield.rate)} (${m.firstPassYield.clean} of ${plural(m.firstPassYield.reviewed, "reviewed ticket")} had no fix after the first review)`,
-    `${pad("loop tax")}${percent(m.loopTax.rate)} (${hours(m.loopTax.loopHours)} of ${hours(m.loopTax.totalHours)} in review and fix runs)`,
+    `${pad("loop tax")}${percent(m.loopTax.rate)} (${hours(m.loopTax.loopHours)} of ${hours(m.loopTax.totalHours)} in review, fix and sync runs)`,
     ...worst.map((t) => `${pad("")}  ${t.ticket}: ${percent(t.rate)} of ${hours(t.totalHours)}`),
     `${pad("human touch rate")}${percent(m.humanTouch.rate)} (${m.humanTouch.touched} of ${plural(m.humanTouch.tickets, "ticket")} needed a person)`,
     `${pad("human wait")}p50 ${hours(m.humanWait.p50Hours)}, p90 ${hours(m.humanWait.p90Hours)}, total ${hours(m.humanWait.totalHours)} over ${plural(m.humanWait.n, "wait")}, ${m.humanWait.open} open`,

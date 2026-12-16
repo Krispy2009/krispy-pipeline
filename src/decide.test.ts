@@ -111,6 +111,7 @@ const pr = (over: Partial<PrState> = {}): PrState => ({
   headSha: SHA_A,
   headRef: "krispy/1-widgets",
   checks: "green",
+  conflict: "none",
   reviews: [],
   unresolvedThreads: 0,
   ...over,
@@ -3545,6 +3546,178 @@ describe("the sweep (#65)", () => {
     );
     expect(decision.action).toBe("handback");
     expect(JSON.stringify(decision)).not.toContain("PLANTED");
+  });
+});
+
+// ---- A conflicting PR (#66) ----
+
+describe("a PR that conflicts with its base branch (#66)", () => {
+  const NOW = Date.parse("2026-12-10T12:00:00Z");
+  const BASE_1 = "d".repeat(40);
+  const BASE_2 = "e".repeat(40);
+  const sweep = (): DecideEvent => ({ type: "sweep", repo: REPO, id: `sweep:${REPO}:${ISSUE}:${NOW}`, issue: ISSUE, now: NOW });
+  const conflicting = (over: Partial<PrState> = {}): Partial<PrState> => ({ conflict: "conflicting", baseSha: BASE_1, ...over });
+  const sync = (outcome: RunRecord["outcome"] = "done", over: Partial<RunRecord> = {}): RunRecord =>
+    run("sync", { headSha: SHA_A, baseSha: BASE_1, outcome, ...over });
+  const syncDecision = { action: "sync", issue: ISSUE, pr: PR, sha: SHA_A, baseSha: BASE_1 } as const;
+  const approved = (over: Partial<PrState> = {}): TicketState => withPr([review(1, "approve", SHA_A)], conflicting(over));
+  const changes = (over: Partial<PrState> = {}): TicketState => withPr([review(1, "changes", SHA_A)], conflicting(over));
+  const reviewedHistory: History = [...builtLedger, reviewRun([1])];
+  /** The hand-back that tells a person about a run that didn't finish, so the sweep gets past it to the conflict. */
+  const told = (of: RunRecord): RunRecord => run("handback", { commentIds: [800], failedRunId: runFinishedId(of) });
+  const decideSweep = (state: TicketState, history: History = []): Decision => decide(sweep(), state, history, config);
+
+  describe("what a sweep starts", () => {
+    it("an unreviewed head → a sync, not a review", () => {
+      expect(decideSweep(withPr([], conflicting()), builtLedger)).toMatchObject(syncDecision);
+    });
+    it("an approved head → a sync, not a merge", () => {
+      expect(decideSweep(approved(), reviewedHistory)).toMatchObject(syncDecision);
+    });
+    it("a head with changes asked for → a sync, not a fix", () => {
+      expect(decideSweep(changes(), reviewedHistory)).toMatchObject(syncDecision);
+    });
+    it("a conflict that GitHub hasn't worked out yet starts nothing", () => {
+      const state = approved({ conflict: "unknown", baseSha: undefined });
+      expect(decideSweep(state, reviewedHistory).action).not.toBe("sync");
+      expect(decideSweep(state, reviewedHistory).action).not.toBe("merge");
+    });
+    it("a conflict with no base-branch tip on record starts nothing", () => {
+      expect(decideSweep(approved({ baseSha: undefined }), reviewedHistory).action).toBe("ignore");
+    });
+    it("a ticket whose label was removed starts nothing", () => {
+      expect(decideSweep({ ...approved(), labels: [] }, reviewedHistory).action).toBe("ignore");
+    });
+    it("a ticket with a /stop starts nothing", () => {
+      const state = approved();
+      expect(decideSweep({ ...state, comments: [...state.comments, comment(700, "/stop")] }, reviewedHistory).action).toBe("ignore");
+    });
+  });
+
+  describe("one automatic sync for a head and a base branch tip", () => {
+    it.each(["done", "failed", "timeout", "cancelled"] as const)("a %s sync of this head and base → no second one", (outcome) => {
+      const decision = decideSweep(approved(), [...reviewedHistory, sync(outcome)]);
+      expect(decision.action).not.toBe("sync");
+      expect(decision.action).not.toBe("merge");
+    });
+    it("a sync that finished and left the conflict is handed back once", () => {
+      const decision = decideSweep(approved(), [...reviewedHistory, sync("done")]);
+      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict-left:${PR}:${SHA_A}:${BASE_1}` });
+      expect(decision).not.toHaveProperty("sha");
+      const told = run("handback", { commentIds: [800], failedRunId: `conflict-left:${PR}:${SHA_A}:${BASE_1}` });
+      expect(decideSweep(approved(), [...reviewedHistory, sync("done"), told]).action).toBe("ignore");
+    });
+    it("a base branch that moved is a new pair → a new sync", () => {
+      const failed = sync("failed");
+      const history = [...reviewedHistory, failed, told(failed)];
+      expect(decideSweep(approved({ baseSha: BASE_2 }), history)).toMatchObject({ ...syncDecision, baseSha: BASE_2 });
+    });
+    it("a new head is a new pair → a new sync", () => {
+      const state = withPr([review(1, "approve", SHA_A)], conflicting({ headSha: SHA_B }));
+      expect(decideSweep(state, [...reviewedHistory, sync("done")])).toMatchObject({ ...syncDecision, sha: SHA_B });
+    });
+    it("a sync that stopped to ask waits for the answer, however far the base branch moves", () => {
+      const asking = sync("question");
+      expect(decideSweep(approved({ baseSha: BASE_2 }), [...reviewedHistory, asking, told(asking)]).action).toBe("ignore");
+    });
+    it("a fix of this head that stopped to ask also waits", () => {
+      const fix = run("fix", { headSha: SHA_A, outcome: "question" });
+      expect(decideSweep(changes(), [...reviewedHistory, fix, told(fix)]).action).toBe("ignore");
+    });
+  });
+
+  describe("with every agent review used (ADR 0009)", () => {
+    const used: History = [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C)];
+    const reviews = [review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)];
+    const state = (head = SHA_C): TicketState => withPr(reviews, conflicting({ headSha: head }));
+    it("hands back once and starts no sync", () => {
+      const decision = decideSweep(state(), used);
+      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict:${PR}` });
+      expect(decision).not.toHaveProperty("sha");
+      const told = run("handback", { commentIds: [800], failedRunId: `conflict:${PR}` });
+      expect(decideSweep(state(), [...used, told]).action).toBe("ignore");
+    });
+    it("says nothing more on a new head", () => {
+      const told = run("handback", { commentIds: [800], failedRunId: `conflict:${PR}` });
+      expect(decideSweep(state(SHA_B), [...used, told]).action).toBe("ignore");
+    });
+  });
+
+  describe("the other events", () => {
+    it("a new head that conflicts → a sync", () => {
+      expect(decide(headEvent(SHA_A), withPr([], conflicting()), builtLedger, config)).toMatchObject(syncDecision);
+    });
+    it("a finished review → a sync, before the verdict is acted on", () => {
+      const state = changes();
+      expect(decide(finished(), state, reviewedHistory, config)).toMatchObject(syncDecision);
+    });
+    it("checks completing start nothing on a conflicting PR", () => {
+      const decision = decide(checksEvent(SHA_A), approved(), reviewedHistory, config);
+      expect(decision.action).not.toBe("sync");
+      expect(decision.action).not.toBe("merge");
+    });
+    it("a /retry after a failed sync → the sync again, whatever the pair's history", () => {
+      const state = prWith([review(1, "approve", SHA_A)], [retryCmd()], conflicting(), { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(prEvent(), state, [...reviewedHistory, sync("failed")], config)).toMatchObject({ ...syncDecision, retryCommentId: RETRY });
+    });
+    it("a /retry on a PR that no longer conflicts → a reply, no run", () => {
+      const state = prWith([review(1, "approve", SHA_A)], [retryCmd()], { conflict: "none" }, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(prEvent(), state, [...reviewedHistory, sync("failed")], config)).toMatchObject({ action: "reply", retryCommentId: RETRY });
+    });
+    it("a /retry while GitHub hasn't worked the conflict out → a reply asking to try again", () => {
+      const state = prWith([review(1, "approve", SHA_A)], [retryCmd()], { conflict: "unknown" }, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(prEvent(), state, [...reviewedHistory, sync("failed")], config)).toMatchObject({ action: "reply", retryCommentId: RETRY });
+    });
+  });
+
+  describe("the merge gate", () => {
+    const merged = (conflict: PrState["conflict"]): Decision =>
+      decide(finished(), withPr([review(1, "approve", SHA_A)], { conflict }), reviewedHistory, config);
+    it("merges a PR that merges cleanly", () => {
+      expect(merged("none")).toMatchObject({ action: "merge", pr: PR, sha: SHA_A });
+    });
+    it.each(["conflicting", "unknown"] as const)("does not merge a %s PR, and hands nothing back", (conflict) => {
+      const decision = merged(conflict);
+      expect(decision.action).not.toBe("merge");
+      expect(decision.action).not.toBe("handback");
+    });
+  });
+
+  describe("checkResume of a sync", () => {
+    const claim = (over: Partial<Claim> = {}): Claim => ({
+      runId: "run-1",
+      key: `${REPO}:${ISSUE}:sync:${PR}:${SHA_A}:${BASE_1}`,
+      repo: REPO,
+      issue: ISSUE,
+      command: "sync",
+      state: "running",
+      attempt: 1,
+      machine: "box",
+      queuedAt: "2026-12-13T10:00:00.000Z",
+      pr: PR,
+      headSha: SHA_A,
+      baseSha: BASE_1,
+      ...over,
+    });
+    const resume = (c: Claim, state: TicketState, history: History = reviewedHistory) => checkResume(c, state, history, config);
+    it("a conflicting PR with the same head → run, carrying the base tip", () => {
+      expect(resume(claim(), approved())).toMatchObject({ action: "run" });
+    });
+    it("a conflict GitHub hasn't worked out yet still runs", () => {
+      expect(resume(claim(), approved({ conflict: "unknown" }))).toMatchObject({ action: "run" });
+    });
+    it.each([
+      ["the PR no longer conflicts", approved({ conflict: "none" })],
+      ["the head moved", approved({ headSha: SHA_B })],
+      ["the PR is closed", approved({ open: false })],
+      ["a different PR is open", approved({ number: PR + 1 })],
+      ["the label is gone", { ...approved(), labels: [] }],
+    ])("%s → drop", (_name, state) => {
+      expect(resume(claim(), state)).toMatchObject({ action: "drop" });
+    });
+    it("no PR → drop", () => {
+      expect(resume(claim(), ticket())).toMatchObject({ action: "drop" });
+    });
   });
 });
 

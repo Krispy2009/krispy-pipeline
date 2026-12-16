@@ -65,6 +65,7 @@ function cancelledRecord(claim: Claim): RunRecord {
     ...(claim.answerCommentIds === undefined || claim.answerCommentIds.length === 0 ? {} : { answerCommentIds: [...claim.answerCommentIds] }),
     ...(claim.command === "build" && claim.planId !== undefined ? { planId: claim.planId } : {}),
     ...(claim.headSha === undefined ? {} : { headSha: claim.headSha }),
+    ...(claim.command !== "sync" || claim.baseSha === undefined ? {} : { baseSha: claim.baseSha }),
   };
 }
 
@@ -164,7 +165,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
           : undefined;
   if (verdict.action !== "run" || why !== undefined) {
     const reason = why ?? "";
-    const onPr = (claim.command === "review" || claim.command === "fix") && state.pr?.open === true;
+    const onPr = (claim.command === "review" || claim.command === "fix" || claim.command === "sync") && state.pr?.open === true;
     log.warn(`a claim left behind goes back to a person: ${reason}`, { mark: "handback", ...where });
     await deps.handback(
       project,
@@ -194,6 +195,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     ...(next.planId === undefined ? {} : { planId: next.planId }),
     ...(next.pr === undefined ? {} : { pr: next.pr }),
     ...(next.headSha === undefined ? {} : { sha: next.headSha }),
+    ...(next.baseSha === undefined ? {} : { baseSha: next.baseSha }),
     ...(next.triggerCommentId === undefined ? {} : { triggerCommentId: next.triggerCommentId }),
     ...(next.triggerReactionId === undefined ? {} : { triggerReactionId: next.triggerReactionId }),
     ...(next.retryCommentId === undefined ? {} : { retryCommentId: next.retryCommentId }),
