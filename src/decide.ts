@@ -1,4 +1,4 @@
-import { parseCommand } from "./commands.js";
+import { nearMiss, parseCommand, type CommandName } from "./commands.js";
 import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import { lastMarker, parseMarkers } from "./markers.js";
@@ -303,17 +303,67 @@ function onComment(
   if (!isAllowlisted(config, comment.authorId)) return ignore("the comment's author isn't allowlisted");
   if (!state.open) return ignore("the issue is closed");
   const command = parseCommand(comment.body);
+  // Not a command, but it looks like one that was mistyped (#87): say so once, and start or stop nothing.
+  const missed = command === undefined ? nearMiss(comment.body) : undefined;
   if (onPr) {
     // `/stop`, `/approve` and `/changes` count on the issue only: the plan and every `/stop` rule are read from there.
     if (command?.name === "retry" || command?.name === "answer") return onRestart(command, comment, state, runs, config, true);
+    if (missed === "retry" || missed === "answer") return onNearMiss(missed, comment, state, runs, config, true);
     return ignore("only /retry and /answer count on the PR conversation");
   }
+  if (missed !== undefined) return onNearMiss(missed, comment, state, runs, config, false);
   if (command === undefined) return onPossibleHandPostedPlan(comment, state, runs, config);
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
   if (command.name === "retry" || command.name === "answer") return onRestart(command, comment, state, runs, config, false);
   // Nothing to start: `haltReason()` reads the /stop wherever a later step is decided (ADR 0010).
   return ignore("/stop: no further step starts on this ticket");
+}
+
+// ---- A command that looks mistyped (#87) ----
+
+const NOT_UNDERSTOOD = "I didn't understand that as a command, so nothing was started or stopped";
+const POST_NEW = "An edit to a comment isn't read";
+
+/** The reply for each mistyped command: fixed words, the accepted form, and "post a new comment". Nothing from the comment. */
+const NEAR_MISS_REPLY: Record<CommandName, string> = {
+  approve:
+    `${NOT_UNDERSTOOD}. To approve the latest plan, post a new comment that says exactly \`/approve\` (or \`/approve\` and the plan's ID), ` +
+    `or give the plan a 👍. ${POST_NEW}`,
+  changes: `${NOT_UNDERSTOOD}. To ask for a new plan, post a new comment that starts with \`/changes\` and says what to change. ${POST_NEW}`,
+  answer: `${NOT_UNDERSTOOD}. To answer a question, post a new comment that starts with \`/answer\` and gives your decision. ${POST_NEW}`,
+  stop: `${NOT_UNDERSTOOD}. To stop the ticket, post a new comment that says exactly \`/stop\`, or remove the trigger label. ${POST_NEW}`,
+  retry: `${NOT_UNDERSTOOD}. To start the last step again, post a new comment that says exactly \`/retry\`. ${POST_NEW}`,
+};
+
+/**
+ * A comment that isn't a command but looks like a mistyped one (`/approve.`, `/aprove`): the caller has checked the
+ * author's numeric ID, that the launcher didn't post it, that it wasn't acted on and that the issue is open. It is never
+ * acted on as the command it resembles. It gets one `reply` in fixed words, which never quote the comment, recorded
+ * against the comment so an edit or a repeated event isn't answered twice. A ticket that is stopped or has lost its
+ * trigger label gets none, as for `/retry`. On the PR conversation only `/retry` and `/answer` are answered, because the
+ * other commands don't count there even when they are spelled right.
+ */
+function onNearMiss(
+  name: CommandName,
+  comment: Comment,
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+  typedOnPr: boolean,
+): Decision {
+  // With a PR open the default position stands (the approval the build ran on); before it, a `/stop` after the latest plan.
+  const halted = state.pr?.open
+    ? haltReason(state, runs, config)
+    : haltReason(state, runs, config, latestPlan(state, runs)?.index ?? -1);
+  if (halted !== undefined) return ignore(halted);
+  return {
+    action: "reply",
+    reason: NEAR_MISS_REPLY[name],
+    issue: state.issue,
+    retryCommentId: comment.id,
+    ...(typedOnPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+  };
 }
 
 /** A comment of the ticket's, on the issue or on its PR's conversation, by ID. `undefined` when it is gone. */
