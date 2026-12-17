@@ -213,6 +213,28 @@ const labelRows: Row[] = [
     history: [1, 2, 3].map((n) => run("pickup", { repo: "acme/gadgets", commentIds: [n] })),
     expected: pickup,
   },
+  // A label the sweep already planned from, delivered again after a restart emptied the deduper (#82)
+  {
+    name: "a plan run that ended after the label was added → ignore",
+    event: labelled(),
+    state: ticket(),
+    history: [run("pickup", { commentIds: [1], finishedAt: "2026-11-29T06:30:00Z" })],
+    expected: ignore,
+  },
+  {
+    name: "a plan run that ended before the label was added again → pickup",
+    event: labelled(),
+    state: ticket(),
+    history: [run("pickup", { commentIds: [1], finishedAt: "2026-11-29T05:30:00Z" })],
+    expected: pickup,
+  },
+  {
+    name: "a crash-cancelled plan run with only a start time after the label → ignore",
+    event: labelled(),
+    state: ticket(),
+    history: [run("pickup", { outcome: "cancelled", startedAt: "2026-11-29T06:10:00Z" })],
+    expected: ignore,
+  },
 ];
 
 const approveRows: Row[] = [
@@ -3791,6 +3813,59 @@ describe("the sweep (#65)", () => {
       expected: { action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") },
     }),
 
+    // A step the launcher recorded as cancelled after a crash has a start time and nothing else (#82)
+    {
+      name: "a /retry after a crash-cancelled build with only a start time → build again, from that comment",
+      state: planned([approval, said("/retry", 900, 10)]),
+      history: [...planLedger, run("build", { outcome: "cancelled", planId: PLAN1, startedAt: ago(21) })],
+      expected: { action: "build", planId: PLAN1, retryCommentId: 900 },
+    },
+    {
+      name: "an /approve after a crash-cancelled build with only a start time → build",
+      state: planned([said(`/approve ${PLAN1}`, 501, 10)]),
+      history: [...planLedger, run("build", { outcome: "cancelled", planId: PLAN1, startedAt: ago(21) })],
+      expected: { action: "build", planId: PLAN1, triggerCommentId: 501 },
+    },
+    {
+      name: "a /changes after a crash-cancelled build with only a start time → pickup, from that comment",
+      state: planned([said("/changes more detail", 501, 10)]),
+      history: [...planLedger, run("build", { outcome: "cancelled", planId: PLAN1, startedAt: ago(21) })],
+      expected: { action: "pickup", triggerCommentId: 501 },
+    },
+    {
+      name: "a /retry from before a crash-cancelled run started is not new → nothing",
+      state: planned([approval, said("/retry", 900, 30)]),
+      history: [...planLedger, run("build", { outcome: "cancelled", planId: PLAN1, startedAt: ago(21) })],
+      expected: none,
+    },
+
+    // A person who stopped the ticket after a failed run isn't told it failed (#82)
+    {
+      name: "a failed pickup and a /stop after it → nothing is said",
+      state: ticket({ comments: [said("/stop", 600, 10)] }),
+      history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })],
+      expected: none,
+    },
+    {
+      name: "a failed pickup and a /stop from before it → handback",
+      state: ticket({ comments: [said("/stop", 600, 40)] }),
+      history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "handback", issue: ISSUE },
+    },
+    {
+      name: "a failed pickup and a stranger's /stop after it → handback",
+      state: ticket({ comments: [said("/stop", 600, 10, STRANGER)] }),
+      history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "handback", issue: ISSUE },
+    },
+    {
+      name: "a failed pickup, a /stop, then the label added again → pickup",
+      event: sweep({ label: added(HUMAN, 5) }),
+      state: ticket({ comments: [said("/stop", 600, 10)] }),
+      history: [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })],
+      expected: { action: "pickup" },
+    },
+
     // Stopped, or label removed → nothing
     { name: "label removed → nothing", state: planned([approval], { labels: [] }), history: planLedger, expected: none },
     { name: "issue closed → nothing", state: planned([approval], { open: false }), history: planLedger, expected: none },
@@ -3830,6 +3905,13 @@ describe("the sweep (#65)", () => {
     ]) {
       expect(names, phrase).toContain(phrase);
     }
+  });
+
+  it("the event path still reports a failed run on a stopped ticket (#82)", () => {
+    const state = ticket({ comments: [said("/stop", 600, 10)] });
+    const history = [run("pickup", { outcome: "failed", startedAt: ago(21), finishedAt: ago(20) })];
+    const event = finished({ command: "pickup", outcome: "failed" });
+    expect(decide(event, state, history, config)).toMatchObject({ action: "handback", issue: ISSUE });
   });
 
   it("is not a source event: no source can send it", () => {

@@ -1063,7 +1063,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       idleMs: decision.idleMs,
     });
     await act(project, decision, state, event);
-    // A plan started from the label has answered that label's doorbell, so one that rings late starts no second plan.
+    // A plan started from the label has answered that label's doorbell, so one that rings late starts no second plan. This
+    // only saves a read: the deduper is in memory, and after a restart `decide()` holds the same line from the ledger (#82).
     if (decision.action === "pickup" && decision.triggerCommentId === undefined && label !== undefined) {
       deduper.record({
         type: "labelled",

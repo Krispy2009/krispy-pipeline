@@ -251,6 +251,10 @@ function onLabelled(
   if (!state.labels.some((label) => label.toLowerCase() === wanted)) return ignore("the trigger label is no longer on the issue");
   if (!isAllowlisted(config, event.actorId)) return ignore("the label was added by an ID that isn't allowlisted");
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
+  // The deduper is in memory, so a restart forgets a label the sweep already planned from (#82): the ledger is what holds.
+  // `unknown` (a `pickup` with no time) doesn't stop a label event, as before.
+  const at = timeOf(event.labelledAt);
+  if (at !== undefined && labelActedOn(at, runs) === "yes") return ignore("a plan run already acted on this label");
   return pickupOrHandback(state, runs, config, undefined);
 }
 
@@ -1498,7 +1502,13 @@ export function approvedReviewIds(state: TicketState, history: History, repo: st
 
 // ---- The sweep (#65) ----
 
-/** A ticket that changed less than this long ago is left to the normal path, so the rescue log shows only real misses. */
+/**
+ * A ticket that changed less than this long ago is left to the normal path, so the rescue log shows mostly real misses. Not
+ * only: `idleSince()` sees comments, recorded runs and the label, and nothing else (#82). A new PR head, checks turning
+ * green and a 👍 can all be the first step a round takes within seconds of the change, so a review or conflict fix of a
+ * new head, a merge or failing-checks hand-back after checks finish, and a build from a 👍 can be logged as a
+ * `sweep rescue` without a missed event, with an `idleMs` counted from the last thing it can see.
+ */
 export const SWEEP_QUIET_MS = 2 * 60_000;
 /** How long an approved PR may wait on checks that are `pending` or `unknown` before a person is told. */
 export const STUCK_CHECKS_MS = 60 * 60_000;
@@ -1560,7 +1570,11 @@ function owedStep(event: Sweep, state: TicketState, runs: readonly RunRecord[], 
   return sweepPr(event, state, runs, config, stuck);
 }
 
-/** A comment's ID is higher than every comment the launcher posted about `stuck` since; with none recorded, it is later in time. */
+/**
+ * A comment's ID is higher than every comment the launcher posted about `stuck` since; with none recorded, it is later in
+ * time than the run's end, or its start when it has no end (#82: a run `recover.ts` recorded as `cancelled` has neither
+ * comments nor a `finishedAt`, and without the fallback no comment would ever count as newer).
+ */
 function newerThan(stuck: RunRecord, runs: readonly RunRecord[]): (comment: Comment) => boolean {
   // A `review` run lists review IDs, which are not comment IDs and can't be compared with them.
   const ids = runs
@@ -1568,7 +1582,7 @@ function newerThan(stuck: RunRecord, runs: readonly RunRecord[]): (comment: Comm
     .filter((run) => run.command !== "review")
     .flatMap((run) => run.commentIds);
   const boundary = ids.length === 0 ? undefined : ids.reduce((a, b) => Math.max(a, b));
-  const end = timeOf(stuck.finishedAt);
+  const end = timeOf(stuck.finishedAt) ?? timeOf(stuck.startedAt);
   return (comment) => {
     if (boundary !== undefined) return comment.id > boundary;
     const at = timeOf(comment.createdAt);
@@ -1626,6 +1640,9 @@ function sweepCommand(event: Sweep, state: TicketState, runs: readonly RunRecord
 function missingHandback(stuck: RunRecord, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
   if (stuck.outcome === "cancelled") return undefined;
   if (stuck.runId !== undefined && runs.some((run) => run.command === "handback" && run.failedRunId === stuck.runId)) return undefined;
+  // A person who stopped the ticket after the run doesn't need to be told it failed (#82). Only here: the event path still
+  // reports a failure on a stopped ticket, on purpose (`onFailedRun`).
+  if (stoppedAfter(state, runs, config, timeOf(stuck.finishedAt) ?? timeOf(stuck.startedAt))) return undefined;
   const decision = onRunFinished(
     {
       type: "run-finished",
@@ -1689,20 +1706,38 @@ function sweepLabel(event: Sweep, state: TicketState, runs: readonly RunRecord[]
   if (label === undefined || !isAllowlisted(config, label.actorId) || state.pr?.open) return undefined;
   const at = timeOf(label.at);
   if (at === undefined) return undefined;
-  const lastPickup = runs.filter((run) => run.command === "pickup").at(-1);
-  if (lastPickup !== undefined) {
-    const acted = timeOf(lastPickup.finishedAt) ?? timeOf(lastPickup.startedAt);
-    if (acted === undefined || acted >= at) return undefined;
-  }
-  const launcher = postedByLauncher(runs);
-  const stopped = state.comments.some((comment) => {
-    if (!isHumanCommand(comment, launcher, config) || parseCommand(comment.body)?.name !== "stop") return false;
-    const posted = timeOf(comment.createdAt);
-    return posted === undefined || posted > at;
-  });
-  if (stopped) return undefined;
+  // A `pickup` with no time on record counts as having acted on it: with nothing to compare, the sweep starts nothing.
+  if (labelActedOn(at, runs) !== "no") return undefined;
+  if (stoppedAfter(state, runs, config, at)) return undefined;
   const decision = pickupOrHandback(state, runs, config, undefined);
   return decision.action === "ignore" ? undefined : decision;
+}
+
+/**
+ * Whether a `pickup` already acted on a label added at `at` (#82): the latest `pickup` ended (or, with no end, started) at
+ * or after it. `unknown` is a `pickup` with no time on record. Shared by `sweepLabel()` and `onLabelled()`, so a label event
+ * that rings again after a restart, when the deduper is empty, starts no second plan.
+ */
+function labelActedOn(at: number, runs: readonly RunRecord[]): "yes" | "no" | "unknown" {
+  const lastPickup = runs.filter((run) => run.command === "pickup").at(-1);
+  if (lastPickup === undefined) return "no";
+  const acted = timeOf(lastPickup.finishedAt) ?? timeOf(lastPickup.startedAt);
+  if (acted === undefined) return "unknown";
+  return acted >= at ? "yes" : "no";
+}
+
+/**
+ * A person's `/stop` posted after `at` (ms since the epoch), by an allowlisted numeric ID and not one a launcher run posted
+ * (#82). A `/stop` with no time on record counts as after, and so does any `/stop` when `at` is unknown: the sweep stays
+ * quiet when it can't tell.
+ */
+function stoppedAfter(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, at: number | undefined): boolean {
+  const launcher = postedByLauncher(runs);
+  return state.comments.some((comment) => {
+    if (!isHumanCommand(comment, launcher, config) || parseCommand(comment.body)?.name !== "stop") return false;
+    const posted = timeOf(comment.createdAt);
+    return at === undefined || posted === undefined || posted > at;
+  });
 }
 
 /**
