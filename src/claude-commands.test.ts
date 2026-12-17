@@ -341,7 +341,7 @@ describe("the commands in claude/", () => {
 
     it.each(SAVING)("%s says that a setup command can cause a conflict, and what the cleanup drops (#83)", (file) => {
       const section = saved(file);
-      expect(section).toMatch(/`saved=conflict`: the edits didn't apply\. Either the (?:default branch|PR's branch) moved, or one of the project's `setup` commands changed a file the edits also touch/);
+      expect(section).toMatch(/`saved=conflict`: the edits didn't apply\. Either the (?:default branch|PR's branch) moved, or one of the project's `setup` commands changed the same lines of a file the edits also touch/);
       expect(section).toMatch(/dropped what `setup` changed in tracked files and any unignored files it created; ignored files, such as installed packages, stay/);
     });
 

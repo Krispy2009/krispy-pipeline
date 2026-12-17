@@ -17,7 +17,7 @@ import {
 import type { FailureCode, ProcessRef } from "../state.js";
 import { runChild } from "./child.js";
 import { stopLeftover } from "./process.js";
-import { copyOlder, discardWork, pruneSavedWork, restoreWork, saveWork, type SavedKey } from "./saved.js";
+import { copyOlder, discardWork, pruneSavedWork, restoreWork, saveWork, snapshotSetup, type SavedKey, type SetupSnapshot } from "./saved.js";
 import { runSetup, type SetupResult } from "./setup.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import {
@@ -304,6 +304,8 @@ export class LocalRunner implements Runner {
     let restored: "none" | SavedWork = "none";
     // Whether the worktree got the older patches (#83), the ones that never applied, to read.
     let older = false;
+    // The worktree as the project's `setup` commands left it (#93), so what they changed isn't saved as the run's own edits.
+    let afterSetup: SetupSnapshot | undefined;
     // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
     // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
     // person can look at it. The next run of the same ticket replaces it. Edits a question leaves are saved first (#77),
@@ -314,7 +316,9 @@ export class LocalRunner implements Runner {
         log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
       if (savedKey !== undefined && outcome === "question") {
-        await saveWork(project.workdir, worktree, savedKey, baseEnv, { unapplied: restored === "conflict" }).then(
+        // After a conflict the clean-up has already dropped what setup changed, so there is nothing to subtract (#93).
+        const options = { unapplied: restored === "conflict", ...(afterSetup === undefined || restored === "conflict" ? {} : { afterSetup }) };
+        await saveWork(project.workdir, worktree, savedKey, baseEnv, options).then(
           (saved) => log(saved === "saved" ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`),
           (err: unknown) => log(`could not save the edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
         );
@@ -360,6 +364,14 @@ export class LocalRunner implements Runner {
     // without its lockfile would fail `pnpm install --frozen-lockfile` on every restart, before Claude could mend it, and
     // setup shouldn't run code nobody has reviewed.
     if (savedKey !== undefined) {
+      // Note what setup left before the edits go on, so a later save leaves it out (#93). Without a note the run still works:
+      // the save then holds setup's changes too, as it did before.
+      if (project.setup.length > 0) {
+        afterSetup = await snapshotSetup(worktree, baseEnv).catch((err: unknown) => {
+          log(`could not note what the setup commands of ${request.command} #${request.ticket} changed: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`);
+          return undefined;
+        });
+      }
       try {
         restored = await restoreWork(project.workdir, worktree, savedKey, baseEnv);
         older = await copyOlder(project.workdir, worktree, savedKey);
