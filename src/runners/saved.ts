@@ -55,6 +55,19 @@ export function olderPath(workdir: string, key: SavedKey): string {
   return join(resolve(workdir), SAVED_DIR, `${savedStem(key)}-older.patch`);
 }
 
+/**
+ * What the worktree looked like once the project's `setup` commands had run (#93), before Claude started: the commit it was
+ * on, and a tree of everything in it, untracked files included and ignored ones not. A patch is measured from this, for the
+ * paths setup changed, so setup's own changes are not saved as the run's: the next run's setup makes them again, and a
+ * saved copy would clash with them.
+ */
+export interface SetupSnapshot {
+  /** The commit the worktree was on. */
+  head: string;
+  /** The tree of the working files, as `git add -A` would stage them. */
+  tree: string;
+}
+
 export interface SaveOptions {
   /**
    * The run's saved edits didn't apply (`conflict`), so the patch on disk is only there, and the run started from a clean
@@ -62,12 +75,94 @@ export interface SaveOptions {
    * new patch, and the one that didn't apply is moved to the older file (#83), after any that are already there.
    */
   unapplied?: boolean;
+  /**
+   * The worktree as setup left it (#93). With it, a path setup changed is measured from the snapshot, not from the start,
+   * so the patch holds only what the run did. Leave it out after a `conflict`: the clean-up that follows one has already
+   * dropped what setup changed, so there is nothing to subtract.
+   */
+  afterSetup?: SetupSnapshot;
+  /** Called when `afterSetup` couldn't be used and the patch was measured from the merge base, so it includes setup's changes. */
+  onSetupNoteFailed?: (error: unknown) => void;
+}
+
+/** The object name git gives a path that isn't there. */
+const NO_OBJECT = /^0+$/;
+/** How many paths go to one `git update-index`, so a long list can't overflow the command line. */
+const PATHS_PER_COMMAND = 100;
+
+/**
+ * Notes what the worktree holds after `setup` (#93), for `saveWork` to subtract. It works from a temporary index and makes
+ * no commit or ref, so the worktree's own index and files are left as they are. Resolves with the objects it wrote, which
+ * only the repository's own clean-up ever removes.
+ */
+export async function snapshotSetup(tree: Worktree, env: NodeJS.ProcessEnv): Promise<SetupSnapshot> {
+  const scratch = await mkdtemp(join(tmpdir(), "krispy-index-"));
+  try {
+    const index = { GIT_INDEX_FILE: join(scratch, "index") };
+    await git(tree.path, ["read-tree", "HEAD"], env, index);
+    await git(tree.path, ["add", "-A"], env, index);
+    return {
+      head: await git(tree.path, ["rev-parse", "HEAD"], env),
+      tree: await git(tree.path, ["write-tree"], env, index),
+    };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+/** The records of `git diff-tree --raw -z`: `:<old mode> <new mode> <old id> <new id> <status>`, then the path. */
+function rawRecords(output: string): Array<{ mode: string; id: string; path: string }> {
+  const parts = output.split("\0");
+  const records: Array<{ mode: string; id: string; path: string }> = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const fields = (parts[i] ?? "").replace(/^:/, "").split(" ");
+    const [, mode, , id] = fields;
+    const path = parts[i + 1];
+    if (mode !== undefined && id !== undefined && path !== undefined && path !== "") records.push({ mode, id, path });
+  }
+  return records;
+}
+
+/**
+ * The tree a patch is measured from. It is the merge base, except that every path setup changed holds what setup left
+ * (#93), so that change isn't in the patch. A path the merge base has already moved on from the start (the run pushed to
+ * it) keeps the merge base's version: its patch is measured as before. Resolves with something `git diff` accepts as the
+ * "before" side.
+ */
+async function treeBeforeRun(
+  tree: Worktree,
+  snapshot: SetupSnapshot,
+  mergeBase: string,
+  env: NodeJS.ProcessEnv,
+  scratch: string,
+): Promise<string> {
+  const changed = rawRecords(await git(tree.path, ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", snapshot.head, snapshot.tree], env));
+  if (changed.length === 0) return mergeBase;
+  // Paths the merge base has moved from where the run started: nothing to subtract there.
+  const moved =
+    mergeBase === snapshot.head
+      ? new Set<string>()
+      : new Set((await git(tree.path, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", snapshot.head, mergeBase], env)).split("\0"));
+  const index = { GIT_INDEX_FILE: join(scratch, "before-index") };
+  await git(tree.path, ["read-tree", mergeBase], env, index);
+  const left = changed.filter((record) => !moved.has(record.path));
+  const removed = left.filter((record) => NO_OBJECT.test(record.id)).map((record) => record.path);
+  const set = left.filter((record) => !NO_OBJECT.test(record.id));
+  for (let i = 0; i < removed.length; i += PATHS_PER_COMMAND) {
+    await git(tree.path, ["update-index", "--force-remove", "--", ...removed.slice(i, i + PATHS_PER_COMMAND)], env, index);
+  }
+  for (let i = 0; i < set.length; i += PATHS_PER_COMMAND) {
+    const args = set.slice(i, i + PATHS_PER_COMMAND).flatMap((record) => ["--cacheinfo", record.mode, record.id, record.path]);
+    await git(tree.path, ["update-index", "--add", "--replace", ...args], env, index);
+  }
+  return git(tree.path, ["write-tree"], env, index);
 }
 
 /**
  * Writes every change in `tree` since it started, as a patch: committed locally but not pushed, edited, new, deleted and
  * binary files, and not ignored ones. Resolves `empty`, and removes an earlier patch (unless `unapplied`), when there is none.
- * With `unapplied` and edits to save, the earlier patch is not lost either: it goes to the older file (#83).
+ * With `unapplied` and edits to save, the earlier patch is not lost either: it goes to the older file (#83). With `afterSetup`,
+ * what the project's `setup` commands changed is not part of the patch (#93).
  *
  * It works from a temporary index, so the kept worktree's own index and files are left as they are, and it makes no
  * commit or ref. The patch is written by git itself with `--output`, because `git()` caps what it returns at 8 MB.
@@ -91,6 +186,15 @@ export async function saveWork(
     await git(tree.path, ["read-tree", "HEAD"], env, index);
     await git(tree.path, ["add", "-A"], env, index);
     const mergeBase = await git(tree.path, ["merge-base", "HEAD", tree.base], env);
+    let before = mergeBase;
+    if (options.afterSetup !== undefined) {
+      // A failure here (say, a listing over git()'s output cap) must not lose the run's work: measure from the merge base, as
+      // before #93, so the patch also holds setup's changes, and tell the caller.
+      before = await treeBeforeRun(tree, options.afterSetup, mergeBase, env, scratch).catch((err: unknown) => {
+        options.onSetupNoteFailed?.(err);
+        return mergeBase;
+      });
+    }
     await git(
       tree.path,
       [
@@ -105,7 +209,7 @@ export async function saveWork(
         "--src-prefix=a/",
         "--dst-prefix=b/",
         `--output=${partial}`,
-        mergeBase,
+        before,
         "--",
       ],
       env,
@@ -160,7 +264,7 @@ async function moveToOlder(workdir: string, key: SavedKey, partial: string): Pro
  * - `none`: nothing was saved;
  * - `restored`: it applied, and the edits are in the working tree, uncommitted and unstaged, new files untracked;
  * - `conflict`: it didn't apply. The usual cause is that the default branch moved under it; a `setup` command that changed a
- *   file the patch also touches does the same (#83). The tree is put back to a clean checkout, with no conflict markers,
+ *   file the patch also touches, on the same lines, does the same (#83, #93). The tree is put back to a clean checkout, with no conflict markers,
  *   and the patch is copied to `SAVED_COPY` inside it for the run to read. That drops what `setup` changed in tracked
  *   files and any unignored files it created. Ignored files, such as the packages `setup` installed, are left alone.
  * It throws only when git itself can't do what it was asked, which the caller reports as a failure to prepare the worktree.
@@ -174,6 +278,9 @@ export async function restoreWork(
   const patch = savedPath(workdir, key);
   const found = await stat(patch).catch(() => undefined);
   if (found === undefined || !found.isFile() || found.size === 0) return "none";
+  // `--3way` works on the index and refuses a file whose copy on disk differs from it, as one `setup` changed does (#93).
+  // Staging what is there makes the two match, so an edit to another part of that file applies. It is undone below.
+  await git(tree.path, ["add", "-A"], env);
   try {
     await git(tree.path, ["apply", "--3way", "--whitespace=nowarn", patch], env);
   } catch {

@@ -14,6 +14,7 @@ import {
   SAVED_WORK_DAYS,
   saveWork,
   savedPath,
+  snapshotSetup,
   type SavedKey,
 } from "./saved.js";
 import { createWorktree, removeWorktree, type Worktree } from "./worktree.js";
@@ -280,7 +281,8 @@ describe("saveWork and restoreWork", () => {
       const patch = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
       mkdirSync(olderPath(repo.workdir, BUILD));
       write(fresh, "second.txt", "redone\n");
-      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toThrow();
+      // The error must come from reading the older file. Without that, the failure would come later, from the rename.
+      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toMatchObject({ code: "EISDIR", syscall: "read" });
       expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(patch);
       expect(statSync(olderPath(repo.workdir, BUILD)).isDirectory()).toBe(true);
     });
@@ -336,6 +338,149 @@ describe("saveWork and restoreWork", () => {
       expect(new Set(names).size).toBe(4);
       expect(names.every((name) => name.endsWith("-older.patch"))).toBe(true);
       expect(names).not.toContain(savedPath(repo.workdir, BUILD));
+    });
+  });
+
+  describe("what setup changed (#93)", () => {
+    const numbered = (first: string, last: string): string => [first, ...Array.from({ length: 8 }, (_, i) => `line ${i + 2}`), last].join("\n") + "\n";
+
+    it("is noted without a commit, a ref, a stash or anything staged", async () => {
+      const tree = await start();
+      write(tree, "README.md", "# changed by setup\n");
+      write(tree, "generated.txt", "generated\n");
+      const refs = git(repo.workdir, "for-each-ref");
+      const before = changes(tree);
+      const noted = await snapshotSetup(tree, env);
+      expect(noted.head).toBe(repo.trunkSha);
+      expect(noted.tree).toMatch(/^[0-9a-f]{40}$/);
+      expect(git(repo.workdir, "for-each-ref")).toBe(refs);
+      expect(git(repo.workdir, "stash", "list")).toBe("");
+      expect(changes(tree)).toEqual(before);
+      expect(changes(tree).staged).toEqual([]);
+    });
+
+    it("leaves out a file setup rewrote, deleted or made, and keeps what the run did", async () => {
+      const tree = await start();
+      write(tree, "README.md", "# stamped by setup\n");
+      write(tree, "generated.txt", "generated\n");
+      write(tree, "bin.dat", BYTES);
+      const afterSetup = await snapshotSetup(tree, env);
+      write(tree, "mine.txt", "mine\n");
+      expect(await saveWork(repo.workdir, tree, BUILD, env, { afterSetup })).toBe("saved");
+      const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      expect(text).toContain("mine.txt");
+      for (const left of ["README.md", "generated.txt", "bin.dat", "stamped by setup"]) expect(text, left).not.toContain(left);
+    });
+
+    it("leaves out a tracked file setup deleted", async () => {
+      const tree = await start("pr");
+      rmSync(join(tree.path, "feature.txt"));
+      const afterSetup = await snapshotSetup(tree, env);
+      write(tree, "mine.txt", "mine\n");
+      await saveWork(repo.workdir, tree, FIX, env, { afterSetup });
+      const text = readFileSync(savedPath(repo.workdir, FIX), "utf8");
+      expect(text).toContain("mine.txt");
+      expect(text).not.toContain("feature.txt");
+    });
+
+    it("saves nothing when only setup changed anything, and removes an older patch", async () => {
+      const tree = await start();
+      write(tree, "mine.txt", "mine\n");
+      await saveWork(repo.workdir, tree, BUILD, env);
+      const fresh = await start();
+      write(fresh, "README.md", "# stamped by setup\n");
+      const afterSetup = await snapshotSetup(fresh, env);
+      expect(await saveWork(repo.workdir, fresh, BUILD, env, { afterSetup })).toBe("empty");
+      expect(existsSync(savedPath(repo.workdir, BUILD))).toBe(false);
+    });
+
+    it("restores an edit to another part of a file setup also changed", async () => {
+      moveTrunk("notes.txt", numbered("line 1", "line 10"));
+      const tree = await start();
+      write(tree, "notes.txt", numbered("setup one", "line 10"));
+      const afterSetup = await snapshotSetup(tree, env);
+      write(tree, "notes.txt", numbered("setup one", "my last line"));
+      expect(await saveWork(repo.workdir, tree, BUILD, env, { afterSetup })).toBe("saved");
+      const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      expect(text).toContain("my last line");
+      expect(text).not.toContain("setup one");
+
+      // The next run: setup stamps the first line again, differently.
+      const fresh = await start();
+      write(fresh, "notes.txt", numbered("setup two", "line 10"));
+      expect(await restoreWork(repo.workdir, fresh, BUILD, env)).toBe("restored");
+      expect(readFileSync(join(fresh.path, "notes.txt"), "utf8")).toBe(numbered("setup two", "my last line"));
+      // As the run left them: unstaged.
+      expect(changes(fresh).staged).toEqual([]);
+      expect(changes(fresh).modified).toEqual(["notes.txt"]);
+    });
+
+    it("restores an edit to a file setup made", async () => {
+      const tree = await start();
+      write(tree, "generated.txt", "one\ntwo\nthree\n");
+      const afterSetup = await snapshotSetup(tree, env);
+      write(tree, "generated.txt", "one\ntwo\nmine\n");
+      await saveWork(repo.workdir, tree, BUILD, env, { afterSetup });
+      const fresh = await start();
+      write(fresh, "generated.txt", "one\ntwo\nthree\n");
+      expect(await restoreWork(repo.workdir, fresh, BUILD, env)).toBe("restored");
+      expect(readFileSync(join(fresh.path, "generated.txt"), "utf8")).toBe("one\ntwo\nmine\n");
+    });
+
+    it("still says conflict when setup and the edits change the same lines", async () => {
+      moveTrunk("notes.txt", numbered("line 1", "line 10"));
+      const tree = await start();
+      write(tree, "notes.txt", numbered("setup one", "line 10"));
+      const afterSetup = await snapshotSetup(tree, env);
+      write(tree, "notes.txt", numbered("my first line", "line 10"));
+      await saveWork(repo.workdir, tree, BUILD, env, { afterSetup });
+      const fresh = await start();
+      write(fresh, "notes.txt", numbered("setup two", "line 10"));
+      expect(await restoreWork(repo.workdir, fresh, BUILD, env)).toBe("conflict");
+      // Clean checkout, as before: what setup changed in a tracked file is dropped, and the patch is there to read.
+      expect(readFileSync(join(fresh.path, "notes.txt"), "utf8")).toBe(numbered("line 1", "line 10"));
+      expect(git(fresh.path, "status", "--porcelain")).toBe("");
+      expect(readFileSync(join(fresh.path, SAVED_COPY), "utf8")).toContain("my first line");
+    });
+
+    it("leaves out setup's change but not work the run had already pushed", async () => {
+      const tree = await start("pr");
+      write(tree, "README.md", "# stamped by setup\n");
+      const afterSetup = await snapshotSetup(tree, env);
+      // The run commits and pushes a file, so the base the patch is measured from moves.
+      write(tree, "pushed.txt", "pushed\n");
+      git(tree.path, "add", "pushed.txt");
+      git(tree.path, "commit", "-m", "pushed");
+      git(tree.path, "push", "origin", `HEAD:${PR_BRANCH}`);
+      git(tree.path, "fetch", "origin");
+      write(tree, "after.txt", "after\n");
+      expect(await saveWork(repo.workdir, tree, FIX, env, { afterSetup })).toBe("saved");
+      const text = readFileSync(savedPath(repo.workdir, FIX), "utf8");
+      expect(text).toContain("after.txt");
+      for (const left of ["pushed.txt", "README.md", "stamped by setup"]) expect(text, left).not.toContain(left);
+    });
+
+    it("still saves the run's edits, setup's changes included, when the note can't be read", async () => {
+      const tree = await start();
+      write(tree, "README.md", "# stamped by setup\n");
+      const afterSetup = { head: repo.trunkSha, tree: "0".repeat(40) };
+      write(tree, "mine.txt", "mine\n");
+      const failures: unknown[] = [];
+      expect(await saveWork(repo.workdir, tree, BUILD, env, { afterSetup, onSetupNoteFailed: (err) => failures.push(err) })).toBe("saved");
+      expect(failures).toHaveLength(1);
+      const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      expect(text).toContain("mine.txt");
+      expect(text).toContain("README.md");
+    });
+
+    it("keeps today's result, setup's changes included, when no note was taken", async () => {
+      const tree = await start();
+      write(tree, "README.md", "# stamped by setup\n");
+      write(tree, "mine.txt", "mine\n");
+      await saveWork(repo.workdir, tree, BUILD, env);
+      const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      expect(text).toContain("mine.txt");
+      expect(text).toContain("stamped by setup");
     });
   });
 

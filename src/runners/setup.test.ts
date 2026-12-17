@@ -466,6 +466,52 @@ describe("setup commands (#76)", () => {
       rmSync(other, { recursive: true, force: true });
     });
 
+    describe.each(["build", "fix"] as const)("what setup changed is not saved as the run's edits, for a %s (#93)", (command) => {
+      const key = (): string => savedPath(repo.workdir, command === "build" ? { ticket: 12, command } : { ticket: 12, command, pr: 32 });
+      const setup = (round: string): string[] => [`echo 'setup ${round}' > README.md`, `echo ${round} > generated.txt`, `echo "line 1\nline 2\nline 3" > notes.txt`];
+
+      it("restores the edits and leaves setup's own files as the new run's setup made them, with no conflict", async () => {
+        scenario({ events: [init, QUESTION], files: { "mine.txt": "mine\n" } });
+        expect((await runner().run(request(command, setup("one")), never)).outcome).toBe("question");
+        // The patch holds the run's file only. Setup rewrote a tracked file and made two others, none of them the run's.
+        const saved = readFileSync(key(), "utf8");
+        expect(saved).toContain("mine.txt");
+        for (const left of ["README.md", "generated.txt", "notes.txt", "setup one"]) expect(saved).not.toContain(left);
+
+        // The next setup makes different content, as a project that stamps a file on every run does.
+        scenario({ events: [init, BUILT], read: ["README.md", "generated.txt", "mine.txt"] });
+        await runner().run(request(command, setup("two")), never);
+        const ran = seenStatus();
+        expect(ran.argv[1]).toMatch(/ saved=restored$/);
+        expect(ran.contents["README.md"]).toBe("setup two\n");
+        expect(ran.contents["generated.txt"]).toBe("two\n");
+        expect(ran.contents["mine.txt"]).toBe("mine\n");
+        expect(ran.status.sort()).toEqual([" M README.md", "?? generated.txt", "?? mine.txt", "?? notes.txt"]);
+      });
+
+      it("keeps a run's edit to a file setup made, and puts it back on the file the next setup makes", async () => {
+        scenario({ events: [init, QUESTION], files: { "notes.txt": "line 1\nline 2\nmy line\n" } });
+        expect((await runner().run(request(command, setup("one")), never)).outcome).toBe("question");
+        const saved = readFileSync(key(), "utf8");
+        expect(saved).toContain("my line");
+        expect(saved).not.toContain("README.md");
+
+        scenario({ events: [init, BUILT], read: ["README.md", "notes.txt"] });
+        await runner().run(request(command, setup("two")), never);
+        const ran = seenStatus();
+        expect(ran.argv[1]).toMatch(/ saved=restored$/);
+        expect(ran.contents["notes.txt"]).toBe("line 1\nline 2\nmy line\n");
+        expect(ran.contents["README.md"]).toBe("setup two\n");
+      });
+
+      it("saves nothing when the run changed nothing, though setup did", async () => {
+        scenario({ events: [init, QUESTION] });
+        expect((await runner().run(request(command, setup("one")), never)).outcome).toBe("question");
+        expect(existsSync(key())).toBe(false);
+        expect(said()).toContain("left no edits to save");
+      });
+    });
+
     it("a setup command that changes a file the edits touch causes a conflict, with no branch moved (#83)", async () => {
       appendFileSync(join(repo.workdir, ".git/info/exclude"), "node_modules/\n");
       scenario({ events: [init, QUESTION], files: { "README.md": "# mine\n" } });
