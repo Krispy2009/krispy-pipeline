@@ -3674,6 +3674,24 @@ describe("the sweep (#65)", () => {
       expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
     });
 
+    it("a label event that rings after a restart starts no second plan, and a label added again later still starts one (#82)", async () => {
+      const r = await swept();
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: AT });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      // The restart empties the deduper, so only the ledger can say the label was acted on.
+      const again = await restart(r, { now: () => T0 });
+      await again.sources[0]?.emit(labelled());
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.ledger.runs.filter((run) => run.command === "pickup")).toHaveLength(1);
+      // The same label added again after that plan ended is a new one.
+      await again.sources[0]?.emit(labelled(7, at(60)));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+    });
+
     it("starts a second plan for a label added again after the last one", async () => {
       const r = await swept();
       r.ledger.runs.push(planned(-60));

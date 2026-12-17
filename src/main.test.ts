@@ -235,6 +235,31 @@ describe("main", () => {
     expect(parts.tracker).toBeDefined();
   });
 
+  // `main.ts` is the only link between `sweepMinutes` and the launcher's `sweepMs` (#82).
+  it("sweepMinutes reaches the launcher in minutes: a round at start, the next one that many minutes after it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await writeFile(join(dir, "launcher.yaml"), "sweepMinutes: 2\n");
+    const h = harness();
+    const launcher = await main(h.deps);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.parts.tracker.listed).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(119_000);
+    expect(h.parts.tracker.listed).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.parts.tracker.listed).toHaveLength(2);
+    await launcher.stop();
+  });
+
+  it("sweepMinutes: 0 turns the sweep off", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await writeFile(join(dir, "launcher.yaml"), "sweepMinutes: 0\n");
+    const h = harness();
+    const launcher = await main(h.deps);
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(h.parts.tracker.listed).toEqual([]);
+    await launcher.stop();
+  });
+
   it("uses the real ledger in the state dir by default", async () => {
     const h = harness();
     await main(h.deps);
