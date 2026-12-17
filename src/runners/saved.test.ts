@@ -275,6 +275,16 @@ describe("saveWork and restoreWork", () => {
       expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toContain("third.txt");
     });
 
+    it("fails and keeps the patch when the older file can't be read", async () => {
+      const fresh = await conflict("first");
+      const patch = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      mkdirSync(olderPath(repo.workdir, BUILD));
+      write(fresh, "second.txt", "redone\n");
+      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toThrow();
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(patch);
+      expect(statSync(olderPath(repo.workdir, BUILD)).isDirectory()).toBe(true);
+    });
+
     it("leaves both alone when the run saved nothing", async () => {
       const fresh = await conflict("first");
       write(fresh, "second.txt", "redone\n");

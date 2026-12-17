@@ -128,6 +128,14 @@ export async function saveWork(
   }
 }
 
+/** For `.catch`: a file that isn't there gives `value`; any other error (a read failure, a directory) is rethrown, so no patch is lost. */
+function missingAs<T>(value: T): (error: unknown) => T {
+  return (error) => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return value;
+    throw error;
+  };
+}
+
 /**
  * Adds the patch for `key`, if there is one, to the end of the older file for `key` (#83), and leaves the patch itself where
  * it is. What is already in the older file stays, so a second patch that didn't apply loses none of the first. Both are only
@@ -135,10 +143,10 @@ export async function saveWork(
  * and renamed, readable only by its owner.
  */
 async function moveToOlder(workdir: string, key: SavedKey, partial: string): Promise<void> {
-  const current = await readFile(savedPath(workdir, key)).catch(() => undefined);
+  const current = await readFile(savedPath(workdir, key)).catch(missingAs(undefined));
   if (current === undefined || current.length === 0) return;
   const older = olderPath(workdir, key);
-  const before = await readFile(older).catch(() => Buffer.alloc(0));
+  const before = await readFile(older).catch(missingAs(Buffer.alloc(0)));
   await writeFile(partial, before, { mode: 0o600 });
   // A patch ends with a line break, but a file cut short must not run into the next one.
   if (before.length > 0 && before[before.length - 1] !== 0x0a) await appendFile(partial, "\n");
