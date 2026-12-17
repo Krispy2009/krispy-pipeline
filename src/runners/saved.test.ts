@@ -280,7 +280,8 @@ describe("saveWork and restoreWork", () => {
       const patch = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
       mkdirSync(olderPath(repo.workdir, BUILD));
       write(fresh, "second.txt", "redone\n");
-      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toThrow();
+      // The error must come from reading the older file. Without that, the failure would come later, from the rename.
+      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toMatchObject({ code: "EISDIR", syscall: "read" });
       expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(patch);
       expect(statSync(olderPath(repo.workdir, BUILD)).isDirectory()).toBe(true);
     });
