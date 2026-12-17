@@ -17,7 +17,7 @@ import {
 import type { FailureCode, ProcessRef } from "../state.js";
 import { runChild } from "./child.js";
 import { stopLeftover } from "./process.js";
-import { discardWork, pruneSavedWork, restoreWork, saveWork, type SavedKey } from "./saved.js";
+import { copyOlder, discardWork, pruneSavedWork, restoreWork, saveWork, type SavedKey } from "./saved.js";
 import { runSetup, type SetupResult } from "./setup.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
 import {
@@ -299,8 +299,11 @@ export class LocalRunner implements Runner {
     const graceMs = this.#options.killGraceMs ?? 5000;
     const redactText = (text: string): string => stripControl(redact(text, [token]));
     // What the worktree got from an earlier run's saved edits (#77). After `conflict`, a run with nothing to save doesn't
-    // remove the patch that didn't apply: the edits are still only there.
+    // remove the patch that didn't apply: the edits are still only there. One that has edits to save moves that patch to the
+    // older file instead of replacing it (#83).
     let restored: "none" | SavedWork = "none";
+    // Whether the worktree got the older patches (#83), the ones that never applied, to read.
+    let older = false;
     // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
     // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
     // person can look at it. The next run of the same ticket replaces it. Edits a question leaves are saved first (#77),
@@ -311,7 +314,7 @@ export class LocalRunner implements Runner {
         log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
       if (savedKey !== undefined && outcome === "question") {
-        await saveWork(project.workdir, worktree, savedKey, baseEnv, { keepOlder: restored === "conflict" }).then(
+        await saveWork(project.workdir, worktree, savedKey, baseEnv, { unapplied: restored === "conflict" }).then(
           (saved) => log(saved === "saved" ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`),
           (err: unknown) => log(`could not save the edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
         );
@@ -359,6 +362,7 @@ export class LocalRunner implements Runner {
     if (savedKey !== undefined) {
       try {
         restored = await restoreWork(project.workdir, worktree, savedKey, baseEnv);
+        older = await copyOlder(project.workdir, worktree, savedKey);
       } catch (err) {
         log(`could not restore the saved edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`);
         await cleanUp("failed");
@@ -367,6 +371,9 @@ export class LocalRunner implements Runner {
       if (restored === "restored") log(`restored the saved edits of ${request.command} #${request.ticket}`);
       if (restored === "conflict") {
         log(`the saved edits of ${request.command} #${request.ticket} didn't apply to the fresh copy; the run is told to redo them by hand from a patch`);
+      }
+      if (older) {
+        log(`${request.command} #${request.ticket} has older saved edits that never applied; the run is told to read them from a patch`);
       }
     }
 
@@ -382,7 +389,7 @@ export class LocalRunner implements Runner {
 
     const args = [
       "-p",
-      promptFor(request, restored === "none" ? undefined : restored),
+      promptFor(request, restored === "none" ? undefined : restored, older),
       "--output-format",
       "stream-json",
       "--verbose",

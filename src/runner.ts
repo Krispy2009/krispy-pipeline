@@ -184,14 +184,16 @@ void failureCodesMatch;
  * The slash command (`claude/commands/`) and argument a request runs. A restarted step that has answers to read gets
  * them as a last word, `answers=501,502`: the first word stays the number the command works on (#63). A `build` or `fix`
  * that has saved edits to pick up (#77) gets `saved=restored` or `saved=conflict` just before the answers, a fixed word and
- * nothing else: no file name and no patch text.
+ * nothing else: no file name and no patch text. With `older` (#83) the word `older=kept` follows it: earlier edits that never
+ * applied are in a second file for the run to read. It can come with either `saved=` word or alone.
  */
 export function promptFor(
   request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds">,
   saved?: SavedWork,
+  older = false,
 ): string {
   if (request.command !== "fix") reviewsOf(request);
-  const tail = (): string => `${savedOf(request, saved)}${answersOf(request)}`;
+  const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
       return `/pickup ${request.ticket}${tail()}`;
@@ -211,6 +213,12 @@ function savedOf(request: Pick<RunRequest, "command">, saved: SavedWork | undefi
   if (saved !== "restored" && saved !== "conflict") throw new Error(`${request.command} was given an unknown saved-work word`);
   if (!KEEPS_EDITS[request.command]) throw new Error(`${request.command} has no saved work`);
   return ` saved=${saved}`;
+}
+
+function olderOf(request: Pick<RunRequest, "command">, older: boolean): string {
+  if (!older) return "";
+  if (!KEEPS_EDITS[request.command]) throw new Error(`${request.command} has no saved work`);
+  return " older=kept";
 }
 
 /** `reviews=<id>,<id>` right after a `fix`'s PR number (#85): IDs only, and for a `fix` alone. */

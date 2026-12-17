@@ -3,11 +3,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import {
+  copyOlder,
   discardWork,
+  olderPath,
   pruneSavedWork,
   restoreWork,
   SAVED_COPY,
   SAVED_DIR,
+  SAVED_OLDER_COPY,
   SAVED_WORK_DAYS,
   saveWork,
   savedPath,
@@ -159,7 +162,7 @@ describe("saveWork and restoreWork", () => {
       write(tree, "new.txt", "x\n");
       await saveWork(repo.workdir, tree, BUILD, env);
       git(tree.path, "clean", "-fdq");
-      expect(await saveWork(repo.workdir, tree, BUILD, env, { keepOlder: true })).toBe("empty");
+      expect(await saveWork(repo.workdir, tree, BUILD, env, { unapplied: true })).toBe("empty");
       expect(existsSync(savedPath(repo.workdir, BUILD))).toBe(true);
     });
 
@@ -221,8 +224,118 @@ describe("saveWork and restoreWork", () => {
       expect(readFileSync(join(fresh.path, SAVED_COPY), "utf8")).toBe(original);
       expect(original).toContain("# my title");
       // A run that saves nothing afterwards must not lose it.
-      await saveWork(repo.workdir, fresh, BUILD, env, { keepOlder: true });
+      await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true });
       expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(original);
+      expect(existsSync(olderPath(repo.workdir, BUILD))).toBe(false);
+    });
+  });
+
+  describe("a second question after a conflict (#83)", () => {
+    /** Saves `README.md` edited, moves trunk under it, and restores into a fresh tree: a conflict. */
+    async function conflict(title: string): Promise<Worktree> {
+      const tree = await start();
+      write(tree, "README.md", `# ${title}\n`);
+      write(tree, `${title.replace(/ /g, "-")}.txt`, "mine\n");
+      await saveWork(repo.workdir, tree, BUILD, env);
+      moveTrunk("README.md", `# their ${title}\n`);
+      const fresh = await start();
+      expect(await restoreWork(repo.workdir, fresh, BUILD, env)).toBe("conflict");
+      return fresh;
+    }
+
+    it("keeps the patch that didn't apply beside the new one", async () => {
+      const original = await (async () => {
+        const fresh = await conflict("first");
+        const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+        write(fresh, "second.txt", "redone\n");
+        expect(await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).toBe("saved");
+        return text;
+      })();
+      const dir = join(repo.workdir, SAVED_DIR);
+      expect(readdirSync(dir).sort()).toEqual(["issue-12-build-older.patch", "issue-12-build.patch"]);
+      expect(readFileSync(olderPath(repo.workdir, BUILD), "utf8")).toBe(original);
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toContain("second.txt");
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).not.toContain("first.txt");
+      expect(statSync(olderPath(repo.workdir, BUILD)).mode & 0o777).toBe(0o600);
+    });
+
+    it("keeps every patch that didn't apply, in order, after a second conflict", async () => {
+      const first = await conflict("first");
+      const one = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      write(first, "README.md", "# second\n");
+      await saveWork(repo.workdir, first, BUILD, env, { unapplied: true });
+      const two = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      // Trunk moves again, so the second patch doesn't apply either.
+      moveTrunk("README.md", "# their second\n");
+      const fresh = await start();
+      expect(await restoreWork(repo.workdir, fresh, BUILD, env)).toBe("conflict");
+      write(fresh, "third.txt", "three\n");
+      expect(await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).toBe("saved");
+      expect(readFileSync(olderPath(repo.workdir, BUILD), "utf8")).toBe(one + two);
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toContain("third.txt");
+    });
+
+    it("fails and keeps the patch when the older file can't be read", async () => {
+      const fresh = await conflict("first");
+      const patch = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      mkdirSync(olderPath(repo.workdir, BUILD));
+      write(fresh, "second.txt", "redone\n");
+      await expect(saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).rejects.toThrow();
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(patch);
+      expect(statSync(olderPath(repo.workdir, BUILD)).isDirectory()).toBe(true);
+    });
+
+    it("leaves both alone when the run saved nothing", async () => {
+      const fresh = await conflict("first");
+      write(fresh, "second.txt", "redone\n");
+      await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true });
+      const older = readFileSync(olderPath(repo.workdir, BUILD), "utf8");
+      const newest = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      git(fresh.path, "clean", "-fdq");
+      expect(await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true })).toBe("empty");
+      expect(readFileSync(olderPath(repo.workdir, BUILD), "utf8")).toBe(older);
+      expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(newest);
+    });
+
+    it("keeps the older patches when a run whose edits applied saves nothing", async () => {
+      const fresh = await conflict("first");
+      write(fresh, "second.txt", "redone\n");
+      await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true });
+      const older = readFileSync(olderPath(repo.workdir, BUILD), "utf8");
+      const next = await start();
+      expect(await restoreWork(repo.workdir, next, BUILD, env)).toBe("restored");
+      git(next.path, "clean", "-fdq");
+      git(next.path, "checkout", "--", ".");
+      expect(await saveWork(repo.workdir, next, BUILD, env)).toBe("empty");
+      expect(existsSync(savedPath(repo.workdir, BUILD))).toBe(false);
+      expect(readFileSync(olderPath(repo.workdir, BUILD), "utf8")).toBe(older);
+    });
+
+    it("hands the older patches to the worktree, whether or not the newest applied", async () => {
+      const fresh = await conflict("first");
+      write(fresh, "second.txt", "redone\n");
+      await saveWork(repo.workdir, fresh, BUILD, env, { unapplied: true });
+      const older = readFileSync(olderPath(repo.workdir, BUILD), "utf8");
+      const next = await start();
+      expect(await restoreWork(repo.workdir, next, BUILD, env)).toBe("restored");
+      expect(await copyOlder(repo.workdir, next, BUILD)).toBe(true);
+      expect(readFileSync(join(next.path, SAVED_OLDER_COPY), "utf8")).toBe(older);
+      // The copy is inside `.krispy/`, which git ignores, so it is no change of the run's.
+      expect(changes(next).untracked).not.toContain(SAVED_OLDER_COPY);
+      expect(git(next.path, "status", "--porcelain")).not.toContain("saved-work-older");
+    });
+
+    it("copies nothing when there are no older patches", async () => {
+      const tree = await start();
+      expect(await copyOlder(repo.workdir, tree, BUILD)).toBe(false);
+      expect(existsSync(join(tree.path, SAVED_OLDER_COPY))).toBe(false);
+    });
+
+    it("names them by ticket, command and PR", () => {
+      const names = [BUILD, FIX, { ...FIX, pr: 33 }, { ...BUILD, ticket: 13 }].map((key) => olderPath(repo.workdir, key));
+      expect(new Set(names).size).toBe(4);
+      expect(names.every((name) => name.endsWith("-older.patch"))).toBe(true);
+      expect(names).not.toContain(savedPath(repo.workdir, BUILD));
     });
   });
 
@@ -280,6 +393,16 @@ describe("discardWork", () => {
     await expect(discardWork(repo.workdir, BUILD)).resolves.toBeUndefined();
   });
 
+  it("removes the older patches too (#83), and only that step's", async () => {
+    mkdirSync(join(repo.workdir, SAVED_DIR), { recursive: true });
+    for (const key of [BUILD, FIX]) {
+      writeFileSync(savedPath(repo.workdir, key), "newest");
+      writeFileSync(olderPath(repo.workdir, key), "older");
+    }
+    await discardWork(repo.workdir, BUILD);
+    expect(readdirSync(join(repo.workdir, SAVED_DIR)).sort()).toEqual(["issue-12-fix-32-older.patch", "issue-12-fix-32.patch"]);
+  });
+
   it("is not undone by removing the worktree", async () => {
     const tree = await start();
     write(tree, "new.txt", "x\n");
@@ -306,11 +429,15 @@ describe("pruneSavedWork", () => {
     const old = make("issue-1-build.patch", 14 * DAY + 1000);
     const edge = make("issue-2-build.patch", 14 * DAY);
     const recent = make("issue-3-fix-9.patch", 13 * DAY);
+    const olderOld = make("issue-5-build-older.patch", 15 * DAY);
+    const olderRecent = make("issue-6-fix-9-older.patch", 1 * DAY);
     const leftover = make("issue-4-build.patch.99.tmp", 20 * DAY);
     const other = make("notes.txt", 30 * DAY);
     const said: string[] = [];
-    expect(await pruneSavedWork(repo.workdir, NOW, (line) => said.push(line))).toBe(2);
+    expect(await pruneSavedWork(repo.workdir, NOW, (line) => said.push(line))).toBe(3);
     expect(existsSync(old)).toBe(false);
+    expect(existsSync(olderOld)).toBe(false);
+    expect(existsSync(olderRecent)).toBe(true);
     expect(existsSync(leftover)).toBe(false);
     expect(existsSync(edge)).toBe(true);
     expect(existsSync(recent)).toBe(true);
@@ -318,6 +445,7 @@ describe("pruneSavedWork", () => {
     expect(said.sort()).toEqual([
       "removed saved work issue-1-build.patch: older than 14 days",
       "removed saved work issue-4-build.patch.99.tmp: older than 14 days",
+      "removed saved work issue-5-build-older.patch: older than 14 days",
     ]);
   });
 
