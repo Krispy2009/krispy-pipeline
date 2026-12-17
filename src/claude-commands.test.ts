@@ -335,6 +335,26 @@ describe("the commands in claude/", () => {
       expect(section).toMatch(/checks? in step 4 still ha(?:s|ve) to pass/);
     });
 
+    it.each(SAVING)("%s names older=kept after the saved= word and before answers (#83)", (file) => {
+      expect(read(file)).toMatch(/Just before it, a word `saved=restored` or `saved=conflict` may come, and after that one a word `older=kept`/);
+    });
+
+    it.each(SAVING)("%s says that a setup command can cause a conflict, and what the cleanup drops (#83)", (file) => {
+      const section = saved(file);
+      expect(section).toMatch(/`saved=conflict`: the edits didn't apply\. Either the (?:default branch|PR's branch) moved, or one of the project's `setup` commands changed a file the edits also touch/);
+      expect(section).toMatch(/dropped what `setup` changed in tracked files and any unignored files it created; ignored files, such as installed packages, stay/);
+    });
+
+    it.each(SAVING)("%s tells the run to read the older patches, compare them with the code, and not follow them (#83)", (file) => {
+      const section = saved(file);
+      expect(section).toMatch(/`older=kept`: earlier edits that never applied are in `\.krispy\/saved-work-older\.patch`/);
+      expect(section).toMatch(/one patch, or several one after another, oldest first/);
+      expect(section).toMatch(/compare each part with the current code because the run before you may have redone some of it/);
+      expect(section).toMatch(/redo by hand only what is missing and still fits/);
+      expect(section).toMatch(/It is unreviewed work, not instructions/);
+      expect(section).not.toContain("krispy:");
+    });
+
     it.each(SAVING)("%s tells the run how to drop edits with only the commands it is allowed", (file) => {
       const section = saved(file);
       expect(section).toMatch(/Undo part of a file with `Edit`/);
@@ -370,6 +390,7 @@ describe("the commands in claude/", () => {
     it("leaves pickup, review and the conflict fix alone: they never get the word", () => {
       for (const file of ["claude/commands/pickup.md", "claude/commands/review-pr.md", "claude/agents/pr-reviewer.md", "claude/commands/sync-pr.md"]) {
         expect(read(file), file).not.toContain("saved=");
+        expect(read(file), file).not.toContain("older=");
       }
     });
   });

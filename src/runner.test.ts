@@ -185,6 +185,39 @@ describe("promptFor", () => {
     });
   });
 
+  describe("older saved edits that never applied (#83)", () => {
+    it.each([
+      [{ command: "build", ticket: 12 }, "restored", "/build 12 saved=restored older=kept"],
+      [{ command: "build", ticket: 12 }, "conflict", "/build 12 saved=conflict older=kept"],
+      [{ command: "build", ticket: 12 }, undefined, "/build 12 older=kept"],
+      [{ command: "fix", ticket: 12, pr: 32 }, "restored", "/fix-review 32 saved=restored older=kept"],
+      [{ command: "fix", ticket: 12, pr: 32 }, undefined, "/fix-review 32 older=kept"],
+    ] as const)("%j with %s → %s", (request, saved, prompt) => {
+      expect(promptFor(request, saved, true)).toBe(prompt);
+    });
+
+    it("comes after saved= and before answers=, and after reviews=", () => {
+      expect(promptFor({ command: "build", ticket: 12, answerCommentIds: [501, 502] }, "restored", true)).toBe(
+        "/build 12 saved=restored older=kept answers=501,502",
+      );
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewIds: [6001], answerCommentIds: [501] }, "conflict", true)).toBe(
+        "/fix-review 32 reviews=6001 saved=conflict older=kept answers=501",
+      );
+      expect(promptFor({ command: "build", ticket: 12, answerCommentIds: [501] }, undefined, true)).toBe("/build 12 older=kept answers=501");
+    });
+
+    it("is what it always was without it", () => {
+      expect(promptFor({ command: "build", ticket: 12 }, "restored", false)).toBe("/build 12 saved=restored");
+      expect(promptFor({ command: "build", ticket: 12 }, undefined, false)).toBe("/build 12");
+    });
+
+    it("is never given to a step that keeps no edits, and never to a review's prompt", () => {
+      expect(() => promptFor({ command: "pickup", ticket: 12 }, undefined, true)).toThrow(/no saved work/);
+      expect(() => promptFor({ command: "sync", ticket: 12, pr: 32 }, undefined, true)).toThrow(/no saved work/);
+      expect(promptFor({ command: "review", ticket: 12, pr: 32 }, undefined, true)).toBe("/review-pr 32");
+    });
+  });
+
   it.each([
     [{ command: "pickup", ticket: 12 }, "/pickup 12"],
     [{ command: "build", ticket: 12 }, "/build 12"],

@@ -9,7 +9,7 @@ import { failureCodeOf, type RunRequest } from "../runner.js";
 import type { ProcessRef } from "../state.js";
 import { makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { LocalRunner, type LocalRunnerOptions } from "./local.js";
-import { SAVED_DIR, savedPath } from "./saved.js";
+import { SAVED_COPY, SAVED_DIR, savedPath } from "./saved.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 // The project's `setup` commands (#76), run by `LocalRunner` with real `sh` and the fake Claude.
@@ -448,6 +448,34 @@ describe("setup commands (#76)", () => {
       expect(ran.contents["README.md"]).toBe("# theirs\n");
       expect(ran.status).toEqual([]);
       rmSync(other, { recursive: true, force: true });
+    });
+
+    it("a setup command that changes a file the edits touch causes a conflict, with no branch moved (#83)", async () => {
+      appendFileSync(join(repo.workdir, ".git/info/exclude"), "node_modules/\n");
+      scenario({ events: [init, QUESTION], files: { "README.md": "# mine\n" } });
+      await runner().run(request("build", []), never);
+
+      scenario({ events: [init, BUILT], read: ["README.md", "generated.txt", "node_modules/pkg/index.js", SAVED_COPY] });
+      await runner().run(
+        request("build", [
+          "echo '# changed by setup' > README.md",
+          "echo generated > generated.txt",
+          "mkdir -p node_modules/pkg && echo installed > node_modules/pkg/index.js",
+        ]),
+        never,
+      );
+      const ran = seenStatus();
+      expect(ran.argv[1]).toBe("/build 12 saved=conflict");
+      // The cleanup dropped what setup changed in a tracked file and the unignored file it made, and left the ignored ones.
+      // The file is as the default branch has it, not as setup left it (an earlier test may have moved that branch).
+      const onTrunk = execFileSync("git", ["show", "origin/trunk:README.md"], { cwd: repo.workdir, env: base, encoding: "utf8" });
+      expect(ran.contents["README.md"]).toBe(onTrunk);
+      expect(ran.contents["README.md"]).not.toContain("changed by setup");
+      expect(ran.contents["generated.txt"]).toBeNull();
+      expect(ran.contents["node_modules/pkg/index.js"]).toBe("installed\n");
+      expect(ran.status).toEqual([]);
+      // The patch was handed over whole, for the run to read.
+      expect(ran.contents[SAVED_COPY]).toContain("# mine");
     });
   });
 

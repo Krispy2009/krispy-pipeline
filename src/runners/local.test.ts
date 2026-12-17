@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { projectSchema, type Project } from "../config.js";
@@ -18,7 +18,7 @@ import {
   validateAllowedTools,
   type LocalRunnerOptions,
 } from "./local.js";
-import { SAVED_COPY, SAVED_DIR, SAVED_WORK_DAYS, savedPath } from "./saved.js";
+import { olderPath, SAVED_COPY, SAVED_DIR, SAVED_OLDER_COPY, SAVED_WORK_DAYS, savedPath } from "./saved.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
@@ -1303,6 +1303,141 @@ describe("edits kept when the default branch has moved (#77)", () => {
     scenario({ events: [init, BUILT], read: [SAVED_COPY] });
     await runner().run(ownBuild(), never);
     expect(seen().argv[1]).toBe("/build 12 saved=conflict");
+  });
+});
+
+describe("a second question after edits that didn't apply (#83)", () => {
+  // Its own repository, because the default branch and the PR's branch both move under the saved edits.
+  let own: RepoFixture;
+  beforeEach(() => {
+    own = makeRepoFixture();
+  });
+  afterEach(() => own.cleanup());
+
+  const QUESTION = result("Which one?\n<!-- krispy:result=question -->");
+  const BUILT = result("PR.\n<!-- krispy:result=pr pr=32 -->");
+  const FIXED = result("Fixed everything.");
+  const READ = ["README.md", "mine.txt", "second.txt", SAVED_COPY, SAVED_OLDER_COPY];
+  const said = (): string => logs.join("\n");
+
+  describe.each([
+    ["build", build, { ticket: 12, command: "build" }, BUILT, "/build 12", "trunk"],
+    ["fix", fix, { ticket: 12, command: "fix", pr: 32 }, FIXED, "/fix-review 32", "krispy/12-widgets"],
+  ] as const)("a %s", (_name, base, key, finished, prompt, branch) => {
+    const make = (over: Partial<RunRequest> = {}): RunRequest => base({ project: project({ workdir: own.workdir }), ...over });
+    const newest = (): string => savedPath(own.workdir, key);
+    const older = (): string => olderPath(own.workdir, key);
+    const left = (): string[] => (existsSync(join(own.workdir, SAVED_DIR)) ? readdirSync(join(own.workdir, SAVED_DIR)).sort() : []);
+    /** Someone else changes the file the saved edits touch, on the branch this step starts from. */
+    const moveBranch = (): void => {
+      const other = join(own.root, "other");
+      git(own.root, "clone", own.origin, other);
+      git(other, "switch", branch);
+      writeFileSync(join(other, "README.md"), "# their title\n");
+      git(other, "add", ".");
+      git(other, "commit", "-m", "change README.md");
+      git(other, "push", "origin", branch);
+      rmSync(other, { recursive: true, force: true });
+    };
+    /** The first question leaves edits, the branch moves, and the second run is told they didn't apply. It asks again with edits of its own. */
+    async function twoQuestions(): Promise<void> {
+      scenario({ events: [init, QUESTION], files: { "README.md": "# my title\n", "mine.txt": "mine\n" } });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      moveBranch();
+      scenario({ events: [init, QUESTION], files: { "second.txt": "redone\n" }, read: READ });
+      expect((await runner().run(make({ answerCommentIds: [501] }), never)).outcome).toBe("question");
+      expect(seen().argv[1]).toBe(`${prompt} saved=conflict answers=501`);
+    }
+
+    it("loses neither the new edits nor the patch that didn't apply", async () => {
+      await twoQuestions();
+      expect(left()).toEqual([`${basename(newest())}`, `${basename(older())}`].sort());
+      expect(readFileSync(newest(), "utf8")).toContain("second.txt");
+      expect(readFileSync(newest(), "utf8")).not.toContain("# my title");
+      expect(readFileSync(older(), "utf8")).toContain("# my title");
+      expect(readFileSync(older(), "utf8")).toContain("mine.txt");
+      expect(statSync(older()).mode & 0o777).toBe(0o600);
+    });
+
+    it("tells the next run about the older patch, and puts it in the worktree to read", async () => {
+      await twoQuestions();
+      scenario({ events: [init, finished], read: READ });
+      expect((await runner().run(make({ answerCommentIds: [502] }), never)).outcome).toBe("done");
+      const ran = seen();
+      expect(ran.argv[1]).toBe(`${prompt} saved=restored older=kept answers=502`);
+      expect(ran.status).toEqual(["?? second.txt"]);
+      expect(ran.contents["second.txt"]).toBe("redone\n");
+      expect(ran.contents["README.md"]).toBe("# their title\n");
+      expect(ran.contents["mine.txt"]).toBeNull();
+      expect(ran.contents[SAVED_COPY]).toBeNull();
+      expect(ran.contents[SAVED_OLDER_COPY]).toContain("# my title");
+      expect(ran.contents[SAVED_OLDER_COPY]).toContain("mine.txt");
+      expect(said()).toContain(`${key.command} #12 has older saved edits that never applied`);
+    });
+
+    it("removes both patches when a run of that step ends done", async () => {
+      await twoQuestions();
+      scenario({ events: [init, finished] });
+      expect((await runner().run(make(), never)).outcome).toBe("done");
+      expect(left()).toEqual([]);
+    });
+
+    it("keeps both through a run that fails, times out or is cancelled", async () => {
+      await twoQuestions();
+      const before = [readFileSync(newest(), "utf8"), readFileSync(older(), "utf8")];
+      scenario({ events: [init], exitCode: 1 });
+      expect((await runner().run(make(), never)).outcome).toBe("failed");
+      scenario({ events: [init], hang: true });
+      expect((await runner({ timeoutMs: 1500 }).run(make(), never)).outcome).toBe("timeout");
+      expect([readFileSync(newest(), "utf8"), readFileSync(older(), "utf8")]).toEqual(before);
+    });
+
+    it("still tells the run when the newest edits were all undone and only the older patch is left", async () => {
+      await twoQuestions();
+      scenario({ events: [init, QUESTION], files: { "second.txt": null }, read: READ });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      expect(existsSync(newest())).toBe(false);
+      expect(existsSync(older())).toBe(true);
+      scenario({ events: [init, finished], read: READ });
+      await runner().run(make(), never);
+      const ran = seen();
+      expect(ran.argv[1]).toBe(`${prompt} older=kept`);
+      expect(ran.status).toEqual([]);
+      expect(ran.contents[SAVED_COPY]).toBeNull();
+      expect(ran.contents[SAVED_OLDER_COPY]).toContain("# my title");
+      expect(left()).toEqual([]);
+    });
+
+    it("keeps every patch that never applied when the branch moves a second time", async () => {
+      await twoQuestions();
+      const first = readFileSync(older(), "utf8");
+      // The second run's edits touch a file the branch changes next.
+      scenario({ events: [init, QUESTION], files: { "README.md": "# second title\n" } });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      const second = readFileSync(newest(), "utf8");
+      expect(second).toContain("# second title");
+      const other = join(own.root, "other-again");
+      git(own.root, "clone", own.origin, other);
+      git(other, "switch", branch);
+      writeFileSync(join(other, "README.md"), "# their later title\n");
+      git(other, "add", ".");
+      git(other, "commit", "-m", "change README.md again");
+      git(other, "push", "origin", branch);
+      scenario({ events: [init, QUESTION], files: { "third.txt": "three\n" }, read: [SAVED_OLDER_COPY, "third.txt"] });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      expect(seen().argv[1]).toBe(`${prompt} saved=conflict older=kept`);
+      expect(readFileSync(older(), "utf8")).toBe(first + second);
+      expect(readFileSync(newest(), "utf8")).toContain("third.txt");
+    });
+
+    it("never logs what is in a patch", async () => {
+      await twoQuestions();
+      scenario({ events: [init, finished], read: READ });
+      await runner().run(make(), never);
+      expect(said()).not.toContain("# my title");
+      expect(said()).not.toContain("mine.txt");
+      expect(said()).not.toContain("redone");
+    });
   });
 });
 
