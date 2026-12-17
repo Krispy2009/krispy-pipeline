@@ -81,6 +81,8 @@ export interface SaveOptions {
    * dropped what setup changed, so there is nothing to subtract.
    */
   afterSetup?: SetupSnapshot;
+  /** Called when `afterSetup` couldn't be used and the patch was measured from the merge base, so it includes setup's changes. */
+  onSetupNoteFailed?: (error: unknown) => void;
 }
 
 /** The object name git gives a path that isn't there. */
@@ -184,7 +186,15 @@ export async function saveWork(
     await git(tree.path, ["read-tree", "HEAD"], env, index);
     await git(tree.path, ["add", "-A"], env, index);
     const mergeBase = await git(tree.path, ["merge-base", "HEAD", tree.base], env);
-    const before = options.afterSetup === undefined ? mergeBase : await treeBeforeRun(tree, options.afterSetup, mergeBase, env, scratch);
+    let before = mergeBase;
+    if (options.afterSetup !== undefined) {
+      // A failure here (say, a listing over git()'s output cap) must not lose the run's work: measure from the merge base, as
+      // before #93, so the patch also holds setup's changes, and tell the caller.
+      before = await treeBeforeRun(tree, options.afterSetup, mergeBase, env, scratch).catch((err: unknown) => {
+        options.onSetupNoteFailed?.(err);
+        return mergeBase;
+      });
+    }
     await git(
       tree.path,
       [

@@ -317,7 +317,12 @@ export class LocalRunner implements Runner {
       });
       if (savedKey !== undefined && outcome === "question") {
         // After a conflict the clean-up has already dropped what setup changed, so there is nothing to subtract (#93).
-        const options = { unapplied: restored === "conflict", ...(afterSetup === undefined || restored === "conflict" ? {} : { afterSetup }) };
+        const options = {
+          unapplied: restored === "conflict",
+          ...(afterSetup === undefined || restored === "conflict" ? {} : { afterSetup }),
+          onSetupNoteFailed: (err: unknown) =>
+            log(`could not leave setup's changes out of the saved edits of ${request.command} #${request.ticket}, so they are included: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
+        };
         await saveWork(project.workdir, worktree, savedKey, baseEnv, options).then(
           (saved) => log(saved === "saved" ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`),
           (err: unknown) => log(`could not save the edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),

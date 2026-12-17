@@ -460,6 +460,19 @@ describe("saveWork and restoreWork", () => {
       for (const left of ["pushed.txt", "README.md", "stamped by setup"]) expect(text, left).not.toContain(left);
     });
 
+    it("still saves the run's edits, setup's changes included, when the note can't be read", async () => {
+      const tree = await start();
+      write(tree, "README.md", "# stamped by setup\n");
+      const afterSetup = { head: repo.trunkSha, tree: "0".repeat(40) };
+      write(tree, "mine.txt", "mine\n");
+      const failures: unknown[] = [];
+      expect(await saveWork(repo.workdir, tree, BUILD, env, { afterSetup, onSetupNoteFailed: (err) => failures.push(err) })).toBe("saved");
+      expect(failures).toHaveLength(1);
+      const text = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+      expect(text).toContain("mine.txt");
+      expect(text).toContain("README.md");
+    });
+
     it("keeps today's result, setup's changes included, when no note was taken", async () => {
       const tree = await start();
       write(tree, "README.md", "# stamped by setup\n");
