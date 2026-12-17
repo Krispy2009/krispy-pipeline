@@ -2,6 +2,18 @@
 
 Surprises and failures from building this pipeline, newest first, written down before they fade.
 
+## 2026-12-16 — The sweep and an event can reach the same step
+
+Building the sweep showed that the event path and a sweep can reach the same step from two sides, so the dedupe store had to be told when a sweep acted on a label. We kept `onLabelled` as it was and made the sweep record the label's event, instead of changing the rule and every fixed-time test with it (#65).
+
+## 2026-12-16 — A saved patch next to a changed line counted as a conflict
+
+A saved patch that touched a line next to one the default branch had changed was reported as a conflict, because git's 3-way apply counts neighbouring lines as overlapping (the first draft of the "merge" test failed on a one-line file). The tests now use a longer file with changes far apart; `saved=conflict` can still happen more often than expected on short files, and the agent is told to redo the edits by hand when it does (#77).
+
+## 2026-12-16 — A setup command that exits fast is never reported
+
+The first `onProcess` test for setup got two calls instead of three, because a command that exits before its process identity is read (`true`) counts as gone and is never reported. That is what #64 wants, so the test now uses commands that live for a moment. Takeaway: a restart can only find a setup command that was still running when its identity was read, which is the only kind a restart needs to stop (#76).
+
 ## 2026-12-08 — One `--jq` and the launcher sat silent
 
 The reviewer added `--jq` to its review POST, so the run recorded no review ID and the launcher, rightly, didn't trust the `approve`, but sat over 30 minutes without saying why. The prompts now say to add nothing to posting commands, a test guards them, and a review that leaves nothing to trust is handed back. The ID parser stays strict (#53).
