@@ -258,24 +258,40 @@ describe("setup commands (#76)", () => {
     expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
   });
 
-  it("a command that leaves a process in its own session holding the output doesn't hang the run", async () => {
+  it("a command that leaves a process in its own session holding the output doesn't hang the run", async ({ onTestFinished }) => {
     scenario({ events: [init, BUILT] });
-    const started = Date.now();
-    let stray = 0;
-    try {
-      const outcome = await runner({ timeoutMs: 20_000 }).run(
-        request("build", [`setsid sleep 300 & echo $! > ${quoted(pidFile)}`]),
-        never,
-      );
-      stray = Number(readFileSync(pidFile, "utf8").trim());
-      // The command itself succeeded, so the run went on to Claude, and it didn't wait for the stray or for the limit.
-      expect(outcome.outcome).not.toBe("timeout");
-      expect(existsSync(recordPath)).toBe(true);
-      expect(Date.now() - started).toBeLessThan(10_000);
-    } finally {
-      if (stray === 0 && existsSync(pidFile)) stray = Number(readFileSync(pidFile, "utf8").trim());
+    const abort = new AbortController();
+    const strayPid = (): number => {
+      const text = existsSync(pidFile) ? readFileSync(pidFile, "utf8").trim() : "";
+      return /^\d+$/.test(text) ? Number(text) : 0;
+    };
+    // Without the bounded wait after `exit` in `child.ts`, the run never settles and this test ends by vitest's own
+    // timeout. A `finally` wouldn't run then, so the clean-up is registered here: stop the stray first (its open pipes are
+    // what keeps the run going), then end the run and wait for it, so it can't touch the next test's files.
+    let running: Promise<unknown> = Promise.resolve();
+    onTestFinished(async () => {
+      const stray = strayPid();
       if (stray > 0 && live(stray)) process.kill(stray, "SIGKILL");
-    }
+      abort.abort();
+      await running.catch(() => undefined);
+    });
+
+    const started = Date.now();
+    // The child writes its own PID once it is in its own session, and the shell stays until then. A shell that exited
+    // sooner could have its group killed before `setsid` ran, and the run would pass without meeting a detached stray.
+    // It still holds the shell's output pipes, which is the situation that used to hang.
+    const command = `setsid sh -c 'echo $$ > ${quoted(pidFile)}; exec sleep 300' & until test -s ${quoted(pidFile)}; do kill -0 $! || exit 1; sleep 0.02; done`;
+    const pending = runner({ timeoutMs: 20_000 }).run(request("build", [command]), abort.signal);
+    running = pending;
+    const outcome = await pending;
+    // The command itself succeeded, so the run went on to Claude, and it didn't wait for the stray or for the limit.
+    expect(outcome.outcome).toBe("done");
+    expect(existsSync(recordPath)).toBe(true);
+    expect(Date.now() - started).toBeLessThan(10_000);
+    // The stray outlived its command: the run stopped waiting for it, and didn't stop it.
+    const stray = strayPid();
+    expect(stray).toBeGreaterThan(0);
+    expect(live(stray)).toBe(true);
   });
 
   it("an abort during setup ends the run as cancelled and Claude never starts", async () => {
