@@ -1,6 +1,7 @@
 import { redact, stripControl } from "../github/errors.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { parseMarkers, type Marker } from "../markers.js";
+import { writePreviewHint } from "../preview/hint.js";
 import {
   areCommentIds,
   KEEPS_EDITS,
@@ -403,6 +404,12 @@ export class LocalRunner implements Runner {
         return finish("timeout");
       }
     }
+
+    // A project with a `preview` block tells its `pickup` and `build` runs so (#96), in a file the run reads as data. One without
+    // writes nothing. A write that fails is logged and the run goes on: the hint is a help, not a requirement.
+    await writePreviewHint(worktree.path, request.command, project.preview).catch((err: unknown) => {
+      log(`could not write the preview hint for ${request.command} #${request.ticket}: ${describeUnexpected(err)}`);
+    });
 
     const args = [
       "-p",

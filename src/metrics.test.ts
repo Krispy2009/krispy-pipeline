@@ -31,6 +31,13 @@ describe("a follow-up record (#85)", () => {
   });
 });
 
+describe("a preview record (#96)", () => {
+  it("is a note, not work: a failed one adds no run, no cost and no human touch", () => {
+    const withIt = overall([run("build", 1, 0, 30), run("preview", 1, 30, 31, { outcome: "failed", headSha: "a".repeat(40) })]);
+    expect(withIt).toEqual(overall([run("build", 1, 0, 30)]));
+  });
+});
+
 describe("percentile: nearest-rank", () => {
   it.each([
     [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 0.5, 5],

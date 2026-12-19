@@ -128,8 +128,12 @@ export interface TicketState {
  * `followup` (#85) is the launcher's own record of the one ticket it opens for the review findings an approved PR still
  * has open. A record without `followUp.issue` says "about to open", written before the ticket is created; one with it says
  * "opened". It is its own command so no check that looks for a hand-back or a run ever sees it.
+ *
+ * `preview` (#96) is the launcher's own record of one preview attempt for a PR head: the screenshots and phone update comment,
+ * if it posted one, in `commentIds`, and the head in `headSha`. `done` or `failed`, never `cancelled`: one record per head ends
+ * the attempt, and a failed one never holds up the merge. Its own command, so no check for a run or a hand-back sees it.
  */
-export type RunCommand = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "ready" | "remind" | "reply" | "followup";
+export type RunCommand = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "handback" | "ready" | "remind" | "reply" | "followup" | "preview";
 
 /** What a `followup` record holds (#85). */
 export interface FollowUpRecord {

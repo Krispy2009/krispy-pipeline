@@ -33,7 +33,8 @@ const runRecordSchema = z.strictObject({
   // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
   // `sync` (#66). An older launcher refuses a ledger that holds a `sync` record or a `baseSha` (the file schema is strict).
   // `followup` (#85): an older launcher refuses a ledger that holds one, as for `sync`.
-  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup"]),
+  // `preview` (#96): an older launcher refuses a ledger that holds one, as for `followup`.
+  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup", "preview"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),

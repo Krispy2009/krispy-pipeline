@@ -149,6 +149,13 @@ describe("ledger", () => {
     });
   });
 
+  it("round-trips a preview record (#96): the head it was for and the comment it posted", async () => {
+    const ledger = createLedger(file);
+    const preview = record({ command: "preview", commentIds: [7001], headSha: "a".repeat(40) });
+    await ledger.append(preview);
+    expect(await createLedger(file).load()).toEqual([preview]);
+  });
+
   it("round-trips the fields of a restarted step and of a reply (#63), and loads records written without them", async () => {
     const ledger = createLedger(file);
     const restarted: RunRecord = {

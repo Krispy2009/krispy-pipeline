@@ -29,7 +29,7 @@ import {
  * runs it again on a fresh read just before it merges. Deciding is all this file does: it never merges anything itself.
  */
 
-export type Action = "pickup" | "build" | "review" | "fix" | "sync" | "merge" | "followup" | "handback" | "remind" | "reply" | "ignore";
+export type Action = "pickup" | "build" | "review" | "fix" | "sync" | "preview" | "merge" | "followup" | "handback" | "remind" | "reply" | "ignore";
 
 export interface Decision {
   action: Action;
@@ -136,7 +136,7 @@ export function runFinishedId(run: Pick<RunRecord, "repo" | "issue" | "command" 
 
 export type DecideEvent = LauncherEvent | RunFinished | Sweep;
 
-export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel">;
+export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel" | "preview">;
 
 type Comment = TicketState["comments"][number];
 
@@ -942,6 +942,11 @@ function onRunFinished(
   config: DecideConfig,
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
+  // A preview (#96) is never a reason to hand a ticket back: whatever it ended as, the head is decided as it was, and the
+  // merge no longer waits for it.
+  if (event.command === "preview") {
+    return state.pr === undefined ? ignore("there's no open PR") : (conflictStep(state, runs, config, state.pr) ?? onVerdict(state, runs, config, { allowFix: true }));
+  }
   if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   // A `review` run doesn't ask questions, so it keeps the path below.
   if (event.outcome === "question" && event.command !== "review") return onQuestion(event, state, runs);
@@ -1348,6 +1353,9 @@ function onVerdict(
     if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha)) return ignore("this head was already fixed");
     return { action: "fix", reason: "the latest verdict for the current head asks for changes", ...target };
   }
+  // The preview comes before the merge (#96): a project that has one gets its screenshots on the PR before the PR merges.
+  const preview = previewStep(state, runs, config, pr);
+  if (preview !== undefined) return preview;
   const gate = mergeGate(state, runs, config);
   if (gate.ok) return { action: "merge", reason: "every merge condition holds for the current head (ADR 0010)", ...target };
   const failing = failingChecks(state, runs, config, pr);
@@ -1369,6 +1377,29 @@ function onVerdict(
     reason: `the PR is approved and its checks are green, but ${shown.reason}, so it won't be merged automatically`,
     ...target,
   };
+}
+
+// ---- The preview (#96) ----
+
+/**
+ * True when the PR's current head is owed its preview: the project has a `preview` block, the head is approved (the caller
+ * only asks then) with green checks and no conflict, the ticket isn't stopped, and no preview was recorded for this head,
+ * whatever it ended as. One attempt per head: a failed preview never holds up the merge, and a cancelled one writes no record,
+ * so it is owed again.
+ */
+export function previewOwed(state: TicketState, history: History, config: DecideConfig, repo: string): boolean {
+  const pr = state.pr;
+  if (pr === undefined) return false;
+  const runs = history.filter((run) => run.repo === repo && run.issue === state.issue);
+  return previewStep(state, runs, config, pr) !== undefined;
+}
+
+function previewStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  if (config.preview === undefined || !pr.open) return undefined;
+  if (pr.checks !== "green" || pr.conflict !== "none") return undefined;
+  if (haltReason(state, runs, config) !== undefined) return undefined;
+  if (runs.some((run) => run.command === "preview" && run.headSha === pr.headSha)) return undefined;
+  return { action: "preview", reason: "the head is approved with green checks and its preview isn't made yet", issue: state.issue, pr: pr.number, sha: pr.headSha };
 }
 
 // ---- Findings left open on an approval (#85) ----
