@@ -41,6 +41,21 @@ describe("resolveInside", () => {
 });
 
 describe("startStaticServer", () => {
+  it("answers a route with its own page: <route>.html, then <route>/index.html", async () => {
+    writeFileSync(join(root, "settings.html"), "<h1>settings</h1>");
+    mkdirSync(join(root, "profile"));
+    writeFileSync(join(root, "profile", "index.html"), "<h1>profile</h1>");
+    const server = await startStaticServer(root);
+    try {
+      expect(await (await fetch(`${server.origin}/settings`)).text()).toBe("<h1>settings</h1>");
+      expect(await (await fetch(`${server.origin}/profile`)).text()).toBe("<h1>profile</h1>");
+      expect(await (await fetch(`${server.origin}/profile/`)).text()).toBe("<h1>profile</h1>");
+      expect(await (await fetch(`${server.origin}/other`)).text()).toBe("<h1>home</h1>");
+    } finally {
+      await server.close();
+    }
+  });
+
   it("serves files and falls back to index.html, on the loopback address only", async () => {
     const server = await startStaticServer(root);
     try {
@@ -61,7 +76,7 @@ describe("takeScreenshots", () => {
   const screens = [{ name: "Home", path: "/" }, { name: "Settings", path: "/settings" }];
   const viewport = { width: 390, height: 844 };
   const signal = new AbortController().signal;
-  const base = { chromium: "/usr/bin/chromium", screens, viewport, env: { PATH: "/usr/bin" }, signal, now: () => 0, deadline: 60_000 };
+  const base = { chromium: "/usr/bin/chromium", screens, viewport, env: { PATH: "/usr/bin" }, signal, now: () => 0, deadline: 60_000, profileDir: "/tmp/scratch/chromium-profile" };
 
   /** A browser that loads the page it is given, so the test shows the page was really served, and writes the PNG. */
   const browser = (calls: string[][]): Exec => async (_bin, args) => {
@@ -82,6 +97,20 @@ describe("takeScreenshots", () => {
     expect(result.shots.map((shot) => shot.file)).toEqual([join(outDir, "1.png"), join(outDir, "2.png")]);
     expect(calls[0]).toContain("--window-size=390,844");
     expect(calls[1]?.at(-1)).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/settings$/);
+  });
+
+  it("starts the browser with its own fresh profile folder, never the default one", async () => {
+    const calls: string[][] = [];
+    await takeScreenshots({ ...base, exec: browser(calls), root, outDir });
+    for (const call of calls) expect(call).toContain("--user-data-dir=/tmp/scratch/chromium-profile");
+  });
+
+  it("fails as an export problem, without starting a browser, when the export has no index.html", async () => {
+    const calls: string[][] = [];
+    rmSync(join(root, "index.html"));
+    expect(await takeScreenshots({ ...base, exec: browser(calls), root, outDir })).toEqual({ kind: "failed", why: "export" });
+    expect(await takeScreenshots({ ...base, exec: browser(calls), root: join(dir, "missing"), outDir })).toEqual({ kind: "failed", why: "export" });
+    expect(calls).toHaveLength(0);
   });
 
   it("fails the whole set when one screen can't be taken", async () => {

@@ -34,6 +34,17 @@ describe("compareFingerprints", () => {
     expect(compareFingerprints(installed, current)).toEqual({ kind: "differs", causes: ["react-native-maps"] });
   });
 
+  it("names the package in a pnpm path, scoped or not, not `.pnpm`", () => {
+    const installed = read(make("a", []));
+    const current = read(
+      make("b", [
+        { filePath: "node_modules/.pnpm/react-native-maps@1.0.0/node_modules/react-native-maps", hash: "1" },
+        { filePath: "node_modules/.pnpm/@stripe+stripe-react-native@0.1.0/node_modules/@stripe/stripe-react-native/package.json", hash: "1" },
+      ]),
+    );
+    expect(compareFingerprints(installed, current)).toEqual({ kind: "differs", causes: ["@stripe/stripe-react-native", "react-native-maps"] });
+  });
+
   it("names a scoped package whose version changed, and one that was removed", () => {
     const installed = read(make("a", [{ filePath: "node_modules/@stripe/stripe-react-native", hash: "1" }, { filePath: "node_modules/gone-pkg", hash: "1" }]));
     const current = read(make("b", [{ filePath: "node_modules/@stripe/stripe-react-native", hash: "2" }]));

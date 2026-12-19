@@ -338,6 +338,6 @@ export async function changedFiles(workdir: string, sha: string, env: NodeJS.Pro
   } catch {
     throw new WorktreeError("the default branch couldn't be found");
   }
-  const out = await git(workdir, ["diff", "--name-only", "-z", `refs/remotes/origin/${base}...${sha}`], env);
+  const out = await git(workdir, ["diff", "--name-only", "--no-renames", "-z", `refs/remotes/origin/${base}...${sha}`], env);
   return out.split("\0").filter((line) => line !== "");
 }

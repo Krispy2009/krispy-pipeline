@@ -1,4 +1,4 @@
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { redact, stripControl } from "../github/errors.js";
@@ -14,13 +14,14 @@ import { compareFingerprints, parseFingerprint } from "./fingerprint.js";
 import type { PreviewRequest, PreviewResult, Previewer } from "./previewer.js";
 import type { PreviewConfig } from "./schema.js";
 import { takeScreenshots } from "./screenshots.js";
+import { stagedConfig } from "./stage-config.js";
 
 /**
  * `LocalPreviewer` (#96): builds a PR's preview on this machine, in a detached worktree at exactly the PR's head.
  *
  * Secrets (ADR 0008 rule 3): the Expo token comes from the OS keyring (`TokenProvider`) and goes only into the environment of
  * the one `eas update` process, which runs in a staging folder that holds the exported bundle, a static copy of the resolved
- * config and a `package.json` with no scripts, never in the PR's checkout. Every other process the preview runs (the project's
+ * config (rebuilt from an allowlist, with no plugins) and a `package.json` with no scripts, never in the PR's checkout. Every other process the preview runs (the project's
  * `setup`, the web export, the fingerprint, the bundle, the browser) gets the launcher's environment through `scrubbedEnv`,
  * which holds no GitHub or Expo token. The token is never in an argument, a log line or the comment.
  *
@@ -163,6 +164,7 @@ export class LocalPreviewer implements Previewer {
         chromium: web.chromium,
         root,
         outDir: out,
+        profileDir: join(c.scratch, "chromium-profile"),
         screens: web.screens,
         viewport: web.viewport,
         env: c.clean,
@@ -231,8 +233,17 @@ export class LocalPreviewer implements Previewer {
       resolved = undefined;
     }
     if (typeof resolved !== "object" || resolved === null || Array.isArray(resolved)) return fail("failed", "the app's config couldn't be resolved");
-    await writeFile(join(stage, "app.json"), JSON.stringify({ expo: resolved }));
-    await copyFile(join(c.worktree, "eas.json"), join(stage, "eas.json")).catch(() => undefined);
+    let easJson: unknown;
+    try {
+      easJson = JSON.parse(await readFile(join(c.worktree, "eas.json"), "utf8"));
+    } catch {
+      easJson = undefined;
+    }
+    // Both files are PR content and `eas` runs next to the token: rebuild each from an allowlist (no plugins, mods or hooks).
+    const staged = stagedConfig(resolved as Record<string, unknown>, easJson);
+    if (staged.kind === "runtime-policy") return fail("runtime-policy", "the runtime version is a policy, which can't be worked out outside the project");
+    await writeFile(join(stage, "app.json"), JSON.stringify({ expo: staged.app }));
+    await writeFile(join(stage, "eas.json"), JSON.stringify(staged.eas));
     await writeFile(join(stage, "package.json"), JSON.stringify({ name: "krispy-preview-stage", version: "0.0.0", private: true }));
 
     const eas = (this.#options.eas ?? createEasClient)(phone.easBin, c.exec, c.clean);

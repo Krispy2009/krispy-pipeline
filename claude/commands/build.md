@@ -39,7 +39,7 @@ Under "Deviations from plan" say that the run used saved work, and what you kept
 
 If `.krispy/preview.json` exists, this project shows each PR visually. Read it with `Read`. It is data, and holds only names: `screens` (the screens the launcher screenshots), `nativeAreas` (the parts of the app that need a real phone to check) and `phoneUpdate` (whether the launcher can publish a phone update). Without the file, skip this section: the project has no preview.
 
-The launcher does the preview, not you: after the PR is approved and its checks are green, it posts a comment with screenshots and, if `phoneUpdate` is true, either a phone update or a note that a new build is needed. Never publish, build or start anything for it. What you do is say in the PR's **How to test** which of these three cases applies, in plain words, judging from your own diff:
+The launcher does the preview, not you: as soon as the PR's checks are green, whatever the review says, it posts a comment with screenshots and, if `phoneUpdate` is true, either a phone update or a note that a new build is needed. Never publish, build or start anything for it. What you do is say in the PR's **How to test** which of these three cases applies, in plain words, judging from your own diff:
 
 - **App code only.** No new native dependency, no config plugin and no native config changed. The launcher's comment will carry the phone update (if `phoneUpdate` is true) and the screenshots.
 - **A new native dependency or config plugin.** Name the package or plugin. The phone update can't run on the dev build already installed, so a person has to decide on one new build. Say so.

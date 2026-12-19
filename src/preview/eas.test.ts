@@ -45,6 +45,10 @@ describe("createEasClient", () => {
     expect(call?.bin).toBe("/usr/local/bin/eas");
     expect(call?.args.slice(0, 3)).toEqual(["update", "--branch", "pr-7"]);
     expect(call?.args).toContain("--non-interactive");
+    // It publishes the exported bundle and doesn't bundle again, and it needs no git repo in the staging folder.
+    expect(call?.args).toContain("--skip-bundler");
+    expect(call?.args.slice(call.args.indexOf("--input-dir"), call.args.indexOf("--input-dir") + 2)).toEqual(["--input-dir", "dist"]);
+    expect(call?.env.EAS_NO_VCS).toBe("1");
     expect(call?.cwd).toBe("/tmp/stage");
     expect(call?.env.EXPO_TOKEN).toBe(TOKEN);
     expect(JSON.stringify(call?.args)).not.toContain(TOKEN);

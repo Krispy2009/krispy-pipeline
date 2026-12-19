@@ -45,6 +45,16 @@ export function createImageHost(client: GitHubClient): ImageHost {
     }
   }
 
+  /** The blob sha of a file already on the previews branch, or `undefined` when there is none. */
+  async function existingSha(repo: string, path: string): Promise<string | undefined> {
+    try {
+      return (await client.get(`/repos/${repo}/contents/${path}?ref=${PREVIEW_BRANCH}`, sha)).data.sha;
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) return undefined;
+      throw error;
+    }
+  }
+
   /** The first upload: blobs, a tree, a commit with no parent, and the branch pointing at it. */
   async function createBranch(repo: string, files: readonly ImageFile[]): Promise<void> {
     const entries: { path: string; mode: "100644"; type: "blob"; sha: string }[] = [];
@@ -65,9 +75,16 @@ export function createImageHost(client: GitHubClient): ImageHost {
       if (files.length > 0) {
         if (await branchExists(repo)) {
           for (const file of files) {
+            // A path is fixed per head, so a retried preview writes it again: GitHub replaces a file only when given its current sha.
+            const existing = await existingSha(repo, file.path);
             await client.put(
               `/repos/${repo}/contents/${file.path}`,
-              { message: "Preview screenshot", content: Buffer.from(file.png).toString("base64"), branch: PREVIEW_BRANCH },
+              {
+                message: "Preview screenshot",
+                content: Buffer.from(file.png).toString("base64"),
+                branch: PREVIEW_BRANCH,
+                ...(existing === undefined ? {} : { sha: existing }),
+              },
               anything,
             );
           }

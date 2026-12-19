@@ -43,13 +43,21 @@ export type FingerprintComparison =
 export const GENERIC_CAUSE = "the native configuration";
 const MAX_CAUSES = 5;
 const PACKAGE_NAME = /^(?:@[a-z0-9~][a-z0-9._~-]{0,213}\/)?[a-z0-9~][a-z0-9._~-]{0,213}$/;
-const PACKAGE_IN_PATH = /(?:^|\/)node_modules\/((?:@[^/]+\/)?[^/]+)/;
+const PACKAGE_AFTER = /^((?:@[^/]+\/)?[^/]+)/;
+
+/** The package right after the LAST `node_modules/` in a path: pnpm's real paths are `node_modules/.pnpm/<name>@<v>/node_modules/<name>`. */
+function packageInPath(text: string): string | undefined {
+  const marker = /(?:^|\/)node_modules\//g;
+  let end = -1;
+  for (const match of text.matchAll(marker)) end = match.index + match[0].length;
+  return end < 0 ? undefined : PACKAGE_AFTER.exec(text.slice(end))?.[1];
+}
 
 /** A package name found in a source's path or id, if it is a valid one; a path or id is never shown as it is. */
 function packageOf(source: z.output<typeof sourceSchema>): string | undefined {
   for (const text of [source.filePath, source.id]) {
     if (text === undefined) continue;
-    const name = PACKAGE_IN_PATH.exec(text)?.[1] ?? (PACKAGE_NAME.test(text) ? text : undefined);
+    const name = packageInPath(text) ?? (PACKAGE_NAME.test(text) ? text : undefined);
     if (name !== undefined && PACKAGE_NAME.test(name)) return name;
   }
   return undefined;

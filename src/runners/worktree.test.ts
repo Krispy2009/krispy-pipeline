@@ -1,9 +1,10 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import {
   BranchInTheWayError,
+  changedFiles,
   createWorktree,
   localBranches,
   originMatches,
@@ -303,6 +304,21 @@ describe("a run that was cut off (#64)", () => {
     await createWorktree(repo.workdir, 12, { kind: "new" }, env);
     await removeWorktree(repo.workdir, 12, env);
     expect(() => git(repo.workdir, "config", "--local", "--get-all", "krispy.run-created-12")).toThrow();
+  });
+});
+
+describe("changedFiles (#96)", () => {
+  it("lists both the old and the new path of a moved file, whatever diff.renames says", async () => {
+    const other = join(repo.root, "other");
+    git(repo.root, "clone", repo.origin, other);
+    git(other, "switch", "-c", "mover");
+    mkdirSync(join(other, "docs"));
+    git(other, "mv", "README.md", "docs/README.md");
+    git(other, "commit", "-m", "move the readme");
+    git(other, "push", "origin", "mover");
+    const sha = git(other, "rev-parse", "HEAD");
+    git(repo.workdir, "fetch", "origin");
+    expect((await changedFiles(repo.workdir, sha, env)).sort()).toEqual(["README.md", "docs/README.md"]);
   });
 });
 

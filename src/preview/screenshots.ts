@@ -63,7 +63,13 @@ export async function startStaticServer(root: string): Promise<StaticServer> {
   const server: Server = createServer((request, response) => {
     void (async () => {
       const path = (request.url ?? "/").split(/[?#]/)[0] ?? "/";
-      const file = (await resolveInside(root, path)) ?? (await resolveInside(root, "/index.html"));
+      // Expo Router's static export writes one HTML file per route: `/settings` is `settings.html` or `settings/index.html`.
+      const trimmed = path.replace(/\/+$/, "");
+      const file =
+        (await resolveInside(root, path)) ??
+        (trimmed === "" ? undefined : await resolveInside(root, `${trimmed}.html`)) ??
+        (await resolveInside(root, `${trimmed}/index.html`)) ??
+        (await resolveInside(root, "/index.html"));
       if (request.method !== "GET" && request.method !== "HEAD") {
         response.writeHead(405).end();
         return;
@@ -105,6 +111,8 @@ export interface TakeOptions {
   root: string;
   /** Where the PNGs are written. */
   outDir: string;
+  /** A fresh folder for the browser's profile, so it never uses the launcher user's own profile or one left by another PR. */
+  profileDir: string;
   screens: PreviewConfig["web"]["screens"];
   viewport: PreviewConfig["web"]["viewport"];
   /** A scrubbed environment: no token of any kind. */
@@ -115,10 +123,12 @@ export interface TakeOptions {
   now: () => number;
 }
 
-export type TakeResult = { kind: "ok"; shots: Screenshot[] } | { kind: "failed"; why: "browser" | "time" };
+export type TakeResult = { kind: "ok"; shots: Screenshot[] } | { kind: "failed"; why: "export" | "browser" | "time" };
 
 /** One screenshot per screen, or the stage that failed. A screen that can't be taken fails the whole set: a half set misleads. */
 export async function takeScreenshots(options: TakeOptions): Promise<TakeResult> {
+  // An export with no `index.html` would be answered with an error page, which the browser would photograph as the screen.
+  if ((await resolveInside(options.root, "/index.html").catch(() => undefined)) === undefined) return { kind: "failed", why: "export" };
   const server = await startStaticServer(options.root);
   try {
     const shots: Screenshot[] = [];
@@ -133,6 +143,7 @@ export async function takeScreenshots(options: TakeOptions): Promise<TakeResult>
           "--disable-gpu",
           "--hide-scrollbars",
           "--no-first-run",
+          `--user-data-dir=${options.profileDir}`,
           `--window-size=${options.viewport.width},${options.viewport.height}`,
           "--virtual-time-budget=8000",
           `--screenshot=${file}`,

@@ -2149,6 +2149,32 @@ describe("launcher", () => {
         expect(r.tracker.writes).toEqual(["comment", "merge"]);
       });
 
+      it("previews a green head whose verdict asks for changes, and never merges it", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [verdictReview(6001, "changes")] }) });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([expect.objectContaining({ pr: 30, headSha: SHA_A })]);
+        // The preview comes first; the fix that follows is the fake runner's, which pushes nothing and so hands back.
+        expect(r.tracker.comments[0]).toEqual({ number: 30, body: PREVIEW_COMMENT });
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "done", headSha: SHA_A })]);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("previews a green head that has no review yet", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [] }) });
+        r.ledger.runs.splice(0, r.ledger.runs.length, ...ledgerBefore().filter((run) => run.command !== "review"));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([expect.objectContaining({ pr: 30, headSha: SHA_A })]);
+        expect(r.tracker.comments[0]).toEqual({ number: 30, body: PREVIEW_COMMENT });
+        // The review is owed after it, and nothing merges.
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
       it("a failed preview is recorded, posts nothing and doesn't hold up the merge", async () => {
         const previewer = new FakePreviewer();
         previewer.result = async () => ({ outcome: "failed" });

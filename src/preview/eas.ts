@@ -80,12 +80,17 @@ export function createEasClient(bin: string, exec: Exec, baseEnv: NodeJS.Process
         input.message,
         "--platform",
         input.platform,
+        // Publish the bundle `local.ts` already exported: without these `eas` bundles again in the staging folder, which has no app.
+        "--skip-bundler",
+        "--input-dir",
+        "dist",
         "--non-interactive",
         "--json",
       ];
       const result = await exec(bin, args, {
         cwd: input.cwd,
-        env: { ...baseEnv, EXPO_TOKEN: input.token, CI: "1" },
+        // The staging folder is not a git repo, and `eas` would stop to ask to make one (EAS_NO_VCS).
+        env: { ...baseEnv, EXPO_TOKEN: input.token, CI: "1", EAS_NO_VCS: "1" },
         timeoutMs: input.timeoutMs,
         signal: input.signal,
       });

@@ -21,7 +21,7 @@ export type PhoneResult =
   | { kind: "published"; branch: string; link: string }
   | { kind: "new-build"; causes: string[] }
   /** The fingerprints couldn't be compared, or publishing failed: nothing was published. */
-  | { kind: "not-published"; why: "no-fingerprint" | "no-token" | "failed" | "time" };
+  | { kind: "not-published"; why: "no-fingerprint" | "no-token" | "runtime-policy" | "failed" | "time" };
 
 export interface PreviewReport {
   sha: string;
@@ -41,6 +41,7 @@ const WHY_SCREENSHOTS: Record<Extract<ScreenshotsResult, { kind: "missing" }>["w
 const WHY_NOT_PUBLISHED: Record<Extract<PhoneResult, { kind: "not-published" }>["why"], string> = {
   "no-fingerprint": "the launcher couldn't compare this PR's native fingerprint with the one saved for the dev build, so it can't tell whether an update would run",
   "no-token": "the launcher couldn't read the Expo token from the keyring",
+  "runtime-policy": "the app's runtime version is a policy (such as a fingerprint), which the launcher can't work out outside the project, so it publishes nothing; set a plain runtime version to get updates",
   failed: "publishing the update failed; the launcher's log has the details",
   time: "the preview ran out of time",
 };
@@ -56,7 +57,16 @@ export function previewComment(report: PreviewReport): string {
   if (areas.length > 0) {
     lines.push(`**📱 Please check this on a phone.** This PR touches ${areas.length === 1 ? "an area" : "areas"} that only a real phone can check: ${list(areas)}.`);
   } else {
-    lines.push("**✅ Screenshots and tests are enough.** This PR touches no area that needs a real phone.");
+    // "Enough" only when the screenshots are shown and the phone part found no native change: a check that couldn't run isn't a pass.
+    const missing: string[] = [];
+    if (screenshots.kind === "missing") missing.push("there are no screenshots");
+    if (phone.kind === "new-build") missing.push("a new build is needed");
+    if (phone.kind === "not-published") missing.push("the phone update couldn't be checked or published");
+    if (missing.length === 0) {
+      lines.push("**✅ Screenshots and tests are enough.** This PR touches no area that needs a real phone.");
+    } else {
+      lines.push(`**⚠️ Not checked in full.** This PR touches no configured area that needs a real phone, but ${missing.join(" and ")}. See below.`);
+    }
   }
   lines.push("");
 

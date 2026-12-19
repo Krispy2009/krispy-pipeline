@@ -17,6 +17,22 @@ describe("previewComment", () => {
     expect(text).not.toContain("check this on a phone");
   });
 
+  it("never says screenshots are enough when there are none, or when a new build is needed", () => {
+    const noShots = previewComment({ ...base, screenshots: { kind: "missing", why: "export" } });
+    expect(noShots).not.toContain("Screenshots and tests are enough");
+    expect(noShots).toContain("Not checked in full");
+    expect(noShots).toContain("there are no screenshots");
+    const newBuild = previewComment({ ...base, phone: { kind: "new-build", causes: ["react-native-maps"] } });
+    expect(newBuild).not.toContain("Screenshots and tests are enough");
+    expect(newBuild).toContain("a new build is needed");
+    const notPublished = previewComment({ ...base, phone: { kind: "not-published", why: "failed" } });
+    expect(notPublished).not.toContain("Screenshots and tests are enough");
+  });
+
+  it("says why a runtime-version policy publishes nothing", () => {
+    expect(previewComment({ ...base, phone: { kind: "not-published", why: "runtime-policy" } })).toContain("runtime version is a policy");
+  });
+
   it("asks for a phone check and names every touched area", () => {
     const text = previewComment({ ...base, areas: ["Maps", "Payments"] });
     expect(text).toContain("Please check this on a phone");

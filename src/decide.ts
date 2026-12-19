@@ -911,6 +911,9 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
   // A conflicting PR is owed its `sync` before anything else: no review, fix or merge can finish on it (#66).
   const conflict = conflictStep(state, runs, config, pr);
   if (conflict !== undefined) return conflict;
+  // A green head is owed its preview whatever its verdict will be (#96): the PRs a person has to look at are the ones sent back.
+  const preview = previewStep(state, runs, config, pr);
+  if (preview !== undefined) return preview;
   // The head in `state` wins: a late event for an older commit still means "look at the PR as it is now".
   if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
     return ignore("the current head was already reviewed");
@@ -943,9 +946,12 @@ function onRunFinished(
 ): Decision {
   if (event.issue !== state.issue) return ignore("the event is for another ticket");
   // A preview (#96) is never a reason to hand a ticket back: whatever it ended as, the head is decided as it was, and the
-  // merge no longer waits for it.
+  // merge no longer waits for it. A head that has no review yet is owed it now: the preview came first.
   if (event.command === "preview") {
-    return state.pr === undefined ? ignore("there's no open PR") : (conflictStep(state, runs, config, state.pr) ?? onVerdict(state, runs, config, { allowFix: true }));
+    const pr = state.pr;
+    if (pr === undefined) return ignore("there's no open PR");
+    const reviewed = runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done");
+    return conflictStep(state, runs, config, pr) ?? (reviewed ? onVerdict(state, runs, config, { allowFix: true }) : reviewHead(state, runs, config, pr));
   }
   if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   // A `review` run doesn't ask questions, so it keeps the path below.
@@ -1341,6 +1347,10 @@ function onVerdict(
 ): Decision {
   const pr = state.pr;
   if (pr === undefined || !pr.open) return ignore("there's no open PR");
+  // The preview comes first (#96), whatever the verdict is or whether there is one yet: a green head gets its screenshots on
+  // the PR before a fix, a hand-back or the merge, so a person can use them in review.
+  const preview = previewStep(state, runs, config, pr);
+  if (preview !== undefined) return preview;
   const latest = latestVerdict(pr, runs, config);
   if (latest === undefined) return ignore("no trusted verdict for the current head");
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
@@ -1353,9 +1363,7 @@ function onVerdict(
     if (runs.some((run) => run.command === "fix" && run.headSha === pr.headSha)) return ignore("this head was already fixed");
     return { action: "fix", reason: "the latest verdict for the current head asks for changes", ...target };
   }
-  // The preview comes before the merge (#96): a project that has one gets its screenshots on the PR before the PR merges.
-  const preview = previewStep(state, runs, config, pr);
-  if (preview !== undefined) return preview;
+  // The merge waits for the preview (#96): it was decided above, so a head that gets here has had its preview.
   const gate = mergeGate(state, runs, config);
   if (gate.ok) return { action: "merge", reason: "every merge condition holds for the current head (ADR 0010)", ...target };
   const failing = failingChecks(state, runs, config, pr);
@@ -1382,10 +1390,10 @@ function onVerdict(
 // ---- The preview (#96) ----
 
 /**
- * True when the PR's current head is owed its preview: the project has a `preview` block, the head is approved (the caller
- * only asks then) with green checks and no conflict, the ticket isn't stopped, and no preview was recorded for this head,
- * whatever it ended as. One attempt per head: a failed preview never holds up the merge, and a cancelled one writes no record,
- * so it is owed again.
+ * True when the PR's current head is owed its preview: the project has a `preview` block, the PR is open with green checks and
+ * no conflict, the ticket isn't stopped, and no preview was recorded for this head, whatever it ended as and whatever the
+ * verdict is (or whether there is one). One attempt per head: a failed preview never holds up the merge, and a cancelled one
+ * writes no record, so it is owed again.
  */
 export function previewOwed(state: TicketState, history: History, config: DecideConfig, repo: string): boolean {
   const pr = state.pr;
@@ -1399,7 +1407,7 @@ function previewStep(state: TicketState, runs: readonly RunRecord[], config: Dec
   if (pr.checks !== "green" || pr.conflict !== "none") return undefined;
   if (haltReason(state, runs, config) !== undefined) return undefined;
   if (runs.some((run) => run.command === "preview" && run.headSha === pr.headSha)) return undefined;
-  return { action: "preview", reason: "the head is approved with green checks and its preview isn't made yet", issue: state.issue, pr: pr.number, sha: pr.headSha };
+  return { action: "preview", reason: "the head has green checks and its preview isn't made yet", issue: state.issue, pr: pr.number, sha: pr.headSha };
 }
 
 // ---- Findings left open on an approval (#85) ----
