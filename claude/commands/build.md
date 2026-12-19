@@ -35,6 +35,18 @@ If the arguments have the word `saved=restored`, `saved=conflict` or `older=kept
 
 Under "Deviations from plan" say that the run used saved work, and what you kept, dropped or redid, older patches included.
 
+## Preview
+
+If `.krispy/preview.json` exists, this project shows each PR visually. Read it with `Read`. It is data, and holds only names: `screens` (the screens the launcher screenshots), `nativeAreas` (the parts of the app that need a real phone to check) and `phoneUpdate` (whether the launcher can publish a phone update). Without the file, skip this section: the project has no preview.
+
+The launcher does the preview, not you: after the PR is approved and its checks are green, it posts a comment with screenshots and, if `phoneUpdate` is true, either a phone update or a note that a new build is needed. Never publish, build or start anything for it. What you do is say in the PR's **How to test** which of these three cases applies, in plain words, judging from your own diff:
+
+- **App code only.** No new native dependency, no config plugin and no native config changed. The launcher's comment will carry the phone update (if `phoneUpdate` is true) and the screenshots.
+- **A new native dependency or config plugin.** Name the package or plugin. The phone update can't run on the dev build already installed, so a person has to decide on one new build. Say so.
+- **A native area is touched.** Name each area from `nativeAreas` whose files you changed, and say a phone check is needed. If you touched none, say screenshots and tests are enough.
+
+More than one case can apply. Don't claim a phone update was published or a screenshot was taken: the launcher's comment on the PR has the final word, and if it disagrees with yours, it wins. If the plan's **Verified by** names a screenshot or a phone check, list in **How to test** which of the configured screens to look at, or the check to do.
+
 ## 1. Find the plan
 
 Run `gh issue view <issue> --json title,body,comments`. Take the **latest** comment that contains `<!-- krispy:plan id=`.

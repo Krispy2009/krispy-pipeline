@@ -89,7 +89,7 @@ Use this structure:
 
 | Acceptance item | Step(s) | Verified by |
 |---|---|---|
-(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or a manual step)
+(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or a manual step; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`, and for a change to a part named in its `nativeAreas`, a phone check)
 
 ### 🪜 Steps
 
