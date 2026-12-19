@@ -89,6 +89,8 @@ preview:
     platform: ios                             # ios | android: one platform per project
     installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint.json   # saved when the dev build was made
     easBin: /usr/local/bin/eas                # absolute path, so a PR's own copy is never run
+    account: acme                             # the Expo account and project slug, only to build the update's link
+    project: widgets
   nativeAreas:
     - { name: Maps, paths: ["src/maps/**", "src/screens/Map*.tsx"] }
     - { name: Payments, paths: ["src/payments/**"] }

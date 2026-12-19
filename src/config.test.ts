@@ -174,6 +174,7 @@ describe("projectSchema", () => {
 
 describe("preview block (#96)", () => {
   const web = { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] };
+  const phone = { platform: "ios", installedFingerprint: "/f.json", easBin: "/bin/eas", account: "acme", project: "widgets" };
 
   it("is absent without the block, so a project behaves as before", () => {
     expect(projectSchema.parse(base)).not.toHaveProperty("preview");
@@ -197,8 +198,9 @@ describe("preview block (#96)", () => {
     ["a screen path with a query", { web: { ...web, screens: [{ name: "A", path: "/a?x=1" }] } }],
     ["a screen name with markup", { web: { ...web, screens: [{ name: "<b>", path: "/" }] } }],
     ["a relative browser path", { web: { ...web, chromium: "chromium" } }],
-    ["a relative eas path", { web, phone: { platform: "ios", installedFingerprint: "/f.json", easBin: "eas" } }],
-    ["an unknown platform", { web, phone: { platform: "web", installedFingerprint: "/f.json", easBin: "/bin/eas" } }],
+    ["a relative eas path", { web, phone: { ...phone, easBin: "eas" } }],
+    ["an unknown platform", { web, phone: { ...phone, platform: "web" } }],
+    ["an account with a slash", { web, phone: { ...phone, account: "a/b" } }],
     ["a native area with no paths", { web, nativeAreas: [{ name: "Maps", paths: [] }] }],
     ["a native glob that leaves the repo", { web, nativeAreas: [{ name: "Maps", paths: ["../x/**"] }] }],
     ["an absolute native glob", { web, nativeAreas: [{ name: "Maps", paths: ["/etc/**"] }] }],

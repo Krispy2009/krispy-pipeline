@@ -41,6 +41,9 @@ const phoneSchema = z.strictObject({
   installedFingerprint: absolutePath,
   /** The `eas` executable. An absolute path, so a PR's own copy is never the one run. */
   easBin: absolutePath,
+  /** The Expo account and project slug, only to build the link to an update on expo.dev. */
+  account: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+  project: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
 });
 
 const areaSchema = z.strictObject({ name: screenName, paths: z.array(pathGlob).min(1) });
