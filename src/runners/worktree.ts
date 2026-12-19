@@ -297,3 +297,47 @@ export async function removeWorktree(
   await git(workdir, ["config", "--local", "--unset", branchKey(ticket)], env).catch(() => undefined);
   await removeRunBranches(workdir, ticket, env, log);
 }
+
+// ---- A preview's worktree (#96) ----
+
+/** The path of a PR's preview worktree. Its own name, so it never touches a ticket's worktree or any branch. */
+export function previewWorktreePath(workdir: string, pr: number): string {
+  return join(resolve(workdir), WORKTREE_DIR, `preview-${pr}`);
+}
+
+/**
+ * A fresh, detached worktree at exactly `sha`, for a preview. No branch is made or moved, so nothing the ticket's own runs
+ * use is touched, and the preview can't be left holding a branch name a later `fix` needs. An earlier preview worktree of
+ * the same PR is replaced.
+ */
+export async function createPreviewWorktree(workdir: string, pr: number, sha: string, env: NodeJS.ProcessEnv): Promise<string> {
+  if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(sha)) throw new WorktreeError("not a commit SHA");
+  const path = previewWorktreePath(workdir, pr);
+  await removePreviewWorktree(workdir, pr, env);
+  await excludeWorktreeDir(workdir, env);
+  await git(workdir, ["fetch", "--quiet", "origin"], env);
+  await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
+  await git(workdir, ["worktree", "add", "--quiet", "--detach", path, sha], env);
+  return path;
+}
+
+/** Removes a PR's preview worktree. Quiet when there is none. */
+export async function removePreviewWorktree(workdir: string, pr: number, env: NodeJS.ProcessEnv): Promise<void> {
+  const path = previewWorktreePath(workdir, pr);
+  if (!path.startsWith(join(resolve(workdir), WORKTREE_DIR) + sep)) throw new WorktreeError("worktree path escapes the workdir");
+  await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
+  await rm(path, { recursive: true, force: true });
+  await git(workdir, ["worktree", "prune"], env).catch(() => undefined);
+}
+
+/** The repo paths a PR head changes against the default branch (everything since the merge base), as git reports them. */
+export async function changedFiles(workdir: string, sha: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  let base: string;
+  try {
+    base = await defaultBranch(workdir, env);
+  } catch {
+    throw new WorktreeError("the default branch couldn't be found");
+  }
+  const out = await git(workdir, ["diff", "--name-only", "-z", `refs/remotes/origin/${base}...${sha}`], env);
+  return out.split("\0").filter((line) => line !== "");
+}
