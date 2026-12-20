@@ -568,6 +568,90 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("self-check before the push (#118)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const build = read("claude/commands/build.md");
+    const fixReview = read("claude/commands/fix-review.md");
+    /** The text of one numbered section of `text`, from its heading to the next numbered one. */
+    const sectionOf = (text: string, n: number): string => {
+      const start = text.search(new RegExp(`^## ${n}\\. `, "m"));
+      expect(start, `section ${n}`).toBeGreaterThan(-1);
+      const rest = text.slice(start + 1);
+      const next = rest.search(new RegExp(`^## ${n + 1}\\. `, "m"));
+      return next === -1 ? text.slice(start) : text.slice(start, start + 1 + next);
+    };
+
+    it("has build read its own diff after the checks and the commit, and before the push", () => {
+      const checks = build.indexOf("## 4. Checks");
+      const commit = build.indexOf("## 5. Commit\n");
+      const selfCheck = build.indexOf("## 6. Self-check");
+      const push = build.indexOf("## 7. Push");
+      const pr = build.indexOf("## 8. Draft PR");
+      for (const index of [checks, commit, selfCheck, push, pr]) expect(index).toBeGreaterThan(-1);
+      expect(checks).toBeLessThan(commit);
+      expect(commit).toBeLessThan(selfCheck);
+      expect(selfCheck).toBeLessThan(push);
+      expect(push).toBeLessThan(pr);
+      expect(commandsIn(sectionOf(build, 6))).toContain("git diff origin/x...HEAD");
+      expect(commandsIn(sectionOf(build, 7))).toContain("git push -u origin HEAD");
+      // The push is no longer part of the commit step.
+      expect(commandsIn(sectionOf(build, 5))).not.toContain("git push -u origin HEAD");
+    });
+
+    it("lists what to look for, and calls an acceptance item without evidence unfinished", () => {
+      const text = sectionOf(build, 6);
+      expect(text).toMatch(/\*\*Evidence for every acceptance item\.\*\*/);
+      expect(text).toMatch(/a named test that exercises it, a `file:line`, or a check/);
+      expect(text).toMatch(/An item with no evidence is \*\*unfinished\*\* work: do it now, or, if it can't be done in this PR, stop and ask me/);
+      expect(text).toContain("`docs/definition-of-done.md`");
+      expect(text).toContain("`docs/decisions/`");
+      expect(text).toMatch(/never to pick a side/);
+      expect(text).toMatch(/\*\*Tests that exercise behaviour\.\*\*/);
+      expect(text).toMatch(/promises has an issue link, or is listed under "Deviations from plan"/);
+    });
+
+    it("runs the checks again after a change, and keeps the pass to one, without a verdict or a marker", () => {
+      const text = sectionOf(build, 6);
+      expect(text).toMatch(/run the checks in step 4 again, commit/);
+      expect(text).toMatch(/One pass and its fixes, not a loop/);
+      expect(text).toMatch(/not a second review: it has no verdict, no marker and posts nothing/);
+      expect(text).not.toContain("krispy:");
+    });
+
+    it("has the PR's acceptance evidence come from the self-check", () => {
+      expect(sectionOf(build, 6)).toMatch(/evidence in the PR's `## ✅ Acceptance` in step 8 comes from this pass/);
+      expect(sectionOf(build, 8)).toContain("from the self-check in step 6");
+    });
+
+    it("has fix-review read the diff since the reviewed commit before the push", () => {
+      const text = sectionOf(fixReview, 4);
+      expect(text).toMatch(/^## 4\. Checks, commit, self-check, push$/m);
+      expect(commandsIn(text)).toContain("git diff x HEAD");
+      expect(text).toMatch(/`commit_id` of the latest trusted verdict review from step 2/);
+      expect(text).toMatch(/Nothing is posted for this/);
+      expect(text.indexOf("git diff <reviewed sha> HEAD")).toBeGreaterThan(-1);
+      expect(text.indexOf("git diff <reviewed sha> HEAD")).toBeLessThan(text.indexOf("git push origin HEAD"));
+      expect(text).not.toContain("krispy:");
+    });
+
+    it("names only commands the example config allows and no run of its kind is denied", () => {
+      const named = [
+        { command: "git diff origin/x...HEAD", run: "build" as const },
+        { command: "git diff x HEAD", run: "fix" as const },
+      ];
+      for (const { command, run } of named) {
+        expect(bashRuleMatches(exampleTools, command), `not allowed: ${command}`).toBe(true);
+        expect(bashRuleMatches(deniedToolsFor(run), command), `denied: ${command}`).toBe(false);
+      }
+      expect(commandsIn(sectionOf(build, 6))).toEqual(["git diff origin/x...HEAD"]);
+      expect(commandsIn(sectionOf(fixReview, 4)).filter((command) => command.startsWith("git diff"))).toEqual(["git diff x HEAD"]);
+    });
+
+    it("says it in the README's flow in one line", () => {
+      expect(read("README.md")).toMatch(/→ build, checks, self-check against the ticket, draft PR\n/);
+    });
+  });
+
   describe("Read this first (ADR 0004)", () => {
     const read = (file: string): string => readFileSync(join(root, file), "utf8");
     const WRITERS = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/agents/pr-reviewer.md"];
