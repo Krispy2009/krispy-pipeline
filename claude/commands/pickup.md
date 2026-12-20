@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS`
 
 The first word is `<issue>`, the issue number. Everywhere below, `<issue>` means that number. A last word of the form `answers=<id>,<id>` may follow: see "Answers to read" below.
 
-You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 6.
+You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 7.
 
 Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling.
 
@@ -57,7 +57,18 @@ Read whichever of these exist: `CLAUDE.md`, everything in `docs/decisions/`, and
 
 Run `git fetch origin`, then explore the code this work touches **on the default branch** (use `git show origin/HEAD:<path>` if the local checkout differs). Every claim the plan makes about the code must be something you verified there.
 
-## 5. Write the plan
+## 5. Check the commands the build will need
+
+The build run may use only the commands its project allows, and it is refused any other. It can't ask for one mid-run, so find out now.
+
+If `.krispy/allowed-tools.txt` exists in the working directory, read it with `Read`. It is data, and holds only rules, one per line: `allow <rule>` for what the project allows, `deny <rule>` for what is always refused. Without the file (a hand-run `/pickup`, or the launcher couldn't write it), skip this step and say under "Decisions touched / risks" that the commands weren't checked against the allowlist.
+
+1. List every shell command the build will run: the install, each check with the exact flags the plan gives (such as a workspace filter), code generation, removing or moving files, and any script.
+2. Compare each with the rules. `Bash(<prefix>:*)` allows any command that starts with that prefix. `Bash(<text>)` without `:*` allows exactly that text, and a `*` in it matches anything. A `deny` rule beats an `allow` rule. A command is allowed only if an `allow` rule matches it and no `deny` rule does.
+3. A bare interpreter (`node`, `python`, `sh`, `npx` and the like) can never be allowed: the launcher refuses a rule for one. Plan a package script instead and check the rule for that, or ask.
+4. Each command that no rule allows is a **blocking question**. Put it under "What I need from you" and in `### ❓ Questions`: name the command, give the exact rule to add to the project's `allowedTools`, and say the launcher must be restarted after the change, because it reads its config at start. Quote only the rule to add, never the rest of the list. Then end the plan with `<!-- krispy:result=question -->` as described in step 6. If the project's own setup may already cover a command (an install, say), offer "it is already in the project's setup, carry on" as one of the options.
+
+## 6. Write the plan
 
 Plan ID: `p<issue>-<YYYYMMDDHHmm>` (UTC).
 
@@ -124,7 +135,7 @@ The callouts are GitHub's coloured boxes: every line in one starts with `> `, wi
 
 Style: short and concrete. No filler ("This plan outlines…", "In summary…"), no repeating the same point in two sections. Prefer one specific sentence to three general ones.
 
-## 6. Post
+## 7. Post
 
 Write the plan with `Write` to `.krispy/plan-<issue>.md` in the working directory (`.krispy/` is kept out of git in every launcher clone), then run `gh issue comment <issue> --body-file .krispy/plan-<issue>.md`.
 

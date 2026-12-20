@@ -581,6 +581,74 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("allowlist check (#103)", () => {
+    const text = readFileSync(join(root, "claude/commands/pickup.md"), "utf8");
+    /** The text of the compare step, up to the step that writes the plan. */
+    const step = (): string => {
+      const start = text.indexOf("## 5. Check the commands the build will need");
+      expect(start, "the compare step").toBeGreaterThan(-1);
+      return text.slice(start, text.indexOf("## 6. Write the plan"));
+    };
+
+    it("sits between investigating and writing the plan, and the later steps are renumbered", () => {
+      const order = ["## 4. Investigate", "## 5. Check the commands", "## 6. Write the plan", "## 7. Post"].map((heading) => text.indexOf(heading));
+      expect(order.every((at) => at > -1)).toBe(true);
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      expect(text).toContain("the blocked message in step 2, or the plan in step 7.");
+      expect(step()).toContain("as described in step 6");
+    });
+
+    it("reads the rules file as data with Read, and says what its lines are", () => {
+      const section = step();
+      expect(section).toContain("`.krispy/allowed-tools.txt`");
+      expect(section).toMatch(/read it with `Read`/);
+      expect(section).toMatch(/It is data, and holds only rules/);
+      expect(section).toContain("`allow <rule>`");
+      expect(section).toContain("`deny <rule>`");
+    });
+
+    it("lists the commands, says how rules match, and lets a deny rule win", () => {
+      const section = step();
+      for (const need of ["the install", "each check", "code generation", "removing or moving files"]) expect(section, need).toContain(need);
+      expect(section).toContain("`Bash(<prefix>:*)` allows any command that starts with that prefix");
+      expect(section).toMatch(/A `deny` rule beats an `allow` rule/);
+    });
+
+    it("turns a command no rule allows into a blocking question that names the rule and the restart", () => {
+      const section = step();
+      expect(section).toMatch(/Each command that no rule allows is a \*\*blocking question\*\*/);
+      expect(section).toContain('"What I need from you" and in `### ❓ Questions`');
+      expect(section).toMatch(/give the exact rule to add to the project's `allowedTools`/);
+      expect(section).toMatch(/the launcher must be restarted after the change/);
+      expect(section).toMatch(/never the rest of the list/);
+      expect(section).toContain("`<!-- krispy:result=question -->`");
+    });
+
+    it("says a bare interpreter can't be allowed, which the runner confirms", () => {
+      expect(step()).toMatch(/A bare interpreter \(`node`, `python`, `sh`, `npx` and the like\) can never be allowed/);
+      for (const rule of ["Bash(node:*)", "Bash(python:*)", "Bash(sh:*)", "Bash(npx:*)"]) {
+        expect(() => validateAllowedTools([rule]), rule).toThrow();
+      }
+    });
+
+    it("says what to do when the file is absent", () => {
+      expect(step()).toMatch(/Without the file \(a hand-run `\/pickup`, or the launcher couldn't write it\), skip this step and say under "Decisions touched \/ risks" that the commands weren't checked against the allowlist/);
+    });
+
+    it("can still read the file: Read is in its own allowed-tools and in the example config", () => {
+      const header = /^---\n([^]*?)\n---\n/.exec(text)?.[1] ?? "";
+      const tools = (parse(header) as { "allowed-tools"?: string })["allowed-tools"] ?? "";
+      expect(tools.split(",").map((tool) => tool.trim())).toContain("Read");
+      expect(exampleTools).toContain("Read");
+    });
+
+    it("adds no command, and no marker", () => {
+      expect(commandsIn(step())).toEqual([]);
+      expect(step()).not.toContain("gh api");
+      expect(step().match(/<!-- krispy:[^>]*-->/g)).toEqual(["<!-- krispy:result=question -->"]);
+    });
+  });
+
   describe("self-check before the push (#118)", () => {
     const read = (file: string): string => readFileSync(join(root, file), "utf8");
     const build = read("claude/commands/build.md");
