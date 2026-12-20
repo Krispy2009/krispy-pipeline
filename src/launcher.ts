@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
-import { requeue, type ActiveStore } from "./active.js";
+import { requeue, type ActiveStore, type UnknownClaim } from "./active.js";
 import { nearMiss, parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import {
@@ -19,7 +19,7 @@ import {
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
 import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
-import type { Ledger } from "./ledger.js";
+import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
 import type { Previewer } from "./preview/previewer.js";
 import { createQueue } from "./queue.js";
@@ -136,6 +136,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // Tickets whose comment was posted but whose ledger record couldn't be written. The ledger can't say it was posted, so the
   // sweep would post it again every round; it leaves them alone until the launcher is restarted.
   const muted = new Set<string>();
+  // Tickets (repo:issue) with a ledger record or a claim this version doesn't know (#116). The record stays in the file and
+  // is in no decision, so what it used up (an approval, a retry) can't be seen: nothing is decided or run for the ticket
+  // until a launcher that knows the record is back. Set once, at start.
+  const paused = new Set<string>();
 
   const iso = (): string => new Date(now()).toISOString();
 
@@ -172,6 +176,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
 
   /** The doorbell rang; what is true now comes from the tracker and the ledger, never from the event. */
   async function decideAndAct(project: Project, event: LauncherEvent, issue: number, replayed = false): Promise<void> {
+    if (paused.has(`${event.repo}:${issue}`)) {
+      log.info("a ticket with a record this version doesn't know is left alone", { mark: "ignore", repo: event.repo, issue, event: event.id });
+      return;
+    }
     const state = await tracker.read(event.repo, issue);
     // A replayed `/answer` is checked too: the first of several held answers queues a step and marks the ticket busy, so
     // the next one is held again for that step instead of being decided against a ledger that doesn't have it yet.
@@ -332,7 +340,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
    * Goes through claims a launcher left behind (#64) and queues the ones that still make sense. A claim whose ticket
    * couldn't be read stays on file and is looked at again later.
    */
-  async function recover(claims: readonly Claim[]): Promise<void> {
+  async function recover(all: readonly Claim[]): Promise<void> {
+    // A claim on a paused ticket stays on file as it is: recovery would read the ledger to settle it, and the ledger can't
+    // say what the records it doesn't know did.
+    const claims = all.filter((claim) => !paused.has(`${claim.repo}:${claim.issue}`));
     if (claims.length === 0) return;
     const { resumed, unread } = await recoverClaims(
       { active, ledger, tracker, runner, log, iso, newId, project: (repo) => projects.get(repo), handback },
@@ -1137,7 +1148,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const ticket = `${repo}:${issue}`;
     const occupied = (): boolean => busy.has(ticket) || picking.has(ticket) || following.has(ticket) || muted.has(ticket) || previewing.has(ticket);
     // A ticket with a step queued or running, or one whose run is being followed up, is being worked on.
-    if (occupied()) return false;
+    if (occupied() || paused.has(ticket)) return false;
     if ((await active.list()).some((claim) => claim.repo === repo && claim.issue === issue)) return false;
 
     const state = await tracker.read(repo, issue);
@@ -1211,6 +1222,18 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     log.warn("a poll failed", { repo, error });
   }
 
+  /** Pauses the tickets of the records and claims this version doesn't know, and says so once. Counts and ticket IDs only. */
+  function pause(runs: readonly UnknownRun[], claims: readonly UnknownClaim[]): void {
+    paused.clear();
+    for (const item of [...runs, ...claims]) paused.add(`${item.repo}:${item.issue}`);
+    if (paused.size === 0) return;
+    const tickets = [...paused].sort();
+    log.warn(
+      "run records and claims this version doesn't know are kept on file and left out of every decision; their tickets are left alone until a launcher that knows them runs",
+      { records: runs.length, claims: claims.length, ticketCount: tickets.length, tickets: tickets.slice(0, 20) },
+    );
+  }
+
   async function stop(): Promise<void> {
     clearTimeout(retryTimer);
     retryTimer = undefined;
@@ -1234,8 +1257,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       try {
         // First, and before any event can arrive: an unreadable store stops the start, and what was owed is queued before
         // the first poll can decide the same steps again.
-        const claims = await active.list();
-        await ledger.load(); // an unreadable ledger stops the start too, not only an unreadable store
+        const { claims, unknown: unknownClaims } = await active.listAll();
+        const { unknown: unknownRuns } = await ledger.loadAll(); // an unreadable ledger stops the start too, not only an unreadable store
+        pause(unknownRuns, unknownClaims);
         await recover(claims);
         await Promise.all(sources.map((source) => source.start((event) => handle(event))));
         // After the claims are settled and the sources have had their first look, so what a poll would have started is
