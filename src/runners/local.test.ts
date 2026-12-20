@@ -206,6 +206,32 @@ describe("LocalRunner", () => {
     });
   });
 
+  describe("the project's tool rules for a pickup (#103)", () => {
+    const FILE = ".krispy/allowed-tools.txt";
+
+    it("gives a pickup the allow and deny rules, and nothing else", async () => {
+      scenario({ events: [init, result(planText)], read: [FILE] });
+      await runner().run(pickup(), never);
+      const ran = seen();
+      const lines = (ran.contents[FILE] ?? "").split("\n");
+      expect(lines.pop()).toBe("");
+      expect(lines).toEqual([...ALLOWED.map((rule) => `allow ${rule}`), ...deniedToolsFor("build").map((rule) => `deny ${rule}`)]);
+      expect(ran.contents[FILE]).not.toContain(TOKEN);
+      expect(ran.contents[FILE]).not.toContain(repo.workdir);
+      // Kept out of git, like the preview hint.
+      expect(ran.status?.some((line) => line.includes(".krispy"))).toBe(false);
+    });
+
+    it("gives a build, a review and a fix no file", async () => {
+      for (const make of [build, review, fix]) {
+        scenario({ events: [init, result("PR\n<!-- krispy:result=pr pr=32 -->")], read: [FILE] });
+        await runner().run(make(), never);
+        expect(seen().contents[FILE]).toBeNull();
+        await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
+      }
+    });
+  });
+
   it("passes the run's cost through", async () => {
     const usage = { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 };
     scenario({ events: [init, result(planText, { total_cost_usd: 0.42, num_turns: 11, usage })] });

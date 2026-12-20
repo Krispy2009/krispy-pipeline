@@ -79,11 +79,27 @@ Write the tests listed in the plan.
 
 Run the project's checks. Use the ones listed in `CLAUDE.md` if there are any. Otherwise run whichever of the `typecheck`, `lint` and `test` scripts exist in `package.json`, using the repo's package manager (look at the lockfile). Everything must pass before you push. Fix failures. Don't skip or disable tests. A check that can't pass is a reason to stop and ask me.
 
-## 5. Commit and push
+## 5. Commit
 
-Make small, focused commits with conventional-commit messages that reference `#<issue>`. Then run `git push -u origin HEAD`.
+Make small, focused commits with conventional-commit messages that reference `#<issue>`. Commit before the next step, so the diff it reads holds every new file.
 
-## 6. Draft PR
+## 6. Self-check
+
+Before anything is pushed, read your own work against the ticket once. Run `git diff origin/<default>...HEAD` (`<default>` is the branch from step 2) and read it against the issue's `## Acceptance` and the plan. Look for:
+
+- **Evidence for every acceptance item.** For each item, find a named test that exercises it, a `file:line`, or a check. An item with no evidence is **unfinished** work: do it now, or, if it can't be done in this PR, stop and ask me (see "If you stop to ask me something" below).
+- **The definition of done.** Read `docs/definition-of-done.md` if it exists, and check each layer the diff touches.
+- **Recorded decisions.** Check the diff against `docs/decisions/`. A contradiction the plan didn't flag is a reason to stop and ask, never to pick a side.
+- **Tests that exercise behaviour.** A test that only checks a file or a string exists doesn't count.
+- **Follow-ups.** Every follow-up the plan or the PR body promises has an issue link, or is listed under "Deviations from plan" as a follow-up with no ticket yet, for me to decide.
+
+If the pass makes you change anything, run the checks in step 4 again, commit, and re-read only what changed. One pass and its fixes, not a loop. This is not a second review: it has no verdict, no marker and posts nothing. The evidence in the PR's `## ✅ Acceptance` in step 8 comes from this pass, not from memory of the work.
+
+## 7. Push
+
+Run `git push -u origin HEAD`.
+
+## 8. Draft PR
 
 The body opens with a section for a person. The rest is the evidence for the reviewer; don't shorten it because the first section exists.
 
@@ -118,7 +134,7 @@ Closes #<issue> · Plan <id>
 ---
 
 ## ✅ Acceptance
-- [x] <item> — evidence: <file:line / test name / check>
+- [x] <item> — evidence: <file:line / test name / check, from the self-check in step 6>
 (every item from the issue, in order; unticked items say why)
 
 ## 🔀 Deviations from plan

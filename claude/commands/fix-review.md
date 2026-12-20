@@ -116,9 +116,11 @@ The question starts with `❓ **I need a decision from you**` and assumes no kno
 
 Under **What happens next**, tell me to comment `/answer` followed by my choice (on the issue or on the PR). The marker is the last line of the comment.
 
-## 4. Checks, commit, push
+## 4. Checks, commit, self-check, push
 
-Run the same checks as `/build`. They must pass. Commit with `fix: address review (#<issue>)`, then run `git push origin HEAD`.
+Run the same checks as `/build`. They must pass. Commit with `fix: address review (#<issue>)`.
+
+Then read your own fix once, the short form of `/build`'s self-check. Run `git diff <reviewed sha> HEAD`, where `<reviewed sha>` is the `commit_id` of the latest trusted verdict review from step 2, and look in it for the same gaps: an acceptance item whose evidence the fix touched or left without a test, the definition of done, recorded decisions, tests that only check something exists, and a promised follow-up with no issue link. Fix what you find, run the checks again and commit. Nothing is posted for this. Then run `git push origin HEAD`.
 
 ## 5. Reply on each thread
 

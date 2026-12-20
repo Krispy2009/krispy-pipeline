@@ -12,6 +12,8 @@ decisions: docs/decisions/
 # rule lets the run execute anything with the GitHub token in its environment, and the runner refuses it. `gh api` is
 # wide too: it can call any endpoint the token can, so a run is held back from merging or closing only by the runner's
 # deny list, which is best effort (ADR 0010: only the launcher's own merge step merges; a run never does).
+# A `pickup` run gets a copy of these rules and the denied ones in `.krispy/allowed-tools.txt`, so its plan can ask for a
+# missing rule before any build (README, "The allowlist check"). The config is read at start: restart after changing it.
 allowedTools:
   - Read
   - Grep
