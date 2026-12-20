@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { createLedger, LedgerError, ledgerPath } from "./ledger.js";
+import { createLedger, LedgerError, ledgerPath, type UnknownRun } from "./ledger.js";
 import { computeStats, type LeadTime, type Metrics, type Stats } from "./metrics.js";
 import type { RunRecord } from "./state.js";
 
@@ -71,15 +71,15 @@ export async function runStats(
     io.stderr(`${options.error}\n${USAGE}\n`);
     return 2;
   }
-  let runs: RunRecord[];
+  let loaded: { runs: RunRecord[]; unknown: UnknownRun[] };
   try {
-    runs = await createLedger(ledgerPath(env)).load();
+    loaded = await createLedger(ledgerPath(env)).loadAll();
   } catch (error) {
     if (!(error instanceof LedgerError)) throw error;
     io.stderr(`${error.message}\n`);
     return 1;
   }
-  const stats = computeStats(runs, { from: options.since, to: now });
+  const stats = computeStats(loaded.runs, { from: options.since, to: now }, loaded.unknown);
   io.stdout(options.json ? `${JSON.stringify(stats)}\n` : render(stats));
   return 0;
 }
@@ -97,6 +97,7 @@ const plural = (count: number, word: string): string => `${count} ${word}${count
 export function render(stats: Stats): string {
   const lines = [`Pipeline stats, ${stats.window.from} to ${stats.window.to}`];
   if (stats.undated > 0) lines.push(`${plural(stats.undated, "run")} with no start time left out of every number`);
+  if (stats.unknownRecords > 0) lines.push(`${plural(stats.unknownRecords, "record")} this version doesn't know, counted only in the outcomes below`);
   lines.push("", ...block("All repos", stats.overall));
   for (const [repo, metrics] of Object.entries(stats.perRepo)) lines.push("", ...block(repo, metrics));
   lines.push(
