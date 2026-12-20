@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS`
 
 The first word is `<issue>`, the issue number. Everywhere below, `<issue>` means that number. A last word of the form `answers=<id>,<id>` may follow: see "Answers to read" below.
 
-You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The one file you write is the plan, in step 6.
+You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 6.
 
 Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling.
 
