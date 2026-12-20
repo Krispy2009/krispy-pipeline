@@ -71,3 +71,7 @@ Condition 2 still means what it said. What changes is that a PR stuck on it no l
 - A build record with neither a `triggerCommentId` nor a `triggerReactionId` fails the condition, as it did.
 
 The asymmetry is deliberate. A comment is something a person can retract by deleting it, and the merge then waits for them. A 👍 that was given and seen carries no more than the build already did; a later removal is a change of mind that `/stop` or removing the trigger label expresses better.
+
+## Amendment, 2026-12-19 (#96): the merge waits for one preview attempt
+
+None of the six conditions changes. For a project with a `preview` block ([0012](0012-phone-app-previews.md)), `decide()` returns `preview` for a head with green checks and no conflict, whatever its verdict is or whether it has one yet, and before any fix, hand-back or merge, until one preview attempt for that head is in the ledger. The merge therefore waits for it, and a PR that is sent back, runs out of reviews or goes to a person still has its screenshots. The attempt can end `done` or `failed`, and a failed one never blocks the merge: the preview is not a safety gate and a person doesn't have to look at it. It only means the screenshots exist on the PR before it merges. A launcher that is stopped mid-preview writes no record, so the preview is owed again at the next start. A project without the block merges exactly as before.

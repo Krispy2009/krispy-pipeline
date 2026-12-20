@@ -175,6 +175,37 @@ describe("LocalRunner", () => {
     expect(ran.argv).toEqual(expect.arrayContaining(["--output-format", "stream-json", "--verbose", "--permission-mode", "dontAsk"]));
   });
 
+  describe("a project's preview hint (#96)", () => {
+    const HINT = ".krispy/preview.json";
+    const preview = {
+      web: { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] },
+      nativeAreas: [{ name: "Maps", paths: ["src/maps/**"] }],
+    };
+
+    it("tells a pickup and a build that the project has a preview, by names only, and keeps it out of git", async () => {
+      for (const command of ["pickup", "build"] as const) {
+        scenario({ events: [init, result(command === "pickup" ? planText : "PR\n<!-- krispy:result=pr pr=32 -->")], read: [HINT] });
+        await runner().run({ ...pickup({ project: project({ preview }) }), command }, never);
+        const ran = seen();
+        expect(JSON.parse(ran.contents[HINT] ?? "null")).toEqual({ screens: ["Home"], nativeAreas: ["Maps"], phoneUpdate: false });
+        expect(ran.status?.some((line) => line.includes(".krispy"))).toBe(false);
+        await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
+      }
+    });
+
+    it("tells a project without a preview block nothing, so its run is exactly as before", async () => {
+      scenario({ events: [init, result(planText)], read: [HINT] });
+      await runner().run(pickup(), never);
+      expect(seen().contents[HINT]).toBeNull();
+    });
+
+    it("tells a review nothing", async () => {
+      scenario({ events: [init, result("ok")], read: [HINT] });
+      await runner().run(review({ project: project({ preview }) }), never);
+      expect(seen().contents[HINT]).toBeNull();
+    });
+  });
+
   it("passes the run's cost through", async () => {
     const usage = { input_tokens: 120, output_tokens: 45, cache_read_input_tokens: 9000, cache_creation_input_tokens: 300 };
     scenario({ events: [init, result(planText, { total_cost_usd: 0.42, num_turns: 11, usage })] });

@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
+import { previewSchema } from "./preview/schema.js";
 
 const DEFAULT_CONFIG_DIR = "~/.config/krispy-pipeline/projects";
 
@@ -60,6 +61,8 @@ export const projectSchema = z.strictObject({
    */
   mergeMethod: z.enum(["merge", "squash", "rebase"]).default("merge"),
   limits: limitsSchema.prefault({}),
+  /** Opt-in phone-app previews (#96). Absent means the project runs exactly as before. */
+  preview: previewSchema.optional(),
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
   path: ["reviewerBotUserId"],
   message: "is required when auth is app",

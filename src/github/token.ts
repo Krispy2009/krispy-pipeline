@@ -52,7 +52,8 @@ export function scrubbedEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = {};
   for (const [key, value] of Object.entries(env)) {
     const upper = key.toUpperCase();
-    if (OVERRIDE_VARS.has(upper) || /^(GH|GITHUB)_.*TOKEN$/.test(upper)) continue;
+    // `EXPO_TOKEN` (#96) is the preview step's own secret: no agent or `setup` command gets one the launcher happens to hold.
+    if (OVERRIDE_VARS.has(upper) || /^(GH|GITHUB|EXPO)_.*TOKEN$/.test(upper)) continue;
     out[key] = value;
   }
   return out;

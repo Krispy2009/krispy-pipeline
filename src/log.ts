@@ -25,6 +25,7 @@ const MARKS = {
   review: ["🔍", "magenta"],
   fix: ["🔧", "yellow"],
   sync: ["🔄", "cyan"],
+  preview: ["📸", "cyan"],
   merge: ["🔀", "green"],
   merged: ["🎉", "green"],
   followup: ["🎫", "cyan"],

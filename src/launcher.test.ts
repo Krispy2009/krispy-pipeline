@@ -5,6 +5,7 @@ import { RateLimitedError } from "./github/errors.js";
 import { TokenUnavailableError } from "./github/token.js";
 import { createLauncher, type Launcher, type LauncherDeps } from "./launcher.js";
 import { createLogger } from "./log.js";
+import type { PreviewRequest, PreviewResult, Previewer } from "./preview/previewer.js";
 import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
 import { RunnerConfigError } from "./runners/local.js";
 import type { Claim, PrState, RunRecord, TicketState } from "./state.js";
@@ -2106,6 +2107,228 @@ describe("launcher", () => {
       expect(r.tracker.writes).toEqual(["comment"]);
       expect(r.tracker.comments[0]?.body).toContain("1 review thread is unresolved");
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", headSha: SHA_A }));
+    });
+
+    describe("a preview (#96)", () => {
+      const PREVIEW_COMMENT = "## 👀 Read this first\n\n**✅ Screenshots and tests are enough.**";
+      const withPreview = (): Project => project({ preview: { web: { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] } } });
+
+      class FakePreviewer implements Previewer {
+        readonly requests: PreviewRequest[] = [];
+        signals: AbortSignal[] = [];
+        result: () => Promise<PreviewResult> = async () => ({ outcome: "done", comment: PREVIEW_COMMENT });
+        async preview(request: PreviewRequest, signal: AbortSignal): Promise<PreviewResult> {
+          this.requests.push(request);
+          this.signals.push(signal);
+          return this.result();
+        }
+      }
+
+      const ledgerBefore = (): RunRecord[] => [
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      ];
+
+      async function previewRig(previewer: Previewer | undefined, over: Partial<TicketState> = {}, base: Project = withPreview()): Promise<Rig> {
+        const r = await rig({ project: base, ...(previewer === undefined ? {} : { deps: { previewer } }) });
+        r.tracker.states.set(7, approved({}, over));
+        r.ledger.runs.push(...ledgerBefore());
+        return r;
+      }
+      const previews = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "preview");
+
+      it("posts the comment on the PR, records it, and only then merges", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([expect.objectContaining({ repo: REPO, issue: 7, pr: 30, headSha: SHA_A })]);
+        expect(r.tracker.comments).toEqual([{ number: 30, body: PREVIEW_COMMENT }]);
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "done", headSha: SHA_A, commentIds: [7001] })]);
+        expect(r.tracker.writes).toEqual(["comment", "merge"]);
+      });
+
+      it("previews a green head whose verdict asks for changes, and never merges it", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [verdictReview(6001, "changes")] }) });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([expect.objectContaining({ pr: 30, headSha: SHA_A })]);
+        // The preview comes first; the fix that follows is the fake runner's, which pushes nothing and so hands back.
+        expect(r.tracker.comments[0]).toEqual({ number: 30, body: PREVIEW_COMMENT });
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "done", headSha: SHA_A })]);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("previews a green head that has no review yet", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [] }) });
+        r.ledger.runs.splice(0, r.ledger.runs.length, ...ledgerBefore().filter((run) => run.command !== "review"));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([expect.objectContaining({ pr: 30, headSha: SHA_A })]);
+        expect(r.tracker.comments[0]).toEqual({ number: 30, body: PREVIEW_COMMENT });
+        // The review is owed after it, and nothing merges.
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a finished preview doesn't restart a review of the head that failed", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [] }) });
+        r.ledger.runs.splice(
+          0,
+          r.ledger.runs.length,
+          ...ledgerBefore().filter((run) => run.command !== "review"),
+          { repo: REPO, issue: 7, command: "review", outcome: "failed", commentIds: [], headSha: SHA_A },
+        );
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a failed preview is recorded, posts nothing and doesn't hold up the merge", async () => {
+        const previewer = new FakePreviewer();
+        previewer.result = async () => ({ outcome: "failed" });
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "failed", headSha: SHA_A, commentIds: [] })]);
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.tracker.writes).toEqual(["merge"]);
+      });
+
+      it("a previewer that throws is recorded as failed and the PR still merges", async () => {
+        const previewer = new FakePreviewer();
+        previewer.result = async () => {
+          throw new Error(UNLIKELY);
+        };
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "failed" })]);
+        expect(r.tracker.writes).toEqual(["merge"]);
+      });
+
+      it("a comment that can't be posted is recorded as failed and the PR still merges", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        r.tracker.comment = async () => {
+          throw new Error("GitHub is down");
+        };
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "failed", commentIds: [] })]);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("makes one preview per head, whatever rings the doorbell", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await r.sources[0]?.emit(checksEvent(2));
+        await r.sources[0]?.emit(headEvent());
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(previewer.requests).toHaveLength(1);
+        expect(previews(r)).toHaveLength(1);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a project without a preview block never calls the previewer and merges as before", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, {}, project());
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([]);
+        expect(previews(r)).toEqual([]);
+        expect(r.tracker.writes).toEqual(["merge"]);
+      });
+
+      it("a project with a preview block but no previewer records a failed one and merges", async () => {
+        const r = await previewRig(undefined);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previews(r)).toEqual([expect.objectContaining({ outcome: "failed" })]);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("waits for green checks: nothing is previewed or merged while they are pending", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        r.tracker.states.set(7, approved({ checks: "pending" }));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a ticket stopped with /stop gets no preview and no merge", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { comments: [planComment, approval, { id: 5003, authorId: HUMAN, body: "/stop" }] });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a cancelled preview records nothing, so it is owed again", async () => {
+        const previewer = new FakePreviewer();
+        previewer.result = async () => ({ outcome: "cancelled" });
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previews(r)).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+        previewer.result = async () => ({ outcome: "done", comment: PREVIEW_COMMENT });
+        r.tracker.open.set(REPO, [7]);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(previews(r)).toHaveLength(1);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a head that moved while it waited is not previewed", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        const hold = gate();
+        const real = r.tracker.read.bind(r.tracker);
+        let reads = 0;
+        r.tracker.read = async (repo, issue) => {
+          const state = await real(repo, issue);
+          // The read the preview job makes before building shows a new head.
+          if (++reads === 2 && state.pr !== undefined) state.pr.headSha = "b".repeat(40);
+          return state;
+        };
+        hold.open();
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toEqual([]);
+        expect(previews(r)).toEqual([]);
+      });
+
+      it("the sweep leaves a ticket alone while its preview is running", async () => {
+        const previewer = new FakePreviewer();
+        const hold = gate();
+        previewer.result = async () => {
+          await hold.promise;
+          return { outcome: "done", comment: PREVIEW_COMMENT };
+        };
+        const r = await previewRig(previewer);
+        r.tracker.open.set(REPO, [7]);
+        await r.sources[0]?.emit(checksEvent(1));
+        for (let i = 0; i < 50 && previewer.requests.length === 0; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+        await r.launcher.sweep();
+        expect(previewer.requests).toHaveLength(1);
+        hold.open();
+        await settle(r.launcher);
+        expect(previews(r)).toHaveLength(1);
+      });
     });
 
     describe("findings left open on an approval (#85)", () => {

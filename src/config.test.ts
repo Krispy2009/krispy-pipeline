@@ -167,6 +167,47 @@ describe("projectSchema", () => {
       limits: { maxPlanRounds: 3, maxPrRounds: 5, runMinutes: 60 },
     });
     expect(project?.setup).toHaveLength(3);
+    expect(project?.preview?.web.screens).toHaveLength(2);
+    expect(project?.preview?.phone?.platform).toBe("ios");
+  });
+});
+
+describe("preview block (#96)", () => {
+  const web = { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] };
+  const phone = { platform: "ios", installedFingerprint: "/f.json", easBin: "/bin/eas", account: "acme", project: "widgets" };
+
+  it("is absent without the block, so a project behaves as before", () => {
+    expect(projectSchema.parse(base)).not.toHaveProperty("preview");
+  });
+
+  it("fills in defaults", () => {
+    const { preview } = projectSchema.parse({ ...base, preview: { web } });
+    expect(preview).toMatchObject({
+      web: { command: "npx expo export --platform web", outputDir: "dist", viewport: { width: 390, height: 844 } },
+      nativeAreas: [],
+      minutes: 20,
+    });
+    expect(preview?.phone).toBeUndefined();
+  });
+
+  const bad: [string, unknown][] = [
+    ["an unknown key", { web, extra: 1 }],
+    ["no screens", { web: { ...web, screens: [] } }],
+    ["a screen path with ..", { web: { ...web, screens: [{ name: "A", path: "/a/../b" }] } }],
+    ["a screen path to another host", { web: { ...web, screens: [{ name: "A", path: "//evil.example" }] } }],
+    ["a screen path with a query", { web: { ...web, screens: [{ name: "A", path: "/a?x=1" }] } }],
+    ["a screen name with markup", { web: { ...web, screens: [{ name: "<b>", path: "/" }] } }],
+    ["a relative browser path", { web: { ...web, chromium: "chromium" } }],
+    ["a relative eas path", { web, phone: { ...phone, easBin: "eas" } }],
+    ["an unknown platform", { web, phone: { ...phone, platform: "web" } }],
+    ["an account with a slash", { web, phone: { ...phone, account: "a/b" } }],
+    ["a native area with no paths", { web, nativeAreas: [{ name: "Maps", paths: [] }] }],
+    ["a native glob that leaves the repo", { web, nativeAreas: [{ name: "Maps", paths: ["../x/**"] }] }],
+    ["an absolute native glob", { web, nativeAreas: [{ name: "Maps", paths: ["/etc/**"] }] }],
+    ["a zero time limit", { web, minutes: 0 }],
+  ];
+  it.each(bad)("rejects %s", (_name, preview) => {
+    expect(projectSchema.safeParse({ ...base, preview }).success).toBe(false);
   });
 });
 

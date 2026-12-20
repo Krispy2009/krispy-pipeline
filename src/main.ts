@@ -5,11 +5,15 @@ import { awaitingApproval } from "./awaiting.js";
 import { configDir, loadProjects, type Project } from "./config.js";
 import type { EventSource } from "./events.js";
 import { createGitHubClient } from "./github/client.js";
+import { createImageHost } from "./github/image-host.js";
 import { GhCliTokenProvider } from "./github/token.js";
 import { createLauncher, type Launcher } from "./launcher.js";
 import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type LauncherConfig } from "./launcher-config.js";
 import { createLedger, ledgerPath, type Ledger } from "./ledger.js";
 import { createLogger, type Logger } from "./log.js";
+import { KeyringExpoTokenProvider } from "./preview/expo-token.js";
+import { LocalPreviewer } from "./preview/local.js";
+import type { Previewer } from "./preview/previewer.js";
 import type { Runner } from "./runner.js";
 import { allowsSyncMerge, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
 import { cursorPath } from "./sources/cursor.js";
@@ -30,6 +34,8 @@ export interface Parts {
   tracker: Tracker;
   runner: Runner;
   sources: EventSource[];
+  /** Builds screenshots and phone updates for projects with a `preview` block (#96). */
+  previewer?: Previewer;
 }
 
 export interface BuildContext {
@@ -82,7 +88,16 @@ export function buildConcrete(context: BuildContext): Parts {
       runner = new LocalRunner({ tokens, env, log: (message) => log.warn(`runner: ${message}`) });
       break;
   }
-  return { tracker: new GitHubTracker(client), runner, sources };
+  // Only a launcher with a project that has a `preview` block needs one (#96). Its Expo token comes from the OS keyring.
+  const previewer = projects.some((project) => project.preview !== undefined)
+    ? new LocalPreviewer({
+        tokens: (projectId) => new KeyringExpoTokenProvider(projectId, { env }),
+        images: createImageHost(client),
+        env,
+        log: (message) => log.warn(`preview: ${message}`),
+      })
+    : undefined;
+  return { tracker: new GitHubTracker(client), runner, sources, ...(previewer === undefined ? {} : { previewer }) };
 }
 
 /**
@@ -118,7 +133,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   // The sources need a callback into the launcher they feed, and the launcher needs the sources.
   const late: { launcher?: Launcher } = {};
   const ledger = deps.ledger ?? createLedger(ledgerPath(env));
-  const { tracker, runner, sources } = (deps.build ?? buildConcrete)({
+  const { tracker, runner, sources, previewer } = (deps.build ?? buildConcrete)({
     projects,
     config,
     env,
@@ -127,7 +142,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
     ledger,
   });
   const active = deps.active ?? createActiveStore(activePath(env));
-  const launcher = createLauncher({ sources, tracker, runner, ledger, active, projects, log, sweepMs: config.sweepMinutes * 60_000 });
+  const launcher = createLauncher({ sources, tracker, runner, ...(previewer === undefined ? {} : { previewer }), ledger, active, projects, log, sweepMs: config.sweepMinutes * 60_000 });
   late.launcher = launcher;
 
   // Registered before `start()`: it waits for recovery and the first full poll, and runs can begin during it. A signal in

@@ -348,8 +348,9 @@ describe("concrete implementations", () => {
       .flatMap((file) =>
         valueImports(readFileSync(file, "utf8"))
           .filter((specifier) => CONCRETE.some((pattern) => pattern.test(specifier)))
-          // A module may use its own siblings: the runner uses the token and the client's error types.
-          .filter(() => !/\/(?:runners|sources|github|trackers)\//.test(file.replace(SRC, "/")))
+          // A module may use its own siblings: the runner uses the token and the client's error types, and the preview's
+          // concrete parts (#96) use the same token helpers. The core still imports only the preview's interface.
+          .filter(() => !/\/(?:runners|sources|github|trackers|preview)\//.test(file.replace(SRC, "/")))
           .map((specifier) => `${file.replace(SRC, "")} imports ${specifier}`),
       );
     expect(offenders).toEqual([]);

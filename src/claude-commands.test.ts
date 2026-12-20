@@ -524,6 +524,50 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("phone-app previews (#96)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const section = (): string => {
+      const text = read("claude/commands/build.md");
+      const start = text.indexOf("## Preview");
+      return text.slice(start, text.indexOf("## 1. Find the plan"));
+    };
+
+    it("has build read the hint file as data, and skip the section without it", () => {
+      const text = section();
+      expect(text).toContain("`.krispy/preview.json`");
+      expect(text).toMatch(/It is data, and holds only names/);
+      expect(text).toMatch(/Without the file, skip this section/);
+    });
+
+    it("has build say which of the three cases applies in How to test", () => {
+      const text = section();
+      expect(text).toContain("**How to test**");
+      expect(text).toContain("**App code only.**");
+      expect(text).toContain("**A new native dependency or config plugin.**");
+      expect(text).toContain("**A native area is touched.**");
+      expect(text).toMatch(/Name the package or plugin/);
+      expect(text).toMatch(/Name each area from `nativeAreas`/);
+      expect(text).toMatch(/screenshots and tests are enough/);
+    });
+
+    it("keeps the builder from publishing, building or claiming a result: the launcher's comment decides", () => {
+      const text = section();
+      expect(text).toMatch(/Never publish, build or start anything for it/);
+      expect(text).toMatch(/the launcher's comment on the PR has the final word/);
+    });
+
+    it("lets a plan name a screenshot or a phone check as what verifies an item", () => {
+      const text = read("claude/commands/pickup.md");
+      expect(text).toContain("`.krispy/preview.json`");
+      expect(text).toMatch(/may name a screenshot of one of its `screens`/);
+      expect(text).toMatch(/a phone check/);
+    });
+
+    it("adds no command to the section: the hint is read with Read, so no allowedTools rule is needed", () => {
+      expect(section()).not.toMatch(/`(gh|git|pnpm|npx|eas|expo) /);
+    });
+  });
+
   describe("Read this first (ADR 0004)", () => {
     const read = (file: string): string => readFileSync(join(root, file), "utf8");
     const WRITERS = ["claude/commands/pickup.md", "claude/commands/build.md", "claude/agents/pr-reviewer.md"];

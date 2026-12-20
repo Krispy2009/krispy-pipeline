@@ -9,6 +9,7 @@ import {
   checkMerge,
   commentById,
   decide,
+  previewOwed,
   runFinishedId,
   type DecideEvent,
   type Decision,
@@ -20,6 +21,7 @@ import { DeliveryAbandonedError, labelledEventId, type EventSource, type Launche
 import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
+import type { Previewer } from "./preview/previewer.js";
 import { createQueue } from "./queue.js";
 import { recoverClaims } from "./recover.js";
 import {
@@ -54,6 +56,8 @@ export interface LauncherDeps {
   sources: readonly EventSource[];
   tracker: Tracker;
   runner: Runner;
+  /** Builds a PR's screenshots and phone update (#96). Absent when no project has a `preview` block; a project that has one then records a failed preview. */
+  previewer?: Previewer;
   ledger: Ledger;
   /** The steps taken on and not yet recorded (#64). */
   active: ActiveStore;
@@ -88,7 +92,7 @@ export interface Launcher {
 }
 
 export function createLauncher(deps: LauncherDeps): Launcher {
-  const { sources, tracker, runner, ledger, active, log } = deps;
+  const { sources, tracker, runner, previewer, ledger, active, log } = deps;
   const now = deps.now ?? Date.now;
   const machine = deps.machine ?? hostname();
   const newId = deps.newId ?? randomUUID;
@@ -102,6 +106,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const merging = new Set<string>();
   // Follow-up tickets in progress, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
   const ticketing = new Set<string>();
+  // Tickets (repo:issue) with a preview queued or running (#96). The sweep leaves them alone: the preview decides what follows.
+  const previewing = new Set<string>();
   // Tickets (repo:issue) with a `pickup` queued or running. Its own plan comment can be polled before its ledger record
   // is written, so a plan comment seen meanwhile is held here and decided again once the record is in (#57).
   const picking = new Set<string>();
@@ -207,6 +213,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         return reply(project, decision, state);
       case "merge":
         return merge(project, decision);
+      case "preview":
+        return preview(project, decision);
       case "followup":
         return followUp(project, decision);
       case "pickup":
@@ -841,6 +849,102 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
+  // ---- The preview (#96) ----
+
+  /**
+   * A project's preview for an approved, green head. It goes on the one-slot queue like a run, so it never runs beside Claude.
+   * The queue's key names the head, so a repeated doorbell or a sweep round while it waits adds nothing. The job reads the
+   * ticket again and decides again before it builds anything, and one attempt per head is recorded whatever happens, so a
+   * failed preview never holds up the merge.
+   */
+  async function preview(project: Project, decision: Decision): Promise<void> {
+    const repo = project.repo.toLowerCase();
+    const { issue, pr, sha } = decision;
+    if (issue === undefined || pr === undefined || sha === undefined) throw new Error("a preview decision needs an issue, a PR and a head");
+    const ticket = `${repo}:${issue}`;
+    const key = `${repo}:${issue}:preview:${sha}`;
+    previewing.add(ticket);
+    const added = queue.add({
+      key,
+      run: async () => {
+        try {
+          await runPreview(project, repo, issue, pr, sha);
+        } finally {
+          previewing.delete(ticket);
+        }
+      },
+    });
+    if (!added) {
+      // Already queued or running (the flag is the other job's), or the launcher is stopping.
+      if (stopping !== undefined) previewing.delete(ticket);
+      log.info("a preview of this head is already queued or running, or the launcher is stopping", { mark: "ignore", repo, issue, pr });
+    }
+  }
+
+  async function runPreview(project: Project, repo: string, issue: number, pr: number, sha: string): Promise<void> {
+    if (stopping !== undefined) return;
+    const state = await tracker.read(repo, issue);
+    if (state.pr?.number !== pr || state.pr.headSha !== sha || !previewOwed(state, await ledger.load(), project, repo)) {
+      log.info("not previewing: the PR or its head changed since the decision, or the preview is no longer owed", { mark: "ignore", repo, issue, pr });
+      return;
+    }
+    const startedAt = iso();
+    log.info("preview started", { mark: "preview", repo, issue, pr });
+    let comment: string | undefined;
+    if (previewer === undefined) {
+      log.warn("the project has a preview block but this launcher has no previewer; the preview is recorded as failed", { repo, issue, pr });
+    } else {
+      try {
+        const result = await previewer.preview({ project, repo, issue, pr, headSha: sha }, abort.signal);
+        // Not recorded: the sweep decides it again after a restart.
+        if (result.outcome === "cancelled" || stopping !== undefined) return;
+        if (result.outcome === "done") comment = result.comment;
+      } catch (error) {
+        log.error("the previewer threw; the preview is recorded as failed", { repo, issue, pr, error });
+      }
+    }
+    let commentIds: number[] = [];
+    if (comment !== undefined) {
+      try {
+        commentIds = [await tracker.comment(repo, pr, comment)];
+      } catch (error) {
+        log.error("couldn't post the preview comment; the preview is recorded as failed", { repo, issue, pr, error });
+      }
+    }
+    const record: RunRecord = {
+      repo,
+      issue,
+      command: "preview",
+      outcome: commentIds.length > 0 ? "done" : "failed",
+      commentIds,
+      headSha: sha,
+      startedAt,
+      finishedAt: iso(),
+    };
+    await recordPosted(record);
+    log.info(`preview finished: ${record.outcome}`, { mark: record.outcome, repo, issue, pr });
+    if (stopping !== undefined) return;
+    // The head is decided as it was: the merge no longer waits for the preview.
+    const finished: RunFinished = {
+      type: "run-finished",
+      repo,
+      id: runFinishedId(record),
+      issue,
+      command: "preview",
+      outcome: record.outcome,
+      commentIds,
+      ...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
+    };
+    try {
+      const after = await tracker.read(repo, issue);
+      const next = decide(finished, after, await ledger.load(), project);
+      log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
+      await act(project, next, after);
+    } catch (error) {
+      log.error("could not decide the step after a preview", { repo, issue, error });
+    }
+  }
+
   // ---- The follow-up ticket (#85) ----
 
   /**
@@ -1031,7 +1135,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     if (stopping !== undefined) return false;
     const repo = project.repo.toLowerCase();
     const ticket = `${repo}:${issue}`;
-    const occupied = (): boolean => busy.has(ticket) || picking.has(ticket) || following.has(ticket) || muted.has(ticket);
+    const occupied = (): boolean => busy.has(ticket) || picking.has(ticket) || following.has(ticket) || muted.has(ticket) || previewing.has(ticket);
     // A ticket with a step queued or running, or one whose run is being followed up, is being worked on.
     if (occupied()) return false;
     if ((await active.list()).some((claim) => claim.repo === repo && claim.issue === issue)) return false;

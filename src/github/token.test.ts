@@ -72,6 +72,10 @@ describe("scrubbedEnv", () => {
     expect(scrubbedEnv(env)).toEqual({ GH_DEBUG: "1", LANG: "C" });
     expect(env.GITHUB_PAT_TOKEN).toBe("x");
   });
+
+  it("drops an Expo token, so no agent or setup command gets one the launcher holds (#96)", () => {
+    expect(scrubbedEnv({ EXPO_TOKEN: "x", expo_token: "x", EXPO_FOO_TOKEN: "x", EXPO_NO_TELEMETRY: "1" })).toEqual({ EXPO_NO_TELEMETRY: "1" });
+  });
 });
 
 describe("TokenUnavailableError", () => {

@@ -69,6 +69,32 @@ checks: [pnpm typecheck, pnpm lint, pnpm test]
 planApproval: human        # human | reviewer-then-human
 mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
+# Optional (#96): show each PR of a phone app visually. Leave the whole block out and the project runs exactly as before.
+# After the PR's checks pass, the launcher exports the web build, screenshots the screens below and posts them on the PR.
+# With `phone`, it also compares the PR's native fingerprint with the one saved for the dev build on your phone: a match
+# publishes ONE EAS Update to the branch pr-<number> and posts its link; a difference publishes nothing and says a new build
+# is needed. The launcher never starts an EAS build. `nativeAreas` are parts that need a real phone: a PR that touches one
+# asks for a phone check, and names it. The Expo token is read from the OS keyring (entry `expo:<project id>` under service
+# `krispy-pipeline`), used only by the launcher's publish step, and never put in an agent's environment.
+preview:
+  web:
+    command: npx expo export --platform web   # run in the PR's worktree, without the token
+    outputDir: dist
+    chromium: /usr/bin/chromium               # the launcher downloads no browser
+    viewport: { width: 390, height: 844 }
+    screens:
+      - { name: Home, path: / }
+      - { name: Settings, path: /settings }
+  phone:                                      # optional: leave out for screenshots only
+    platform: ios                             # ios | android: one platform per project
+    installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint.json   # saved when the dev build was made
+    easBin: /usr/local/bin/eas                # absolute path, so a PR's own copy is never run
+    account: acme                             # the Expo account and project slug, only to build the update's link
+    project: widgets
+  nativeAreas:
+    - { name: Maps, paths: ["src/maps/**", "src/screens/Map*.tsx"] }
+    - { name: Payments, paths: ["src/payments/**"] }
+  minutes: 20                                 # time limit for the whole preview
 limits:
   maxPlanRounds: 3
   maxPrRounds: 5

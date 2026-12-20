@@ -146,7 +146,7 @@ export function computeStats(fullLedger: readonly RunRecord[], window: Window): 
   // ticket planned and built by hand would otherwise count as a pipeline ticket, and the note could end a human wait.
   // A `reply` (#63) is the same kind of note: a refusal of a command, which must not end a human wait either.
   // A `followup` (#85) is the launcher's record of a ticket it opened, the same kind of note: it is no work on the ticket.
-  const ledger = fullLedger.filter((run) => run.command !== "remind" && run.command !== "reply" && run.command !== "followup");
+  const ledger = fullLedger.filter((run) => run.command !== "remind" && run.command !== "reply" && run.command !== "followup" && run.command !== "preview");
   const from = window.from.getTime();
   const to = window.to.getTime();
   const inWindow = ledger.filter((run) => {
