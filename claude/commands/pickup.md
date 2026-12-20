@@ -2,7 +2,7 @@
 description: Check a GitHub issue against the ticket contract, plan it, and post the plan to the issue
 argument-hint: <issue-number>
 model: opus
-allowed-tools: Bash(gh issue view:*), Bash(gh issue comment:*), Bash(gh repo view:*), Bash(git fetch:*), Bash(git log:*), Bash(git show:*), Bash(git rev-parse:*), Read, Grep, Glob
+allowed-tools: Bash(gh issue view:*), Bash(gh issue comment:*), Bash(gh repo view:*), Bash(git fetch:*), Bash(git log:*), Bash(git show:*), Bash(git rev-parse:*), Read, Write, Grep, Glob
 ---
 
 # Pick up issue #<issue>
@@ -33,11 +33,19 @@ The issue must:
 - have an `## Acceptance` section with at least one `- [ ]` item
 - have every issue referenced under `## Blockers` (as `#N`) closed. Check each one with `gh issue view N --json state`
 
-If any check fails, post **one** comment with `gh issue comment` that starts with `⛔ **Blocked: this ticket isn't ready to plan**`, lists exactly what is missing, one `- ❌ ` bullet each, and ends with this line:
+If any check fails, post **one** comment that starts with `⛔ **Blocked: this ticket isn't ready to plan**`, lists exactly what is missing, one `- ❌ ` bullet each, and ends with this line:
 
 ```
 <!-- krispy:result=blocked -->
 ```
+
+Write the comment with `Write` to `.krispy/blocked-<issue>.md` in the working directory, then run:
+
+```
+gh issue comment <issue> --body-file .krispy/blocked-<issue>.md
+```
+
+Run that command exactly as shown. Never pass the text inline with `--body`: a run with no person at the keyboard refuses a command that spans lines, so the comment would never be posted.
 
 Then stop and tell me what's missing, and end that message with the same `<!-- krispy:result=blocked -->` line, so a headless run can read how this ended.
 
