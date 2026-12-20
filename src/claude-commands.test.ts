@@ -127,6 +127,19 @@ describe("the commands in claude/", () => {
       for (const { file, command } of posting) expect(reshaped(command), `${file}: ${command}`).toBe(false);
     });
 
+    it("posts every issue and PR comment from a file, never inline (#101)", () => {
+      // A headless run refuses a `--body $'…'` that spans lines, even with `gh issue comment` allowed, so the comment
+      // is never posted. A bare `gh issue comment` leaves the run to pick, and it has picked `--body`.
+      const comments = files.flatMap((f) =>
+        f.commands.filter((command) => /^gh\s+(?:issue|pr)\s+comment(?:\s|$)/.test(command)).map((command) => ({ file: f.file, command })),
+      );
+      expect(comments.length).toBeGreaterThan(4);
+      for (const { file, command } of comments) {
+        expect(command, `${file}: ${command}`).toMatch(/\s--body-file\s+\.krispy\/\S+\.md$/);
+        expect(command, `${file}: ${command}`).not.toMatch(/\s(?:--body|-b)(?=[\s=])/);
+      }
+    });
+
     it("tells the reviewer and the fixer to add nothing to those commands, and why", () => {
       for (const file of ["agents/pr-reviewer.md", "commands/fix-review.md", "commands/build.md"]) {
         const text = readFileSync(join(root, "claude", file), "utf8");
