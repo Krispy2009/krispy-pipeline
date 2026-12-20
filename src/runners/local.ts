@@ -16,6 +16,7 @@ import {
   type SavedWork,
 } from "../runner.js";
 import type { FailureCode, ProcessRef } from "../state.js";
+import { writeAllowedToolsHint } from "./allowed-tools-hint.js";
 import { runChild } from "./child.js";
 import { stopLeftover } from "./process.js";
 import { copyOlder, discardWork, pruneSavedWork, restoreWork, saveWork, snapshotSetup, type SavedKey, type SetupSnapshot } from "./saved.js";
@@ -409,6 +410,12 @@ export class LocalRunner implements Runner {
     // writes nothing. A write that fails is logged and the run goes on: the hint is a help, not a requirement.
     await writePreviewHint(worktree.path, request.command, project.preview).catch((err: unknown) => {
       log(`could not write the preview hint for ${request.command} #${request.ticket}: ${describeUnexpected(err)}`);
+    });
+
+    // A `pickup` is shown the project's rules, so its plan can name a command the build would be refused (#103). A write that
+    // fails is logged by code only, never the rules, and the run goes on: the plan then says the check was skipped.
+    await writeAllowedToolsHint(worktree.path, request.command, project.allowedTools, deniedToolsFor("build")).catch((err: unknown) => {
+      log(`could not write the allowed tools for ${request.command} #${request.ticket}: ${describeUnexpected(err)}`);
     });
 
     const args = [
