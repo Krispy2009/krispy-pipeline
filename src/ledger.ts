@@ -4,13 +4,20 @@ import { z } from "zod";
 import { stateDir } from "./sources/cursor.js";
 import { FAILURE_CODES, type RunRecord } from "./state.js";
 import { writeStateFile } from "./state-file.js";
+import { knownKeysOnly, type Raw } from "./tolerant.js";
 
 /**
  * The run ledger (`runs.json` in the state dir): what the launcher did, per ticket. `decide()` reads it to know which
  * comments were acted on and which comments and reviews a launcher run posted (ADR 0003).
  *
- * A file that can't be read or doesn't validate is an error, never an empty ledger: an empty one would let an
- * `/approve` that was already acted on fire again.
+ * A file that can't be read, isn't JSON, or holds a known field with a bad value is an error, never an empty ledger: an
+ * empty one would let an `/approve` that was already acted on fire again.
+ *
+ * It is read so that a launcher can go back to an older version (#116). Every entry stays in the file exactly as it was
+ * found, and an append writes them all back. What the rest of the launcher sees is a copy cut down to the keys this
+ * version knows. An entry whose `command`, `outcome` or `failureCode` isn't in this version's lists is an unknown run:
+ * `load()` leaves it out, so it takes no part in any decision, and `loadAll()` reports it so the launcher can say so and
+ * leave its ticket alone.
  */
 
 const FILE_NAME = "runs.json";
@@ -26,24 +33,31 @@ export function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
 const id = z.number().int().positive();
 const count = z.number().int().nonnegative();
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const name = z.string().min(1).max(100);
 
-const runRecordSchema = z.strictObject({
+const tokensSchema = z.strictObject({
+  input: count.optional(),
+  output: count.optional(),
+  cacheRead: count.optional(),
+  cacheWrite: count.optional(),
+});
+
+const followUpSchema = z.strictObject({
+  pr: id,
+  threads: z.array(z.string().regex(/^PRRT_[A-Za-z0-9_-]{1,100}$/)).min(1).max(200),
+  issue: id.optional(),
+});
+
+/** Every field except the three whose values come from a list this version knows. */
+const common = {
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
-  // `ready` is read so an old ledger still loads; nothing writes it any more (#37).
-  // `sync` (#66). An older launcher refuses a ledger that holds a `sync` record or a `baseSha` (the file schema is strict).
-  // `followup` (#85): an older launcher refuses a ledger that holds one, as for `sync`.
-  // `preview` (#96): an older launcher refuses a ledger that holds one, as for `followup`.
-  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup", "preview"]),
-  outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),
-  // #63. An older launcher refuses a ledger that holds any of these three (the file schema is strict).
   retryCommentId: id.optional(),
   answerCommentIds: z.array(id).optional(),
   seenCommentId: id.optional(),
-  // #64: the run this record is the end of, so a claim left in `active.json` can be matched to it. An older launcher
-  // refuses a ledger that holds one (the file schema is strict).
+  // The run this record is the end of, so a claim left in `active.json` can be matched to it (#64).
   runId: z.string().min(1).max(100).optional(),
   commentIds: z.array(id),
   sessionId: z.string().min(1).optional(),
@@ -51,39 +65,65 @@ const runRecordSchema = z.strictObject({
   headSha: sha.optional(),
   baseSha: sha.optional(),
   failedRunId: z.string().min(1).optional(),
-  // #74: why a run ended `failed`, from a closed list. An older launcher refuses a ledger that holds one (the file schema
-  // is strict).
-  failureCode: z.enum(FAILURE_CODES).optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
   mergeCommitSha: sha.optional(),
-  // #85: the ticket opened for the findings an approved PR left open. Thread IDs are GitHub node IDs.
-  followUp: z
-    .strictObject({
-      pr: id,
-      threads: z.array(z.string().regex(/^PRRT_[A-Za-z0-9_-]{1,100}$/)).min(1).max(200),
-      issue: id.optional(),
-    })
-    .optional(),
+  // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
+  followUp: followUpSchema.optional(),
   costUsd: z.number().finite().nonnegative().optional(),
   numTurns: z.number().int().nonnegative().optional(),
-  tokens: z
-    .strictObject({
-      input: count.optional(),
-      output: count.optional(),
-      cacheRead: count.optional(),
-      cacheWrite: count.optional(),
-    })
-    .optional(),
+  tokens: tokensSchema.optional(),
   startedAt: z.iso.datetime().optional(),
   finishedAt: z.iso.datetime().optional(),
+};
+
+/**
+ * A record this version knows, and the only kind it writes. `ready` is read so an old ledger still loads; nothing writes
+ * it any more (#37). `failureCode` is a reason from a closed list (#74).
+ */
+const runRecordSchema = z.strictObject({
+  ...common,
+  command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup", "preview"]),
+  outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
+  failureCode: z.enum(FAILURE_CODES).optional(),
 });
 
-const fileSchema = z.strictObject({ version: z.literal(1), runs: z.array(runRecordSchema) });
+/** A record that is valid except for a command, outcome or failure code this version doesn't have. */
+const openRecordSchema = z.strictObject({ ...common, command: name, outcome: name, failureCode: name.optional() });
+
+const KNOWN_KEYS = Object.keys(runRecordSchema.shape);
+const NESTED_KEYS = { followUp: Object.keys(followUpSchema.shape), tokens: Object.keys(tokensSchema.shape) };
+
+const fileSchema = z.looseObject({ version: z.literal(1), runs: z.array(z.unknown()) });
+
+/**
+ * A record this version can't read as a run (#116): kept in the file, in no decision. It carries what the start log and
+ * `pnpm stats` need and nothing else. The strings are as found, never a type this version trusts.
+ */
+export interface UnknownRun {
+  repo: string;
+  issue: number;
+  command: string;
+  outcome: string;
+  failureCode?: string;
+  startedAt?: string;
+}
 
 export interface Ledger {
+  /** Every record this version knows. An unknown record is not here. */
   load(): Promise<RunRecord[]>;
+  /** As `load`, and the records this version doesn't know. */
+  loadAll(): Promise<{ runs: RunRecord[]; unknown: UnknownRun[] }>;
   /** Adds one record. Resolves once it is on disk. */
   append(record: RunRecord): Promise<void>;
+}
+
+interface Loaded {
+  /** The file's own top-level keys, written back as found. */
+  top: Raw;
+  /** Every entry, as found. */
+  entries: unknown[];
+  runs: RunRecord[];
+  unknown: UnknownRun[];
 }
 
 export function createLedger(file: string = ledgerPath()): Ledger {
@@ -95,12 +135,12 @@ export function createLedger(file: string = ledgerPath()): Ledger {
     return next;
   };
 
-  async function read(): Promise<RunRecord[]> {
+  async function read(): Promise<Loaded> {
     let text: string;
     try {
       text = await readFile(file, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { top: {}, entries: [], runs: [], unknown: [] };
       throw new LedgerError(`could not read the run ledger at ${file}`);
     }
     let raw: unknown;
@@ -111,17 +151,46 @@ export function createLedger(file: string = ledgerPath()): Ledger {
     }
     const parsed = fileSchema.safeParse(raw);
     if (!parsed.success) throw new LedgerError(`the run ledger at ${file} doesn't match the expected shape; fix or move it`);
-    return parsed.data.runs;
+    const { runs: entries, ...top } = parsed.data;
+    const runs: RunRecord[] = [];
+    const unknown: UnknownRun[] = [];
+    for (const entry of entries) {
+      const seen = knownKeysOnly(entry, KNOWN_KEYS, NESTED_KEYS);
+      const known = runRecordSchema.safeParse(seen);
+      if (known.success) {
+        runs.push(known.data);
+        continue;
+      }
+      // Not a run this version knows. It is still a record it can read, or the file is refused: a bad value in a known
+      // field is never taken for "newer".
+      const open = openRecordSchema.safeParse(seen);
+      if (!open.success) throw new LedgerError(`the run ledger at ${file} doesn't match the expected shape; fix or move it`);
+      const { repo, issue, command, outcome, failureCode, startedAt } = open.data;
+      unknown.push({
+        repo,
+        issue,
+        command,
+        outcome,
+        ...(failureCode === undefined ? {} : { failureCode }),
+        ...(startedAt === undefined ? {} : { startedAt }),
+      });
+    }
+    return { top, entries, runs, unknown };
   }
 
   return {
-    load: () => exclusive(read),
+    load: () => exclusive(async () => (await read()).runs),
+    loadAll: () =>
+      exclusive(async () => {
+        const { runs, unknown } = await read();
+        return { runs, unknown };
+      }),
     append: (record) =>
       exclusive(async () => {
         const checked = runRecordSchema.safeParse(record);
         if (!checked.success) throw new LedgerError("refusing to write a run record that doesn't match the ledger's shape");
-        const runs = [...(await read()), checked.data];
-        await writeStateFile(file, `${JSON.stringify({ version: 1, runs })}\n`);
+        const { top, entries } = await read();
+        await writeStateFile(file, `${JSON.stringify({ ...top, version: 1, runs: [...entries, checked.data] })}\n`);
       }),
   };
 }

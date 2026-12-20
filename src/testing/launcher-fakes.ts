@@ -1,6 +1,6 @@
-import { checkClaim, type ActiveStore } from "../active.js";
+import { checkClaim, type ActiveStore, type UnknownClaim } from "../active.js";
 import type { EventSource, LauncherEvent } from "../events.js";
-import type { Ledger } from "../ledger.js";
+import type { Ledger, UnknownRun } from "../ledger.js";
 import type { LeftoverResult, Runner, RunHooks, RunRequest, RunResult } from "../runner.js";
 import type { Claim, ProcessRef, RunRecord, TicketState } from "../state.js";
 import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
@@ -161,10 +161,16 @@ export class FakeTracker implements Tracker {
 
 export class MemoryLedger implements Ledger {
   readonly runs: RunRecord[] = [];
+  /** Records the launcher doesn't know (#116): in the file, in no decision. A test sets them. */
+  readonly unknown: UnknownRun[] = [];
   constructor(private readonly trace: string[]) {}
   async load(): Promise<RunRecord[]> {
     this.trace.push("ledger.load");
     return structuredClone(this.runs);
+  }
+  async loadAll(): Promise<{ runs: RunRecord[]; unknown: UnknownRun[] }> {
+    this.trace.push("ledger.load");
+    return { runs: structuredClone(this.runs), unknown: structuredClone(this.unknown) };
   }
   async append(record: RunRecord): Promise<void> {
     this.trace.push(`ledger.append ${record.command}`);
@@ -191,14 +197,20 @@ export class MemoryActiveStore implements ActiveStore {
     delete this.failNext[kind];
     throw error;
   }
+  /** Claims the launcher doesn't know (#116): in the file, never run. A test sets them. */
+  unknown: UnknownClaim[] = [];
   async list(): Promise<Claim[]> {
     this.fail("list");
     return structuredClone(this.claims);
   }
+  async listAll(): Promise<{ claims: Claim[]; unknown: UnknownClaim[] }> {
+    this.fail("list");
+    return { claims: structuredClone(this.claims), unknown: structuredClone(this.unknown) };
+  }
   async claim(claim: Claim): Promise<boolean> {
     this.fail("claim");
     const next = checkClaim(claim);
-    if (this.claims.some((held) => held.key === next.key || held.runId === next.runId)) return false;
+    if ([...this.claims, ...this.unknown].some((held) => held.key === next.key || held.runId === next.runId)) return false;
     this.trace?.push(`active.claim ${next.command}`);
     this.claims.push(structuredClone(next));
     return true;

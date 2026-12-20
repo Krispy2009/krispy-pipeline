@@ -1,6 +1,6 @@
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createLedger, LedgerError, ledgerPath } from "./ledger.js";
 import type { RunRecord } from "./state.js";
@@ -243,12 +243,99 @@ describe("ledger", () => {
       await expect(createLedger(file).append(record(over as unknown as Partial<RunRecord>))).rejects.toBeInstanceOf(LedgerError);
     });
 
-    it("refuses to load a file that holds a code from outside the list", async () => {
+    it("loads a file that holds a code from outside the list, as a record it doesn't know (#116)", async () => {
       await createLedger(file).append(record({ outcome: "failed" }));
       const text = JSON.parse(await readFile(file, "utf8")) as { runs: Record<string, unknown>[] };
       text.runs[0] = { ...text.runs[0], failureCode: "boom" };
       await writeFile(file, JSON.stringify(text));
+      const loaded = await createLedger(file).loadAll();
+      expect(loaded.runs).toEqual([]);
+      expect(loaded.unknown).toEqual([expect.objectContaining({ command: "pickup", outcome: "failed", failureCode: "boom" })]);
+    });
+  });
+
+  describe("a ledger a newer launcher wrote (#116)", () => {
+    const plain = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ ...record(), ...over });
+    /** Writes `entries` as the file's runs, with whatever else `top` adds at the top level. */
+    const write = (entries: unknown[], top: Record<string, unknown> = {}): Promise<void> =>
+      mkdir(dirname(file), { recursive: true }).then(() => writeFile(file, JSON.stringify({ version: 1, ...top, runs: entries })));
+    const onDisk = async (): Promise<{ runs: unknown[] } & Record<string, unknown>> =>
+      JSON.parse(await readFile(file, "utf8")) as { runs: unknown[] } & Record<string, unknown>;
+
+    it("loads a record with a key it doesn't know, leaves the key out of what it returns, and keeps it through an append", async () => {
+      await write([plain({ costCenter: "x-17", tokens: { input: 1, total: 9 } })]);
+      const ledger = createLedger(file);
+      const [loaded] = await ledger.load();
+      expect(loaded).toBeDefined();
+      expect(loaded).not.toHaveProperty("costCenter");
+      expect(loaded?.tokens).toEqual({ input: 1 });
+      await ledger.append(record({ issue: 8 }));
+      const after = await onDisk();
+      expect(after.runs).toHaveLength(2);
+      expect(after.runs[0]).toEqual(expect.objectContaining({ costCenter: "x-17", tokens: { input: 1, total: 9 } }));
+    });
+
+    it("keeps a key it doesn't know at the top of the file", async () => {
+      await write([plain()], { writtenBy: "next" });
+      await createLedger(file).append(record({ issue: 8 }));
+      expect(await onDisk()).toEqual(expect.objectContaining({ version: 1, writtenBy: "next" }));
+    });
+
+    it.each([
+      ["command", { command: "audit" }],
+      ["outcome", { outcome: "parked" }],
+      ["failure code", { outcome: "failed", failureCode: "disk-full" }],
+    ])("keeps a record with a %s it doesn't know, out of load() and byte-for-byte on disk", async (_name, over) => {
+      const strange = plain({ issue: 9, ...over, extra: { deep: [1, 2] } });
+      await write([plain(), strange]);
+      const ledger = createLedger(file);
+      expect((await ledger.load()).map((run) => run.issue)).toEqual([7]);
+      const all = await ledger.loadAll();
+      expect(all.runs).toHaveLength(1);
+      expect(all.unknown).toEqual([expect.objectContaining({ repo: "acme/widgets", issue: 9, ...over })]);
+      await ledger.append(record({ issue: 10 }));
+      const after = await onDisk();
+      expect(after.runs).toHaveLength(3);
+      expect(after.runs[1]).toEqual(strange);
+    });
+
+    it("an unknown record never reaches what decide() is given, and its comment IDs vouch for nothing", async () => {
+      await write([plain({ command: "audit", commentIds: [31337], triggerCommentId: 4242 })]);
+      const runs = await createLedger(file).load();
+      expect(runs).toEqual([]);
+    });
+
+    it("still refuses a bad value in a field it knows, on a record it doesn't know too", async () => {
+      await write([plain({ command: "audit", headSha: "not-a-sha" })]);
       await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+      await expect(createLedger(file).loadAll()).rejects.toBeInstanceOf(LedgerError);
+    });
+
+    it.each([
+      ["an empty command", { command: "" }],
+      ["a command that isn't text", { command: 7 }],
+      ["a missing repo", { repo: undefined }],
+      ["a repo that isn't a repo", { repo: "../../etc" }],
+      ["an issue that isn't a number", { issue: "7" }],
+      ["a bad time", { startedAt: "yesterday" }],
+    ])("still refuses a record with %s", async (_name, over) => {
+      await write([plain(over)]);
+      await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+    });
+
+    it("still refuses an entry that isn't a record, another version, and a file that isn't JSON", async () => {
+      await write(["nope"]);
+      await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+      await writeFile(file, JSON.stringify({ version: 2, runs: [] }));
+      await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+      await writeFile(file, "{ not json");
+      await expect(createLedger(file).loadAll()).rejects.toBeInstanceOf(LedgerError);
+    });
+
+    it("still writes only what it knows: a record with a key or a value from outside is refused", async () => {
+      const ledger = createLedger(file);
+      await expect(ledger.append({ ...record(), costCenter: "x" } as unknown as RunRecord)).rejects.toBeInstanceOf(LedgerError);
+      await expect(ledger.append(record({ command: "audit" as RunRecord["command"] }))).rejects.toBeInstanceOf(LedgerError);
     });
   });
 
