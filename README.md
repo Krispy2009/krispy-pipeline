@@ -11,7 +11,7 @@ An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a 
 ```
 issue + label agent:build
   → ticket check → plan comment → you: /approve, or a 👍 on the plan
-  → build, checks, draft PR
+  → build, checks, self-check against the ticket, draft PR
   → reviewer pass ⇄ builder fixes   (max 5 reviews)
   → approved, but findings still open → one extra fix, then one follow-up ticket
   → approved + checks green + no open thread → launcher merges (pinned to the approved head)
