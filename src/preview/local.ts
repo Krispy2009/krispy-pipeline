@@ -1,6 +1,6 @@
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { redact, stripControl } from "../github/errors.js";
 import type { ImageFile, ImageHost } from "../github/image-host.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
@@ -20,7 +20,7 @@ import { stagedConfig } from "./stage-config.js";
  * `LocalPreviewer` (#96): builds a PR's preview on this machine, in a detached worktree at exactly the PR's head.
  *
  * Secrets (ADR 0008 rule 3): the Expo token comes from the OS keyring (`TokenProvider`) and goes only into the environment of
- * the one `eas update` process, which runs in a staging folder that holds the exported bundle, a static copy of the resolved
+ * the one `eas update` process, which runs in a staging folder (outside the scratch folder, with no `node_modules` in any parent) that holds the exported bundle, a static copy of the resolved
  * config (rebuilt from an allowlist, with no plugins) and a `package.json` with no scripts, never in the PR's checkout. Every other process the preview runs (the project's
  * `setup`, the web export, the fingerprint, the bundle, the browser) gets the launcher's environment through `scrubbedEnv`,
  * which holds no GitHub or Expo token. The token is never in an argument, a log line or the comment.
@@ -40,6 +40,8 @@ export interface LocalPreviewerOptions {
   /** Builds the function that runs programs, given what to remove from their output. Tests give a fake. */
   makeExec?: (redactText: (text: string) => string, log: (message: string) => void) => Exec;
   env?: NodeJS.ProcessEnv;
+  /** Where the staging folder for the publish is made. Defaults to the temp directory, never inside the preview's scratch folder. */
+  stageRoot?: string;
   now?: () => number;
   /** A line about why a part failed, with secrets removed. Never the comment. */
   log?: (message: string) => void;
@@ -61,6 +63,17 @@ interface Common {
   run: Run;
   exec: Exec;
   logLine: (message: string) => void;
+}
+
+/** True when `dir` or any folder above it has a `node_modules` entry. */
+async function hasNodeModulesAbove(dir: string): Promise<boolean> {
+  let current = resolve(dir);
+  for (;;) {
+    if (await lstat(join(current, "node_modules")).then(() => true, () => false)) return true;
+    const parent = dirname(current);
+    if (parent === current) return false;
+    current = parent;
+  }
 }
 
 /** Copies the regular files under `from` into `to`, keeping the layout. Symlinks and anything else are left out. */
@@ -251,37 +264,45 @@ export class LocalPreviewer implements Previewer {
     // Both files are PR content and `eas` runs next to the token: rebuild each from an allowlist (no plugins, mods or hooks).
     const staged = stagedConfig(resolved as Record<string, unknown>, easJson);
     if (staged.kind === "runtime-policy") return fail("runtime-policy", "the runtime version is a policy, which can't be worked out outside the project");
-    // Bundling has ended. The staging folder is made now, with a name the PR's code couldn't know, and only regular files
-    // of the export go into it: an `app.config.js` or a `node_modules/expo` left beside the export never reaches `eas`.
-    const stage = await mkdtemp(join(c.scratch, "stage-"));
+    // Bundling has ended. The staging folder is made now, outside the scratch folder the PR's bundler could write to: Node
+    // and `eas` look for packages (`expo/fingerprint`, the `expo-updates` tool) in every parent folder, so a `node_modules`
+    // planted in the scratch folder would be found from a child of it. The name is one the PR's code couldn't know, and only
+    // regular files of the export go into it.
+    const stage = await mkdtemp(join(this.#options.stageRoot ?? tmpdir(), "krispy-stage-"));
     try {
-      await copyRegularFiles(exportDir, join(stage, "dist"));
-    } catch {
-      return fail("failed", "the bundle for the phone couldn't be read");
-    }
-    await writeFile(join(stage, "app.json"), JSON.stringify({ expo: staged.app }));
-    await writeFile(join(stage, "eas.json"), JSON.stringify(staged.eas));
-    // `eas update` only checks that `expo-updates` is listed here (nothing is installed), so the entry is fixed text, never the PR's.
-    await writeFile(
-      join(stage, "package.json"),
-      JSON.stringify({ name: "krispy-preview-stage", version: "0.0.0", private: true, dependencies: { "expo-updates": "*" } }),
-    );
+      // PR code can write to the temp directory too, so a `node_modules` in any parent of the staging folder stops the publish.
+      if (await hasNodeModulesAbove(stage)) return fail("failed", "a node_modules folder sits above the staging folder, so nothing was published");
+      try {
+        await copyRegularFiles(exportDir, join(stage, "dist"));
+      } catch {
+        return fail("failed", "the bundle for the phone couldn't be read");
+      }
+      await writeFile(join(stage, "app.json"), JSON.stringify({ expo: staged.app }));
+      await writeFile(join(stage, "eas.json"), JSON.stringify(staged.eas));
+      // `eas update` only checks that `expo-updates` is listed here (nothing is installed), so the entry is fixed text, never the PR's.
+      await writeFile(
+        join(stage, "package.json"),
+        JSON.stringify({ name: "krispy-preview-stage", version: "0.0.0", private: true, dependencies: { "expo-updates": "*" } }),
+      );
 
-    const eas = (this.#options.eas ?? createEasClient)(phone.easBin, c.exec, c.clean);
-    const branch = `pr-${c.pr}`;
-    try {
-      const published = await eas.publishUpdate({
-        branch,
-        platform: phone.platform,
-        cwd: stage,
-        message: `PR ${c.pr} at ${c.headSha.slice(0, 7)}`,
-        token,
-        signal: c.signal,
-        timeoutMs: Math.max(1, c.deadline - c.now()),
-      });
-      return { kind: "published", branch, link: updateLink(phone.account, phone.project, published.groupId) };
-    } catch (error) {
-      return fail("failed", `publishing failed: ${error instanceof Error ? error.message : "unexpected error"}`);
+      const eas = (this.#options.eas ?? createEasClient)(phone.easBin, c.exec, c.clean);
+      const branch = `pr-${c.pr}`;
+      try {
+        const published = await eas.publishUpdate({
+          branch,
+          platform: phone.platform,
+          cwd: stage,
+          message: `PR ${c.pr} at ${c.headSha.slice(0, 7)}`,
+          token,
+          signal: c.signal,
+          timeoutMs: Math.max(1, c.deadline - c.now()),
+        });
+        return { kind: "published", branch, link: updateLink(phone.account, phone.project, published.groupId) };
+      } catch (error) {
+        return fail("failed", `publishing failed: ${error instanceof Error ? error.message : "unexpected error"}`);
+      }
+    } finally {
+      await rm(stage, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 }

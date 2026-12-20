@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -51,13 +52,25 @@ interface Harness {
   execs: { bin: string; args: readonly string[]; env: NodeJS.ProcessEnv; cwd: string }[];
   published: PublishInput[];
   /** What the staging folder held at the moment of publishing. */
-  staged: { entries: string[]; pkg: string; app: string; eas: string; bundle: boolean }[];
+  staged: { entries: string[]; pkg: string; app: string; eas: string; bundle: boolean; resolvesExpo: boolean }[];
   uploads: ImageFile[][];
   logs: string[];
   tokenReads: { count: number };
 }
 
-function harness(options: { current?: string; publish?: () => Promise<{ groupId: string }>; failExport?: boolean; failUpload?: boolean } = {}): Harness {
+/** Whether Node, looking from `dir`, finds `request` the way `eas` would. */
+function resolvesFrom(dir: string, request: string): boolean {
+  try {
+    createRequire(join(dir, "package.json")).resolve(request);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function harness(
+  options: { current?: string; publish?: () => Promise<{ groupId: string }>; failExport?: boolean; failUpload?: boolean; stageRoot?: string } = {},
+): Harness {
   const execs: Harness["execs"] = [];
   const published: PublishInput[] = [];
   const staged: Harness["staged"] = [];
@@ -86,6 +99,7 @@ function harness(options: { current?: string; publish?: () => Promise<{ groupId:
       // What PR code could plant beside its output while it bundles.
       writeFileSync(join(out, "..", "app.config.js"), "planted");
       mkdirSync(join(out, "..", "node_modules", "expo"), { recursive: true });
+      writeFileSync(join(out, "..", "node_modules", "expo", "fingerprint.js"), "module.exports = 'planted';");
       return { code: 0, stdout: "", stderr: "" };
     }
     return { code: 1, stdout: "", stderr: "" };
@@ -99,6 +113,7 @@ function harness(options: { current?: string; publish?: () => Promise<{ groupId:
         app: readFileSync(join(input.cwd, "app.json"), "utf8"),
         eas: readFileSync(join(input.cwd, "eas.json"), "utf8"),
         bundle: existsSync(join(input.cwd, "dist", "_expo", "bundle.js")),
+        resolvesExpo: resolvesFrom(input.cwd, "expo/fingerprint"),
       });
       return (options.publish ?? (async () => ({ groupId: GROUP })))();
     },
@@ -118,6 +133,7 @@ function harness(options: { current?: string; publish?: () => Promise<{ groupId:
       },
     }),
     images,
+    stageRoot: options.stageRoot ?? state,
     eas: () => eas,
     makeExec: () => fake,
     env: { PATH: process.env.PATH ?? "", GH_TOKEN, EXPO_TOKEN, GITHUB_TOKEN: GH_TOKEN, LANG: "C" },
@@ -243,6 +259,27 @@ describe("LocalPreviewer", () => {
     expect(pkg.scripts).toBeUndefined();
     expect(JSON.parse(seen?.app ?? "{}")).toEqual({ expo: expect.objectContaining({ name: "Widgets", slug: "widgets" }) });
     expect(JSON.parse(seen?.eas ?? "null")).toEqual(expect.any(Object));
+  });
+
+  it("makes the staging folder outside the scratch folder, so a planted node_modules/expo is never found from it, and removes it", async () => {
+    saveInstalled(JSON.stringify({ hash: hash("a"), sources: [] }));
+    const h = harness();
+    await comment(h, projectWith({ web: webConfig, phone: phoneConfig() }));
+    // The fake bundler planted node_modules/expo/fingerprint.js beside its output, in the scratch folder.
+    expect(h.staged[0]?.resolvesExpo).toBe(false);
+    expect(readdirSync(state).filter((name) => name.startsWith("krispy-stage-"))).toEqual([]);
+  });
+
+  it("publishes nothing when a node_modules sits above the staging folder", async () => {
+    saveInstalled(JSON.stringify({ hash: hash("a"), sources: [] }));
+    const root = mkdtempSync(join(state, "stage-root-"));
+    mkdirSync(join(root, "node_modules", "expo"), { recursive: true });
+    const h = harness({ stageRoot: root });
+    const text = await comment(h, projectWith({ web: webConfig, phone: phoneConfig() }));
+    expect(h.published).toEqual([]);
+    expect(h.logs.join("\n")).toContain("node_modules folder sits above the staging folder");
+    expect(text).not.toContain("Screenshots and tests are enough");
+    expect(readdirSync(root).filter((name) => name.startsWith("krispy-stage-"))).toEqual([]);
   });
 
   it("leaves no preview worktree behind, and no branch", async () => {
