@@ -225,7 +225,7 @@ export interface RunRecord {
   headSha?: string;
   /**
    * On a `sync` (#66): the tip of the base branch when it was decided. With `headSha` it is the pair the sync was tried
-   * for, so the same pair never gets a second automatic `sync`. An older launcher refuses a ledger that holds one.
+   * for, so the same pair never gets a second automatic `sync`.
    */
   baseSha?: string;
   /**
@@ -241,8 +241,8 @@ export interface RunRecord {
   failedRunId?: string;
   /**
    * Why a run ended `failed` (#74), from a closed list. Absent on a run that didn't fail, and on one that failed before
-   * this field existed or for a reason the runner couldn't name. An older launcher refuses a ledger that holds one (the
-   * file schema is strict).
+   * this field existed or for a reason the runner couldn't name. A launcher that doesn't know a code keeps the record
+   * and leaves it out of every decision (#116, see `ledger.ts`).
    */
   failureCode?: FailureCode;
   /**
@@ -252,7 +252,7 @@ export interface RunRecord {
   bodyHash?: string;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
-  /** On a `followup` (#85). An older launcher refuses a ledger that holds one (the file schema is strict). */
+  /** On a `followup` (#85). */
   followUp?: FollowUpRecord;
   /**
    * What Claude Code reported at the end of the run (#39). Each is absent when the run reported nothing valid for it

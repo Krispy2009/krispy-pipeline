@@ -344,6 +344,77 @@ describe("what stats.ts can reach", () => {
   });
 });
 
+describe("a ledger a newer launcher wrote (#116)", () => {
+  /** Adds entries this version can't read as runs to the ledger on disk, after the ones already there. */
+  async function addUnknown(): Promise<void> {
+    const text = JSON.parse(await readFile(ledgerFile, "utf8")) as { runs: unknown[] };
+    const since = (daysAgo: number): string => new Date(NOW.getTime() - daysAgo * DAY).toISOString();
+    text.runs.push(
+      { ...run("audit", 7, 2, 5), outcome: "done", futureKey: 1 },
+      { ...run("pickup", 9, 1, 5), outcome: "failed", failureCode: "disk-full", startedAt: since(1) },
+      { ...run("pickup", 10, 1, 5), outcome: "parked", startedAt: since(1) },
+    );
+    await writeFile(ledgerFile, JSON.stringify(text));
+  }
+  async function writeMixed(): Promise<void> {
+    await writeLedger(LEDGER);
+    await addUnknown();
+  }
+
+  it("is read, and the records it can't read as runs are in the outcomes table and in one line, and nowhere else", async () => {
+    await writeLedger(LEDGER);
+    const plain = capture();
+    expect(await runStats([], env, NOW, plain.io)).toBe(0);
+    await addUnknown();
+    const mixed = capture();
+    expect(await runStats([], env, NOW, mixed.io)).toBe(0);
+    expect(mixed.err).toEqual([]);
+    const text = mixed.out.join("");
+    expect(text).toContain("3 records this version doesn't know, counted only in the outcomes below");
+    expect(text).toMatch(/audit\s+done 1/);
+    expect(text).toContain("parked 1");
+    // The rest of the report is what it was without them.
+    const strip = (report: string): string => report.split("\n").filter((line) => !/audit|this version doesn't know|^\s+pickup\s+done/.test(line)).join("\n");
+    expect(strip(mixed.out.join(""))).toEqual(strip(plain.out.join("")));
+  });
+
+  it("--json carries the count and the unknown rows", async () => {
+    await writeMixed();
+    const { out, io } = capture();
+    expect(await runStats(["--json"], env, NOW, io)).toBe(0);
+    const stats = JSON.parse(out.join("")) as Stats;
+    expect(stats.unknownRecords).toBe(3);
+    expect(stats.overall.outcomes.audit?.done).toBe(1);
+    expect(stats.overall.outcomes.pickup?.parked).toBe(1);
+  });
+
+  it("says nothing about unknown records when there are none", async () => {
+    await writeLedger(LEDGER);
+    const { out, io } = capture();
+    await runStats([], env, NOW, io);
+    expect(out.join("")).not.toContain("this version doesn't know");
+  });
+
+  it("still refuses a ledger with a bad value in a known field, without changing the file", async () => {
+    await writeLedger(LEDGER);
+    const text = JSON.parse(await readFile(ledgerFile, "utf8")) as { runs: Record<string, unknown>[] };
+    text.runs.push({ ...run("audit", 7, 2, 5), headSha: "not-a-sha" });
+    const written = JSON.stringify(text);
+    await writeFile(ledgerFile, written);
+    const { err, io } = capture();
+    expect(await runStats([], env, NOW, io)).toBe(1);
+    expect(err.join("")).toContain("doesn't match the expected shape");
+    expect(await readFile(ledgerFile, "utf8")).toBe(written);
+  });
+
+  it("never writes the ledger, unknown records included", async () => {
+    await writeMixed();
+    const before = await readFile(ledgerFile, "utf8");
+    await runStats([], env, NOW, capture().io);
+    expect(await readFile(ledgerFile, "utf8")).toBe(before);
+  });
+});
+
 async function mkdirLedger(): Promise<void> {
   const { mkdir } = await import("node:fs/promises");
   await mkdir(dirname(ledgerFile), { recursive: true });

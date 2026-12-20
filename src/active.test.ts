@@ -141,9 +141,16 @@ describe("the active store", () => {
       await expect(createActiveStore(file).list()).rejects.toThrow(/don't match the expected shape/);
     });
 
-    it("a claim with a field it doesn't know", async () => {
+    it("a claim with a bad value in a field it knows, even when its command is one it doesn't know", async () => {
       await createActiveStore(file).claim(claim());
-      await writeFile(file, JSON.stringify({ version: 1, claims: [{ ...claim(), token: "ghp_x" }] }));
+      await writeFile(file, JSON.stringify({ version: 1, claims: [{ ...claim(), command: "audit", repo: "Acme/Widgets" }] }));
+      await expect(createActiveStore(file).list()).rejects.toBeInstanceOf(ActiveStoreError);
+      await expect(createActiveStore(file).listAll()).rejects.toBeInstanceOf(ActiveStoreError);
+    });
+
+    it("an entry that isn't a claim", async () => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, JSON.stringify({ version: 1, claims: ["nope"] }));
       await expect(createActiveStore(file).list()).rejects.toBeInstanceOf(ActiveStoreError);
     });
 
@@ -186,6 +193,79 @@ describe("the active store", () => {
       expect(await store.claim(claim())).toBe(true);
       await expect(store.replace("run-1", claim(over))).rejects.toBeInstanceOf(ActiveStoreError);
       expect(await store.list()).toEqual([claim()]);
+    });
+  });
+
+  describe("a store a newer launcher wrote (#116)", () => {
+    const strange = (over: Record<string, unknown> = {}): Record<string, unknown> => ({
+      ...claim({ runId: "run-new", key: "acme/widgets:9:audit::", issue: 9 }),
+      command: "audit",
+      extra: { deep: [1] },
+      ...over,
+    });
+    const put = async (claims: unknown[], top: Record<string, unknown> = {}): Promise<void> => {
+      await createActiveStore(file).claim(claim());
+      await writeFile(file, JSON.stringify({ version: 1, ...top, claims }));
+    };
+    const onDisk = async (): Promise<{ claims: unknown[] } & Record<string, unknown>> =>
+      JSON.parse(await readFile(file, "utf8")) as { claims: unknown[] } & Record<string, unknown>;
+
+    it("loads a claim with a key it doesn't know, without the key, and keeps the key through claim, replace and finish", async () => {
+      const kept = { ...claim({ runId: "run-1" }), process: { pgid: 5, identity: "x", cgroup: "y" }, hint: "later" };
+      await put([kept]);
+      const store = createActiveStore(file);
+      const [loaded] = await store.list();
+      expect(loaded).not.toHaveProperty("hint");
+      expect(loaded?.process).toEqual({ pgid: 5, identity: "x" });
+      await store.claim(claim({ runId: "run-2", key: "k2" }));
+      expect((await onDisk()).claims[0]).toEqual(kept);
+      await store.finish("run-2");
+      expect((await onDisk()).claims).toEqual([kept]);
+      await store.replace("run-1", claim({ runId: "run-1", state: "running" }));
+      expect((await onDisk()).claims[0]).toEqual(claim({ runId: "run-1", state: "running" }));
+    });
+
+    it("keeps a key it doesn't know at the top of the file", async () => {
+      await put([claim()], { writtenBy: "next" });
+      await createActiveStore(file).claim(claim({ runId: "run-2", key: "k2" }));
+      expect(await onDisk()).toEqual(expect.objectContaining({ version: 1, writtenBy: "next" }));
+    });
+
+    it.each([
+      ["command", { command: "audit" }],
+      ["state", { state: "parked" }],
+    ])("keeps a claim with a %s it doesn't know: out of list(), in listAll(), and untouched on disk", async (_name, over) => {
+      const odd = strange(over);
+      await put([claim(), odd]);
+      const store = createActiveStore(file);
+      expect((await store.list()).map((held) => held.runId)).toEqual(["run-1"]);
+      const all = await store.listAll();
+      expect(all.claims.map((held) => held.runId)).toEqual(["run-1"]);
+      expect(all.unknown).toEqual([expect.objectContaining({ runId: "run-new", issue: 9, ...over })]);
+      await store.claim(claim({ runId: "run-3", key: "k3" }));
+      await store.replace("run-1", claim({ state: "running" }));
+      await store.finish("run-3");
+      const after = (await onDisk()).claims;
+      expect(after).toHaveLength(2);
+      expect(after[1]).toEqual(odd);
+    });
+
+    it("never removes or replaces a claim it doesn't know, even by its run ID", async () => {
+      const odd = strange();
+      await put([odd]);
+      const store = createActiveStore(file);
+      await store.finish("run-new");
+      expect((await onDisk()).claims).toEqual([odd]);
+      await expect(store.replace("run-new", claim({ runId: "run-new" }))).rejects.toBeInstanceOf(ActiveStoreError);
+      expect((await onDisk()).claims).toEqual([odd]);
+    });
+
+    it("refuses a new claim for the step, or the run, an unknown claim holds", async () => {
+      await put([strange()]);
+      const store = createActiveStore(file);
+      expect(await store.claim(claim({ runId: "other", key: "acme/widgets:9:audit::" }))).toBe(false);
+      expect(await store.claim(claim({ runId: "run-new", key: "other" }))).toBe(false);
+      expect((await onDisk()).claims).toHaveLength(1);
     });
   });
 });

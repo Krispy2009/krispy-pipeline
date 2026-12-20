@@ -4,6 +4,7 @@ import { z } from "zod";
 import { stateDir } from "./sources/cursor.js";
 import type { Claim } from "./state.js";
 import { writeStateFile } from "./state-file.js";
+import { knownKeysOnly, type Raw } from "./tolerant.js";
 
 /**
  * The store of active claims (`active.json` in the state dir, #64): what the launcher has taken on and not finished.
@@ -13,8 +14,11 @@ import { writeStateFile } from "./state-file.js";
  * It is an interface so a store that isn't a file on one machine can stand in later (ADR 0008): `claim` says whether the
  * step was taken, which is the question a second machine would ask. Nothing outside `main.ts` knows it is a file.
  *
- * A file that can't be read or doesn't validate is an error, never an empty store: an empty one would forget the run
- * that was going, and the ticket would sit there for ever.
+ * A file that can't be read, isn't JSON, or holds a known field with a bad value is an error, never an empty store: an
+ * empty one would forget the run that was going, and the ticket would sit there for ever.
+ *
+ * As for the ledger (#116), every entry stays in the file as it was found, and a claim whose `command` or `state` this
+ * version doesn't know is kept and reported by `listAll()` instead of refusing the file.
  */
 
 const FILE_NAME = "active.json";
@@ -28,8 +32,10 @@ export function activePath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 export interface ActiveStore {
-  /** Every claim, in the order they were made. Rejects if the store can't be read. */
+  /** Every claim this version knows, in the order they were made. Rejects if the store can't be read. */
   list(): Promise<Claim[]>;
+  /** As `list`, and the claims this version doesn't know (#116). Those are never run and never removed. */
+  listAll(): Promise<{ claims: Claim[]; unknown: UnknownClaim[] }>;
   /**
    * Takes a step on. Resolves `false`, writing nothing, when a claim for the same step (`key`) or run is already there.
    * Rejects when the claim couldn't be written, and then the step must not start.
@@ -43,14 +49,16 @@ export interface ActiveStore {
 
 const id = z.number().int().positive();
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const name = z.string().min(1).max(100);
 
-const claimSchema = z.strictObject({
+const processSchema = z.strictObject({ pgid: id, identity: z.string().min(1).max(200) });
+
+/** Every field except the two whose values come from a list this version knows. */
+const common = {
   runId: z.string().min(1).max(100),
   key: z.string().min(1).max(500),
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
-  command: z.enum(["pickup", "build", "review", "fix", "sync"]),
-  state: z.enum(["queued", "running"]),
   attempt: id,
   resumed: z.boolean().optional(),
   machine: z.string().min(1).max(255),
@@ -65,10 +73,50 @@ const claimSchema = z.strictObject({
   pr: id.optional(),
   headSha: sha.optional(),
   baseSha: sha.optional(),
-  process: z.strictObject({ pgid: id, identity: z.string().min(1).max(200) }).optional(),
+  process: processSchema.optional(),
+};
+
+/** A claim this version knows, and the only kind it writes. */
+const claimSchema = z.strictObject({
+  ...common,
+  command: z.enum(["pickup", "build", "review", "fix", "sync"]),
+  state: z.enum(["queued", "running"]),
 });
 
-const fileSchema = z.strictObject({ version: z.literal(1), claims: z.array(claimSchema) });
+/** A claim that is valid except for a command or state this version doesn't have. */
+const openClaimSchema = z.strictObject({ ...common, command: name, state: name });
+
+const KNOWN_KEYS = Object.keys(claimSchema.shape);
+const NESTED_KEYS = { process: Object.keys(processSchema.shape) };
+
+const fileSchema = z.looseObject({ version: z.literal(1), claims: z.array(z.unknown()) });
+
+/**
+ * A claim this version can't run (#116): kept in the file, never started, never dropped. It carries what the start log
+ * needs and what a new claim must not collide with. The strings are as found.
+ */
+export interface UnknownClaim {
+  runId: string;
+  key: string;
+  repo: string;
+  issue: number;
+  command: string;
+  state: string;
+}
+
+interface Item {
+  /** The entry as found on disk, written back as it is. */
+  raw: unknown;
+  /** Set for a claim this version knows. */
+  claim?: Claim;
+  /** Set for one it doesn't. */
+  unknown?: UnknownClaim;
+}
+
+interface Loaded {
+  top: Raw;
+  items: Item[];
+}
 
 /**
  * The claim for the same step, waiting to run again (#64): what `claim` held, with `changes` on top, `queued`, and without
@@ -100,12 +148,12 @@ export function createActiveStore(file: string = activePath()): ActiveStore {
     return next;
   };
 
-  async function read(): Promise<Claim[]> {
+  async function read(): Promise<Loaded> {
     let text: string;
     try {
       text = await readFile(file, "utf8");
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { top: {}, items: [] };
       throw new ActiveStoreError(`could not read the active claims at ${file}`);
     }
     let raw: unknown;
@@ -116,36 +164,64 @@ export function createActiveStore(file: string = activePath()): ActiveStore {
     }
     const parsed = fileSchema.safeParse(raw);
     if (!parsed.success) throw new ActiveStoreError(`the active claims at ${file} don't match the expected shape; fix or move the file`);
-    return parsed.data.claims;
+    const { claims: entries, ...top } = parsed.data;
+    const items: Item[] = entries.map((entry) => {
+      const seen = knownKeysOnly(entry, KNOWN_KEYS, NESTED_KEYS);
+      const known = claimSchema.safeParse(seen);
+      if (known.success) return { raw: entry, claim: known.data };
+      // Not a claim this version can run. It must still be one it can read, or the file is refused: a bad value in a
+      // known field is never taken for "newer".
+      const open = openClaimSchema.safeParse(seen);
+      if (!open.success) throw new ActiveStoreError(`the active claims at ${file} don't match the expected shape; fix or move the file`);
+      const { runId, key, repo, issue, command, state } = open.data;
+      return { raw: entry, unknown: { runId, key, repo, issue, command, state } };
+    });
+    return { top, items };
   }
 
-  const write = (claims: Claim[]): Promise<void> =>
-    writeStateFile(file, `${JSON.stringify({ version: 1, claims })}\n`, { dirMode: 0o700 });
+  const claimsOf = (items: readonly Item[]): Claim[] => items.flatMap((item) => (item.claim === undefined ? [] : [item.claim]));
+
+  /** Writes `entries` as they are: the ones this version didn't change keep every key they had. */
+  const write = (top: Raw, entries: readonly unknown[]): Promise<void> =>
+    writeStateFile(file, `${JSON.stringify({ ...top, version: 1, claims: entries })}\n`, { dirMode: 0o700 });
 
   return {
-    list: () => exclusive(read),
+    list: () => exclusive(async () => claimsOf((await read()).items)),
+    listAll: () =>
+      exclusive(async () => {
+        const { items } = await read();
+        return {
+          claims: claimsOf(items),
+          unknown: items.flatMap((item) => (item.unknown === undefined ? [] : [item.unknown])),
+        };
+      }),
     claim: (claim) =>
       exclusive(async () => {
         const next = checkClaim(claim);
-        const claims = await read();
-        if (claims.some((held) => held.key === next.key || held.runId === next.runId)) return false;
-        await write([...claims, next]);
+        const { top, items } = await read();
+        // An unknown claim counts too: it is somebody's step, and taking the same one twice is what the key prevents.
+        const taken = items.some((item) => {
+          const held = item.claim ?? item.unknown;
+          return held !== undefined && (held.key === next.key || held.runId === next.runId);
+        });
+        if (taken) return false;
+        await write(top, [...items.map((item) => item.raw), next]);
         return true;
       }),
     replace: (runId, next) =>
       exclusive(async () => {
         const checked = checkClaim(next);
-        const claims = await read();
-        const index = claims.findIndex((held) => held.runId === runId);
+        const { top, items } = await read();
+        const index = items.findIndex((item) => item.claim?.runId === runId);
         if (index === -1) throw new ActiveStoreError("there is no such claim to replace");
-        claims[index] = checked;
-        await write(claims);
+        await write(top, items.map((item, at) => (at === index ? checked : item.raw)));
       }),
     finish: (runId) =>
       exclusive(async () => {
-        const claims = await read();
-        const left = claims.filter((held) => held.runId !== runId);
-        if (left.length !== claims.length) await write(left);
+        const { top, items } = await read();
+        const left = items.filter((item) => item.claim?.runId !== runId);
+        // An unknown claim is never removed here: this version can't tell what finishing it would mean.
+        if (left.length !== items.length) await write(top, left.map((item) => item.raw));
       }),
   };
 }

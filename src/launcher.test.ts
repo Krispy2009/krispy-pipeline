@@ -3,7 +3,9 @@ import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import { RateLimitedError } from "./github/errors.js";
 import { TokenUnavailableError } from "./github/token.js";
+import type { UnknownClaim } from "./active.js";
 import { createLauncher, type Launcher, type LauncherDeps } from "./launcher.js";
+import type { UnknownRun } from "./ledger.js";
 import { createLogger } from "./log.js";
 import type { PreviewRequest, PreviewResult, Previewer } from "./preview/previewer.js";
 import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
@@ -3576,7 +3578,7 @@ describe("interrupted work (#64)", () => {
 
     it("an unreadable ledger stops the start too, before any source, even with no claims", async () => {
       const r = await rig();
-      r.ledger.load = async () => {
+      r.ledger.loadAll = async () => {
         throw new Error("the ledger at /state/runs.json is not valid JSON; fix or move the file");
       };
       const source = new FakeSource();
@@ -3592,6 +3594,102 @@ describe("interrupted work (#64)", () => {
       await expect(launcher.start()).rejects.toThrow("the ledger at /state/runs.json is not valid JSON");
       expect(source.deliver).toBeUndefined();
       expect(r.runner.requests).toEqual([]);
+    });
+  });
+
+  describe("records and claims this version doesn't know (#116)", () => {
+    const unknownRun = (over: Partial<UnknownRun> = {}): UnknownRun => ({
+      repo: REPO,
+      issue: 7,
+      command: "audit",
+      outcome: "done",
+      startedAt: "2026-12-04T09:00:00.000Z",
+      ...over,
+    });
+    const unknownClaim = (over: Partial<UnknownClaim> = {}): UnknownClaim => ({
+      runId: "run-new",
+      key: `${REPO}:7:audit::`,
+      repo: REPO,
+      issue: 7,
+      command: "audit",
+      state: "queued",
+      ...over,
+    });
+
+    it("says so once at start, with counts and ticket IDs and nothing else from the file", async () => {
+      const r = await rig();
+      r.ledger.unknown.push(unknownRun(), unknownRun({ issue: 8, command: "SECRET-COMMAND-TEXT" }));
+      r.active.unknown.push(unknownClaim());
+      const again = await boot(r);
+      const lines = again.logs.filter((line) => line.includes("this version doesn't know"));
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('"records":2');
+      expect(lines[0]).toContain('"claims":1');
+      expect(lines[0]).toContain(`${REPO}:7`);
+      expect(lines[0]).toContain(`${REPO}:8`);
+      expect(again.logs.join("\n")).not.toContain("SECRET-COMMAND-TEXT");
+    });
+
+    it("says nothing when there is nothing it doesn't know", async () => {
+      const r = await rig();
+      const again = await boot(r);
+      expect(again.logs.some((line) => line.includes("this version doesn't know"))).toBe(false);
+    });
+
+    it("decides nothing for a ticket with an unknown record, and the other tickets go on", async () => {
+      const r = await rig();
+      r.ledger.unknown.push(unknownRun());
+      const again = await boot(r);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await again.launcher.handle(labelled(7));
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(again.logs.some((line) => line.includes("left alone"))).toBe(true);
+      await again.launcher.handle(labelled(8, "2026-12-04T10:00:00Z"));
+      await settle(again.launcher);
+      expect(r.runner.requests.map((request) => request.ticket)).toEqual([8]);
+    });
+
+    it("the sweep leaves a ticket with an unknown record alone", async () => {
+      const r = await rig();
+      r.ledger.unknown.push(unknownRun());
+      const again = await boot(r, { now: () => Date.parse("2026-12-10T12:00:00Z") });
+      // Two tickets that carry the label an allowlisted person added; only the one with no unknown record is picked up.
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      r.tracker.open.set(REPO, [7, 8]);
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: AT });
+      r.tracker.labelledBys.set(8, { name: "agent:build", actorId: HUMAN, at: AT });
+      await again.launcher.sweep();
+      await settle(again.launcher);
+      expect(r.runner.requests.map((request) => request.ticket)).toEqual([8]);
+    });
+
+    it("an unknown claim is kept, never run and never removed", async () => {
+      const r = await rig();
+      r.active.unknown.push(unknownClaim());
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.unknown).toEqual([unknownClaim()]);
+    });
+
+    it("a claim this version knows, on a ticket with an unknown record, is left on file and not run", async () => {
+      const r = await rig();
+      r.active.claims.push(claimFor("pickup", { state: "queued" }));
+      r.ledger.unknown.push(unknownRun());
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.active.claims).toEqual([claimFor("pickup", { state: "queued" })]);
+    });
+
+    it("a claim on another ticket is still recovered", async () => {
+      const r = await rig();
+      r.ledger.unknown.push(unknownRun({ issue: 9 }));
+      r.active.claims.push(claimFor("pickup", { state: "queued" }));
+      const again = await boot(r);
+      await settle(again.launcher);
+      expect(r.runner.requests).toHaveLength(1);
     });
   });
 

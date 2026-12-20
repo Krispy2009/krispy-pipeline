@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { UnknownRun } from "./ledger.js";
 import { computeStats, isHumanTouch, percentile, type Metrics, type Window } from "./metrics.js";
 import type { RunRecord } from "./state.js";
 
@@ -430,6 +431,52 @@ describe("outcomes per command", () => {
     expect(m.loopTax.totalHours).toBe(0);
     expect(m.cost.unknownCostRuns).toBe(0);
     expect(m.humanTouch.touched).toBe(0);
+  });
+});
+
+describe("records this version can't read as a run (#116)", () => {
+  const unknown = (command: string, issue: number, startMin: number | undefined, over: Partial<UnknownRun> = {}): UnknownRun => ({
+    repo: "acme/widgets",
+    issue,
+    command,
+    outcome: "done",
+    ...(startMin === undefined ? {} : { startedAt: at(startMin) }),
+    ...over,
+  });
+
+  it("reach the outcomes table, under their own command, and no other number", () => {
+    const known = [run("pickup", 1, 0, 5, { costUsd: 0.5 }), run("build", 1, 10, 20)];
+    const withIt = computeStats(known, WINDOW, [unknown("audit", 2, 30, { outcome: "failed" }), unknown("audit", 3, 40, { outcome: "parked" })]);
+    const without = computeStats(known, WINDOW);
+    expect({ ...withIt.overall, outcomes: undefined }).toEqual({ ...without.overall, outcomes: undefined });
+    expect(withIt.overall.outcomes.audit).toEqual({ done: 0, question: 0, failed: 1, timeout: 0, cancelled: 0, parked: 1 });
+    expect(Object.keys(withIt.overall.outcomes)).toEqual(["audit", "build", "pickup"]);
+    expect(withIt.perRepo["acme/widgets"]?.outcomes.audit?.failed).toBe(1);
+  });
+
+  it("add to the row of a command that is known when only the outcome is new", () => {
+    const stats = computeStats([run("build", 1, 0, 5)], WINDOW, [unknown("build", 2, 10, { outcome: "parked" })]);
+    expect(stats.overall.outcomes.build).toEqual({ done: 1, question: 0, failed: 0, timeout: 0, cancelled: 0, parked: 1 });
+  });
+
+  it("are counted in the whole ledger, and in the table only when they started in the window", () => {
+    const outside = unknown("audit", 4, 60 * 24 * 5);
+    const undated = unknown("audit", 5, undefined);
+    const stats = computeStats([], WINDOW, [unknown("audit", 2, 30), outside, undated]);
+    expect(stats.unknownRecords).toBe(3);
+    expect(stats.overall.outcomes.audit?.done).toBe(1);
+    expect(stats.undated).toBe(0);
+  });
+
+  it("make a repo of their own when it has no other run in the window", () => {
+    const stats = computeStats([], WINDOW, [unknown("audit", 2, 30, { repo: "acme/gadgets" })]);
+    expect(Object.keys(stats.perRepo)).toEqual(["acme/gadgets"]);
+    expect(stats.perRepo["acme/gadgets"]?.tickets).toBe(0);
+    expect(stats.perRepo["acme/gadgets"]?.outcomes.audit?.done).toBe(1);
+  });
+
+  it("are none by default", () => {
+    expect(computeStats([run("pickup", 1, 0, 5)], WINDOW).unknownRecords).toBe(0);
   });
 });
 

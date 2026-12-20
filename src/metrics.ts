@@ -1,4 +1,5 @@
 import { RUNNER_COMMANDS } from "./runner.js";
+import type { UnknownRun } from "./ledger.js";
 import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from "./state.js";
 
 /**
@@ -20,7 +21,8 @@ import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from
  *   planned before the window and merged inside it is counted, timed from that earlier pickup.
  *
  * Commands are matched by name and anything else passes through (to the outcomes table, nothing more), so a command
- * added later never breaks this.
+ * added later never breaks this. A record this version can't read as a run (#116: a command, outcome or failure code it
+ * doesn't have) is the same: it reaches the outcomes table and the `unknownRecords` count, and no other number.
  */
 
 const HOUR_MS = 3_600_000;
@@ -50,8 +52,11 @@ export interface Metrics {
    * tickets' runs. `open` counts touches that have no next run yet or no end time; they are not in the percentiles.
    */
   humanWait: { n: number; open: number; p50Hours: number | null; p90Hours: number | null; totalHours: number };
-  /** Counts per command string as found in the ledger, then per outcome. */
-  outcomes: Record<string, Record<RunOutcome, number>>;
+  /**
+   * Counts per command string as found in the ledger, then per outcome. The five outcomes this version knows are always
+   * there; an outcome it doesn't know (#116) is a column of its own.
+   */
+  outcomes: Record<string, Record<string, number>>;
   /**
    * `failed` Claude runs by the reason the runner gave (#74), in the order of the list; only codes that occur are listed.
    * `unrecorded` is the failed runs with no code: older records, and failures the runner couldn't name.
@@ -101,6 +106,8 @@ export interface Stats {
   window: { from: string; to: string };
   /** Runs in the whole ledger with no `startedAt`. They are in no number below. */
   undated: number;
+  /** Records in the whole ledger that this version can't read as a run (#116). Only the outcomes table counts them. */
+  unknownRecords: number;
   overall: Metrics;
   perRepo: Record<string, Metrics>;
 }
@@ -141,7 +148,7 @@ const ratio = (part: number, whole: number): number | null => (whole === 0 ? nul
 const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
 
 /** Every metric, overall and per repo, for the runs of `ledger` that started inside `window`. */
-export function computeStats(fullLedger: readonly RunRecord[], window: Window): Stats {
+export function computeStats(fullLedger: readonly RunRecord[], window: Window, unknownRuns: readonly UnknownRun[] = []): Stats {
   // A `remind` (#57) is a note about a plan the launcher didn't post, not part of the pipeline's work on a ticket: a
   // ticket planned and built by hand would otherwise count as a pipeline ticket, and the note could end a human wait.
   // A `reply` (#63) is the same kind of note: a refusal of a command, which must not end a human wait either.
@@ -153,19 +160,26 @@ export function computeStats(fullLedger: readonly RunRecord[], window: Window): 
     const at = startOf(run);
     return at !== undefined && at >= from && at <= to;
   });
+  const unknownInWindow = unknownRuns.filter((run) => {
+    const at = run.startedAt === undefined ? undefined : Date.parse(run.startedAt);
+    return at !== undefined && at >= from && at <= to;
+  });
   const perRepo: Record<string, Metrics> = {};
-  const repos = [...groupBy(inWindow, (run) => run.repo)].sort(([a], [b]) => a.localeCompare(b));
-  for (const [repo, runs] of repos) perRepo[repo] = metricsFor(runs, ledger);
+  const knownByRepo = groupBy(inWindow, (run) => run.repo);
+  const unknownByRepo = groupBy(unknownInWindow, (run) => run.repo);
+  const repos = [...new Set([...knownByRepo.keys(), ...unknownByRepo.keys()])].sort((a, b) => a.localeCompare(b));
+  for (const repo of repos) perRepo[repo] = metricsFor(knownByRepo.get(repo) ?? [], ledger, unknownByRepo.get(repo) ?? []);
   return {
     window: { from: window.from.toISOString(), to: window.to.toISOString() },
     undated: ledger.filter((run) => run.startedAt === undefined).length,
-    overall: metricsFor(inWindow, ledger),
+    unknownRecords: unknownRuns.length,
+    overall: metricsFor(inWindow, ledger, unknownInWindow),
     perRepo,
   };
 }
 
 /** `runs` are in the window; `ledger` is everything, which the human-wait lookup needs to find the run after a touch. */
-function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metrics {
+function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[], unknownRuns: readonly UnknownRun[]): Metrics {
   const byTicket = groupBy(runs, ticketOf);
   return {
     tickets: byTicket.size,
@@ -174,7 +188,7 @@ function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[]): M
     loopTax: loopTax(byTicket),
     humanTouch: humanTouch(byTicket),
     humanWait: humanWait(runs, ledger),
-    outcomes: outcomes(runs),
+    outcomes: outcomes(runs, unknownRuns),
     failures: failures(runs),
     cost: cost(runs),
     merged: merged(runs, ledger),
@@ -269,11 +283,11 @@ function humanWait(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Me
   return { n: waits.length, open, p50Hours: percentile(waits, 0.5), p90Hours: percentile(waits, 0.9), totalHours: sum(waits) };
 }
 
-function outcomes(runs: readonly RunRecord[]): Metrics["outcomes"] {
+function outcomes(runs: readonly RunRecord[], unknownRuns: readonly UnknownRun[]): Metrics["outcomes"] {
   const table: Metrics["outcomes"] = {};
-  for (const run of [...runs].sort((a, b) => a.command.localeCompare(b.command))) {
-    const row = (table[run.command] ??= Object.fromEntries(OUTCOMES.map((outcome) => [outcome, 0])) as Record<RunOutcome, number>);
-    row[run.outcome]++;
+  for (const run of [...runs, ...unknownRuns].sort((a, b) => a.command.localeCompare(b.command))) {
+    const row = (table[run.command] ??= Object.fromEntries(OUTCOMES.map((outcome) => [outcome, 0])));
+    row[run.outcome] = (row[run.outcome] ?? 0) + 1;
   }
   return table;
 }
