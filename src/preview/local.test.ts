@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -50,6 +50,8 @@ interface Harness {
   previewer: LocalPreviewer;
   execs: { bin: string; args: readonly string[]; env: NodeJS.ProcessEnv; cwd: string }[];
   published: PublishInput[];
+  /** What the staging folder held at the moment of publishing. */
+  staged: { entries: string[]; pkg: string; app: string; eas: string; bundle: boolean }[];
   uploads: ImageFile[][];
   logs: string[];
   tokenReads: { count: number };
@@ -58,6 +60,7 @@ interface Harness {
 function harness(options: { current?: string; publish?: () => Promise<{ groupId: string }>; failExport?: boolean; failUpload?: boolean } = {}): Harness {
   const execs: Harness["execs"] = [];
   const published: PublishInput[] = [];
+  const staged: Harness["staged"] = [];
   const uploads: ImageFile[][] = [];
   const logs: string[] = [];
   const tokenReads = { count: 0 };
@@ -76,12 +79,27 @@ function harness(options: { current?: string; publish?: () => Promise<{ groupId:
     }
     if (args[0] === "@expo/fingerprint") return { code: 0, stdout: `warming up\n${options.current ?? JSON.stringify({ hash: hash("a"), sources: [] })}`, stderr: "" };
     if (args[1] === "config") return { code: 0, stdout: JSON.stringify({ name: "Widgets", slug: "widgets" }), stderr: "" };
-    if (args[1] === "export") return { code: 0, stdout: "", stderr: "" };
+    if (args[1] === "export") {
+      const out = args[args.indexOf("--output-dir") + 1] ?? "";
+      mkdirSync(join(out, "_expo"), { recursive: true });
+      writeFileSync(join(out, "_expo", "bundle.js"), "bundle");
+      // What PR code could plant beside its output while it bundles.
+      writeFileSync(join(out, "..", "app.config.js"), "planted");
+      mkdirSync(join(out, "..", "node_modules", "expo"), { recursive: true });
+      return { code: 0, stdout: "", stderr: "" };
+    }
     return { code: 1, stdout: "", stderr: "" };
   };
   const eas: EasClient = {
     async publishUpdate(input) {
       published.push(input);
+      staged.push({
+        entries: readdirSync(input.cwd).sort(),
+        pkg: readFileSync(join(input.cwd, "package.json"), "utf8"),
+        app: readFileSync(join(input.cwd, "app.json"), "utf8"),
+        eas: readFileSync(join(input.cwd, "eas.json"), "utf8"),
+        bundle: existsSync(join(input.cwd, "dist", "_expo", "bundle.js")),
+      });
       return (options.publish ?? (async () => ({ groupId: GROUP })))();
     },
   };
@@ -105,7 +123,7 @@ function harness(options: { current?: string; publish?: () => Promise<{ groupId:
     env: { PATH: process.env.PATH ?? "", GH_TOKEN, EXPO_TOKEN, GITHUB_TOKEN: GH_TOKEN, LANG: "C" },
     log: (line) => logs.push(line),
   });
-  return { previewer, execs, published, uploads, logs, tokenReads };
+  return { previewer, execs, published, staged, uploads, logs, tokenReads };
 }
 
 const request = (project: Project) => ({ project, repo: "acme/widgets", issue: 12, pr: 7, headSha: fixture.prSha });
@@ -210,6 +228,21 @@ describe("LocalPreviewer", () => {
     await comment(h, projectWith({ web: webConfig, phone: phoneConfig() }));
     const cwd = h.published[0]?.cwd ?? "";
     expect(cwd).not.toContain(".krispy/worktrees");
+  });
+
+  it("stages only the export and three config files, even when PR code plants files beside its output", async () => {
+    saveInstalled(JSON.stringify({ hash: hash("a"), sources: [] }));
+    const h = harness();
+    await comment(h, projectWith({ web: webConfig, phone: phoneConfig() }));
+    const [seen] = h.staged;
+    expect(seen?.entries).toEqual(["app.json", "dist", "eas.json", "package.json"]);
+    expect(seen?.bundle).toBe(true);
+    // `expo-updates` is listed so `eas` doesn't try to install it; `expo` is not.
+    const pkg = JSON.parse(seen?.pkg ?? "{}") as { dependencies?: Record<string, string>; scripts?: unknown };
+    expect(pkg.dependencies).toEqual({ "expo-updates": "*" });
+    expect(pkg.scripts).toBeUndefined();
+    expect(JSON.parse(seen?.app ?? "{}")).toEqual({ expo: expect.objectContaining({ name: "Widgets", slug: "widgets" }) });
+    expect(JSON.parse(seen?.eas ?? "null")).toEqual(expect.any(Object));
   });
 
   it("leaves no preview worktree behind, and no branch", async () => {

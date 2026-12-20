@@ -950,8 +950,13 @@ function onRunFinished(
   if (event.command === "preview") {
     const pr = state.pr;
     if (pr === undefined) return ignore("there's no open PR");
-    const reviewed = runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done");
-    return conflictStep(state, runs, config, pr) ?? (reviewed ? onVerdict(state, runs, config, { allowFix: true }) : reviewHead(state, runs, config, pr));
+    const conflict = conflictStep(state, runs, config, pr);
+    if (conflict !== undefined) return conflict;
+    const reviewsOfHead = runs.filter((run) => run.command === "review" && run.headSha === pr.headSha);
+    if (reviewsOfHead.some((run) => run.outcome === "done")) return onVerdict(state, runs, config, { allowFix: true });
+    // A review of this head that ended any other way waits for a /retry or a new push, as in `sweepPr`: a preview must not restart it.
+    if (reviewsOfHead.length > 0) return ignore("the latest review of this head didn't finish; it waits for a /retry or a new push");
+    return reviewHead(state, runs, config, pr);
   }
   if (event.outcome === "failed" || event.outcome === "timeout") return onFailedRun(event, state, runs, config);
   // A `review` run doesn't ask questions, so it keeps the path below.

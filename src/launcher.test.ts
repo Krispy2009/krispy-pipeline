@@ -2175,6 +2175,22 @@ describe("launcher", () => {
         expect(r.tracker.merges).toEqual([]);
       });
 
+      it("a finished preview doesn't restart a review of the head that failed", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { pr: prState({ reviews: [] }) });
+        r.ledger.runs.splice(
+          0,
+          r.ledger.runs.length,
+          ...ledgerBefore().filter((run) => run.command !== "review"),
+          { repo: REPO, issue: 7, command: "review", outcome: "failed", commentIds: [], headSha: SHA_A },
+        );
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
       it("a failed preview is recorded, posts nothing and doesn't hold up the merge", async () => {
         const previewer = new FakePreviewer();
         previewer.result = async () => ({ outcome: "failed" });

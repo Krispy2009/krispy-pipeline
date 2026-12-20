@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { redact, stripControl } from "../github/errors.js";
@@ -61,6 +61,15 @@ interface Common {
   run: Run;
   exec: Exec;
   logLine: (message: string) => void;
+}
+
+/** Copies the regular files under `from` into `to`, keeping the layout. Symlinks and anything else are left out. */
+async function copyRegularFiles(from: string, to: string): Promise<void> {
+  await mkdir(to, { recursive: true });
+  for (const entry of await readdir(from, { withFileTypes: true })) {
+    if (entry.isDirectory()) await copyRegularFiles(join(from, entry.name), join(to, entry.name));
+    else if (entry.isFile()) await copyFile(join(from, entry.name), join(to, entry.name));
+  }
 }
 
 export class LocalPreviewer implements Previewer {
@@ -219,9 +228,9 @@ export class LocalPreviewer implements Previewer {
       return fail("no-token", "the Expo token couldn't be read from the keyring");
     }
     c.redactSecret(token);
-    const stage = join(c.scratch, "stage");
-    await mkdir(stage, { recursive: true });
-    const bundled = await c.run("npx", ["expo", "export", "--platform", phone.platform, "--output-dir", join(stage, "dist")], c.worktree);
+    // The PR's bundler runs here and can write anywhere it is given, so it gets a folder `eas` never runs in.
+    const exportDir = join(c.scratch, "export");
+    const bundled = await c.run("npx", ["expo", "export", "--platform", phone.platform, "--output-dir", exportDir], c.worktree);
     if (bundled.stopped === "timeout") return fail("time", "ran out of time while bundling");
     if (bundled.code !== 0) return fail("failed", "the bundle for the phone couldn't be made");
     const config = await c.run("npx", ["expo", "config", "--json", "--type", "public"], c.worktree);
@@ -242,9 +251,21 @@ export class LocalPreviewer implements Previewer {
     // Both files are PR content and `eas` runs next to the token: rebuild each from an allowlist (no plugins, mods or hooks).
     const staged = stagedConfig(resolved as Record<string, unknown>, easJson);
     if (staged.kind === "runtime-policy") return fail("runtime-policy", "the runtime version is a policy, which can't be worked out outside the project");
+    // Bundling has ended. The staging folder is made now, with a name the PR's code couldn't know, and only regular files
+    // of the export go into it: an `app.config.js` or a `node_modules/expo` left beside the export never reaches `eas`.
+    const stage = await mkdtemp(join(c.scratch, "stage-"));
+    try {
+      await copyRegularFiles(exportDir, join(stage, "dist"));
+    } catch {
+      return fail("failed", "the bundle for the phone couldn't be read");
+    }
     await writeFile(join(stage, "app.json"), JSON.stringify({ expo: staged.app }));
     await writeFile(join(stage, "eas.json"), JSON.stringify(staged.eas));
-    await writeFile(join(stage, "package.json"), JSON.stringify({ name: "krispy-preview-stage", version: "0.0.0", private: true }));
+    // `eas update` only checks that `expo-updates` is listed here (nothing is installed), so the entry is fixed text, never the PR's.
+    await writeFile(
+      join(stage, "package.json"),
+      JSON.stringify({ name: "krispy-preview-stage", version: "0.0.0", private: true, dependencies: { "expo-updates": "*" } }),
+    );
 
     const eas = (this.#options.eas ?? createEasClient)(phone.easBin, c.exec, c.clean);
     const branch = `pr-${c.pr}`;
