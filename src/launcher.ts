@@ -22,6 +22,7 @@ import {
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
 import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
+import { handbackFields } from "./handback.js";
 import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
 import type { Previewer } from "./preview/previewer.js";
@@ -842,6 +843,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
       ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
+      ...(decision.handback === undefined ? {} : { handback: decision.handback }),
     });
   }
 
@@ -1170,7 +1172,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       const threads = again.threads;
       const told = async (reason: string): Promise<void> => {
         log.warn(`the follow-up ticket couldn't be finished; handing the PR back: ${reason}`, { mark: "handback", repo, issue, pr });
-        await handback(project, { action: "handback", reason, issue, pr, failedRunId: `followup:${pr}` }, state);
+        await handback(project, { action: "handback", reason, issue, pr, ...handbackFields({ kind: "followup-failed", pr }) }, state);
       };
       const write = (followUp: FollowUpRecord): RunRecord => ({
         repo,

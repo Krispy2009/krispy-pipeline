@@ -768,6 +768,7 @@ describe("launcher", () => {
       const handback = r.ledger.runs.at(-1);
       expect(handback).toEqual(expect.objectContaining({ command: "handback", outcome: "done", commentIds: [7001] }));
       expect(handback?.failedRunId).toMatch(/^run-finished:acme\/widgets:7:pickup:/);
+      expect(handback?.handback).toEqual({ kind: "failed-run" });
       expect(handback).not.toHaveProperty("headSha");
       expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
     });
@@ -2717,6 +2718,8 @@ describe("launcher", () => {
         await settle(r.launcher);
         expect(r.tracker.merges).toEqual([]);
         expect(handbacks(r)).toHaveLength(1);
+        // The hand-back records its kind (#122), and the old marker beside it.
+        expect(handbacks(r)[0]).toEqual(expect.objectContaining({ failedRunId: expect.stringMatching(/^followup:\d+$/), handback: { kind: "followup-failed", pr: expect.any(Number) } }));
         expect(r.tracker.comments).toHaveLength(1);
         await r.launcher.sweep();
         await settle(r.launcher);
@@ -2871,7 +2874,7 @@ describe("launcher", () => {
     await settle(r.launcher);
     expect(r.runner.requests).toEqual([]);
     expect(r.tracker.comments).toEqual([{ number: 7, body: expect.stringContaining("Handing this back to you") }]);
-    expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", commentIds: [7001] }));
+    expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", commentIds: [7001], handback: { kind: "plan-rounds" } }));
   });
 
   it("ignores an event for a repo with no project, and one that isn't about a pipeline ticket", async () => {
@@ -3203,6 +3206,7 @@ describe("interrupted work (#64)", () => {
       ]);
       const handback = r.ledger.runs[2];
       expect(handback?.failedRunId).toBe(r.ledger.runs[1]?.runId);
+      expect(handback?.handback).toEqual({ kind: "interrupted" });
       expect(handback).not.toHaveProperty("headSha");
       expect(r.active.claims).toEqual([]);
       // And a start after that says nothing more.
@@ -4861,7 +4865,7 @@ describe("the sweep (#65)", () => {
       await r.launcher.sweep();
       await r.launcher.sweep();
       expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("pending for over an hour") }]);
-      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId: `checks-stuck:30:${SHA_A}` }));
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId: `checks-stuck:30:${SHA_A}`, handback: { kind: "checks-stuck", pr: 30, headSha: SHA_A } }));
       expect(r.ledger.runs.at(-1)).not.toHaveProperty("headSha");
       const again = await restart(r, { now: () => minutesAfter(120) });
       await again.launcher.sweep();
@@ -4892,13 +4896,14 @@ describe("the sweep (#65)", () => {
         finishedAt: at(-10),
       });
       const D = "d".repeat(40);
-      const cases: { name: string; state: () => TicketState; ledger: () => RunRecord[]; says: string; failedRunId: string }[] = [
+      const cases: { name: string; state: () => TicketState; ledger: () => RunRecord[]; says: string; failedRunId: string; handback: RunRecord["handback"] }[] = [
         {
           name: "failing checks on an approved head, once its one fix is spent (#112)",
           state: () => approvedPr("failing"),
           ledger: () => [...approvedLedger(), { ...fixRecord(), reason: "checks" as const }],
           says: "checks are failing",
           failedRunId: `checks-failing:30:${SHA_A}`,
+          handback: { kind: "checks-failing", pr: 30, headSha: SHA_A },
         },
         {
           name: "a fix that pushed nothing",
@@ -4906,6 +4911,7 @@ describe("the sweep (#65)", () => {
           ledger: () => [...approvedLedger(), fixRecord()],
           says: "without pushing anything",
           failedRunId: `fix-no-push:30:${SHA_A}`,
+          handback: { kind: "fix-no-push", pr: 30, headSha: SHA_A },
         },
         {
           name: "a review with a recorded ID and no verdict that counts",
@@ -4913,6 +4919,7 @@ describe("the sweep (#65)", () => {
           ledger: () => approvedLedger(),
           says: "no verdict the launcher can trust",
           failedRunId: `no-verdict:30:${SHA_A}`,
+          handback: { kind: "no-verdict", pr: 30, headSha: SHA_A },
         },
         {
           name: "the reviews running out",
@@ -4928,16 +4935,17 @@ describe("the sweep (#65)", () => {
           ],
           says: "agent reviews are used",
           failedRunId: "reviews-used",
+          handback: { kind: "reviews-used", pr: 30, headSha: D },
         },
       ];
-      it.each(cases)("$name", async ({ state, ledger, says, failedRunId }) => {
+      it.each(cases)("$name", async ({ state, ledger, says, failedRunId, handback }) => {
         const r = await swept();
         r.tracker.states.set(7, state());
         r.ledger.runs.push(...ledger());
         await r.launcher.sweep();
         await r.launcher.sweep();
         expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining(says) }]);
-        expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId }));
+        expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "handback", failedRunId, handback }));
         const again = await restart(r);
         await again.launcher.sweep();
         await again.launcher.sweep();

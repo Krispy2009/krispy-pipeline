@@ -194,7 +194,7 @@ const labelRows: Row[] = [
     event: labelled(),
     state: ticket(),
     history: [planRun(1, "p12-202611290001"), planRun(2, "p12-202611290002"), planRun(3, PLAN1)],
-    expected: { action: "handback", issue: ISSUE },
+    expected: { action: "handback", issue: ISSUE, handback: { kind: "plan-rounds" } },
   },
   {
     name: "failed pickups don't use up plan rounds → pickup",
@@ -547,7 +547,7 @@ const headRows: Row[] = [
 ];
 
 /** A finished review whose recorded review has no verdict that counts for the head: a person is told (#81). */
-const noVerdict: Row["expected"] = { action: "handback", issue: ISSUE, pr: PR, sha: SHA_A, failedRunId: `no-verdict:${PR}:${SHA_A}` };
+const noVerdict: Row["expected"] = { action: "handback", issue: ISSUE, pr: PR, sha: SHA_A, failedRunId: `no-verdict:${PR}:${SHA_A}`, handback: { kind: "no-verdict", pr: PR, headSha: SHA_A } };
 
 const verdictRows: Row[] = [
   {
@@ -606,7 +606,7 @@ const verdictRows: Row[] = [
     event: finished(),
     state: withPr([review(1, "changes", SHA_A)]),
     history: [...reviewed(1), run("fix", { headSha: SHA_A })],
-    expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: `fix-no-push:${PR}:${SHA_A}` },
+    expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: `fix-no-push:${PR}:${SHA_A}`, handback: { kind: "fix-no-push", pr: PR, headSha: SHA_A } },
   },
   {
     name: "a changes verdict on the last agent review still → fix (ADR 0009)",
@@ -727,7 +727,7 @@ const verdictRows: Row[] = [
     event: finished({ outcome: "failed" }),
     state: withPr([review(1, "changes", SHA_A)]),
     history: reviewed(1),
-    expected: { action: "handback", pr: PR, failedRunId: "run:1" },
+    expected: { action: "handback", pr: PR, failedRunId: "run:1", handback: { kind: "failed-run", pr: PR } },
   },
   {
     name: "a finished run that isn't a review → ignore",
@@ -1515,7 +1515,7 @@ const failedRunRows: Row[] = [
     event: finished({ id: "run:2", command: "build", outcome: "failed" }),
     state: planned([approval]),
     history: [...planLedger, failureHandback("run:1")],
-    expected: { action: "handback", failedRunId: "run:2" },
+    expected: { action: "handback", failedRunId: "run:2", handback: { kind: "failed-run" } },
   },
   {
     name: "a cancelled run → ignore, whatever the step",
@@ -1703,14 +1703,14 @@ const questionRows: Row[] = [
     event: finished({ id: "run:2", command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
     state: planned([approvedInteractively]),
     history: [...planLedger, questionHandback("run:1")],
-    expected: { action: "handback", failedRunId: "run:2" },
+    expected: { action: "handback", failedRunId: "run:2", handback: { kind: "question-unposted" } },
   },
   {
     name: "a ticket that was /stopped still hears that its question wasn't posted → handback",
     event: finished({ command: "build", outcome: "question", commentIds: [APPROVED_COMMENT] }),
     state: planned([approvedInteractively, comment(600, "/stop")]),
     history: planLedger,
-    expected: { action: "handback", failedRunId: "run:1" },
+    expected: { action: "handback", failedRunId: "run:1", handback: { kind: "question-unposted" } },
   },
   {
     name: "a review that ended question isn't one that asks → ignore",
@@ -3885,7 +3885,7 @@ describe("the sweep (#65)", () => {
 
     // Approved, checks pending or unknown for over 60 minutes → one hand-back for that head
     stuckChecks("pending", 59, { name: "approved, checks pending for 59 minutes → nothing" }),
-    stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes → one handback for the head", expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: marker(), reason: expect.stringContaining("pending") } }),
+    stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes → one handback for the head", expected: { action: "handback", issue: ISSUE, pr: PR, failedRunId: marker(), handback: { kind: "checks-stuck", pr: PR, headSha: SHA_A }, reason: expect.stringContaining("pending") } }),
     stuckChecks("unknown", 61, { name: "approved, checks unknown for 61 minutes → one handback for the head", expected: { action: "handback", pr: PR, failedRunId: marker(), reason: expect.stringContaining("unknown") } }),
     stuckChecks("pending", 61, { name: "approved, checks pending for 61 minutes, already told → nothing", history: [...builtLedger, reviewedA(61), run("handback", { commentIds: [900], failedRunId: marker() })] }),
     stuckChecks("pending", 61, {
@@ -4105,7 +4105,7 @@ describe("a PR that conflicts with its base branch (#66)", () => {
     });
     it("a sync that finished and left the conflict is handed back once", () => {
       const decision = decideSweep(approved(), [...reviewedHistory, sync("done")]);
-      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict-left:${PR}:${SHA_A}:${BASE_1}` });
+      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict-left:${PR}:${SHA_A}:${BASE_1}`, handback: { kind: "conflict-left", pr: PR, headSha: SHA_A, baseSha: BASE_1 } });
       expect(decision).not.toHaveProperty("sha");
       const told = run("handback", { commentIds: [800], failedRunId: `conflict-left:${PR}:${SHA_A}:${BASE_1}` });
       expect(decideSweep(approved(), [...reviewedHistory, sync("done"), told]).action).toBe("ignore");
@@ -4135,7 +4135,7 @@ describe("a PR that conflicts with its base branch (#66)", () => {
     const state = (head = SHA_C): TicketState => withPr(reviews, conflicting({ headSha: head }));
     it("hands back once and starts no sync", () => {
       const decision = decideSweep(state(), used);
-      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict:${PR}` });
+      expect(decision).toMatchObject({ action: "handback", issue: ISSUE, pr: PR, failedRunId: `conflict:${PR}`, handback: { kind: "conflict-no-reviews", pr: PR } });
       expect(decision).not.toHaveProperty("sha");
       const told = run("handback", { commentIds: [800], failedRunId: `conflict:${PR}` });
       expect(decideSweep(state(), [...used, told]).action).toBe("ignore");
@@ -4439,7 +4439,7 @@ describe("findings left open on an approval (#85)", () => {
     it("a thread the ticket doesn't hold → handed back once, and no second ticket", () => {
       const history = [...used, opened(["PRRT_a"])];
       const decision = act(withThreads([B]), history);
-      expect(decision).toMatchObject({ action: "handback", pr: PR, failedRunId: marker("followup-new"), reason: expect.stringContaining("#91") });
+      expect(decision).toMatchObject({ action: "handback", pr: PR, failedRunId: marker("followup-new"), handback: { kind: "followup-new", pr: PR }, reason: expect.stringContaining("#91") });
       const again = act(withThreads([B]), [...history, run("handback", { failedRunId: marker("followup-new") })]);
       expect(again.action).toBe("ignore");
     });
@@ -4866,7 +4866,7 @@ describe("the last silent dead ends (#81)", () => {
   describe("the reviews running out", () => {
     const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_B), review(3, "changes", SHA_C)], { headSha: "d".repeat(40) });
     const used = [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B), reviewRun([3], SHA_C)];
-    const capped = { action: "handback", pr: PR, sha: "d".repeat(40), failedRunId: "reviews-used" };
+    const capped = { action: "handback", pr: PR, sha: "d".repeat(40), failedRunId: "reviews-used", handback: { kind: "reviews-used", pr: PR, headSha: "d".repeat(40) } };
     it("is told on a new head and by a sweep", () => {
       expect(decide(headEvent("d".repeat(40)), state, used, config)).toMatchObject(capped);
       expect(decide(sweepEvent, state, used, config)).toMatchObject(capped);
@@ -4899,7 +4899,12 @@ describe("the last silent dead ends (#81)", () => {
     it("doesn't hide the merge-gate hand-back on the same head, nor the other way round", () => {
       const approved = approvedPr({ unresolvedThreads: 1 });
       const gate = [...reviewed(1), told("reviews-used", { headSha: SHA_A })];
-      expect(decide(finished(), approved, gate, config)).toMatchObject({ action: "handback", sha: SHA_A, reason: expect.stringContaining("unresolved") });
+      expect(decide(finished(), approved, gate, config)).toMatchObject({
+        action: "handback",
+        sha: SHA_A,
+        handback: { kind: "merge-gate", pr: PR, headSha: SHA_A },
+        reason: expect.stringContaining("unresolved"),
+      });
       const after = [...reviewed(1), run("handback", { headSha: SHA_A, commentIds: [901] })];
       const cappedAfter = decide(headEvent("d".repeat(40)), state, [...used, ...after], config);
       expect(cappedAfter).toMatchObject(capped);

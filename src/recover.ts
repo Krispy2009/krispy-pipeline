@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { requeue, type ActiveStore } from "./active.js";
 import type { Project } from "./config.js";
 import { checkResume, interruptedReason, type Decision } from "./decide.js";
+import { handedBack, runHandbackFields } from "./handback.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
 import type { LeftoverResult, Runner } from "./runner.js";
@@ -112,7 +113,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     await active.finish(claim.runId);
     return "done";
   }
-  if (history.some((run) => run.command === "handback" && run.failedRunId === claim.runId)) {
+  if (handedBack(history, { kind: "interrupted", runId: claim.runId })) {
     log.info("a claim left behind was already handed back; it is dropped", { mark: "ignore", ...where });
     await active.finish(claim.runId);
     return "done";
@@ -170,7 +171,13 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     log.warn(`a claim left behind goes back to a person: ${reason}`, { mark: "handback", ...where });
     await deps.handback(
       project,
-      { action: "handback", reason, issue: claim.issue, failedRunId: claim.runId, ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}) },
+      {
+        action: "handback",
+        reason,
+        issue: claim.issue,
+        ...runHandbackFields({ kind: "interrupted", ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}) }, claim.runId),
+        ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
+      },
       state,
     );
     await active.finish(claim.runId);
