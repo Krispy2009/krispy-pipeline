@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { projectSchema, type Project } from "./config.js";
 import { DeliveryAbandonedError, type EventSource, type LauncherEvent } from "./events.js";
 import { RateLimitedError } from "./github/errors.js";
@@ -865,20 +865,16 @@ describe("launcher", () => {
       expect(r.ledger.runs.some((run) => run.command === "handback")).toBe(false);
     });
 
-    it("says in fixed words that a usage limit was hit, and copies none of the run's text", async () => {
+    it("a usage limit isn't a failure: it says it is waiting, in fixed words, and copies none of the run's text (#109)", async () => {
       const r = await rig();
       r.runner.replies.set("pickup", { outcome: "failed", failureCode: "usage-limit" });
       await r.sources[0]?.emit(labelled());
       await settle(r.launcher);
       expect(r.tracker.comments).toHaveLength(1);
-      expect(r.tracker.comments[0]?.body).toBe(
-        [
-          "🙋 **The plan stopped: Claude Code hit its usage limit**",
-          "**Why:** Claude Code reached its usage limit, so the run couldn't go on.",
-          `**What to do:** Wait for the limit to reset, then ${RETRY_HINT}. The launcher doesn't retry by itself.`,
-          "`/retry` starts this step again; anything it hadn't pushed is thrown away.",
-        ].join("\n\n"),
-      );
+      expect(r.tracker.comments[0]?.body).toMatch(/^⏳ \*\*Waiting: Claude Code hit its usage limit\*\*\n\n\*\*What happened:\*\* the plan stopped/);
+      expect(r.tracker.comments[0]?.body).toContain("There is no need for `/retry`.");
+      expect(r.ledger.runs.some((run) => run.command === "handback")).toBe(false);
+      await r.launcher.stop();
     });
 
     it("a failure that isn't a usage limit gets no usage-limit sentence", async () => {
@@ -3288,6 +3284,297 @@ describe("interrupted work (#64)", () => {
       expect(r.tracker.comments).toEqual([]);
       expect(r.runner.requests).toEqual([]);
       expect(r.active.claims).toEqual([]);
+    });
+  });
+
+  describe("a usage limit (#109)", () => {
+    const MIN = 60_000;
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const clock = { ms: Date.parse("2026-12-21T12:00:00Z") };
+    const limited = (): RunResult => ({ outcome: "failed", marker: null, sessionId: null, commentIds: [], durationMs: 1, failureCode: "usage-limit" });
+    const finished = (): RunResult => ({ outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 });
+    /** The first `hits` runs of a command hit the limit, the rest finish. */
+    const limitFirst = (r: Rig, command: RunnerCommand, hits: number): void => {
+      let calls = 0;
+      r.runner.replies.set(command, async () => (++calls <= hits ? limited() : finished()));
+    };
+    /** A launcher with a clock and timers the test moves, and a second ticket (8). */
+    async function paused(over: { project?: Project; deps?: Partial<LauncherDeps> } = {}): Promise<Rig> {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      clock.ms = Date.parse("2026-12-21T12:00:00Z");
+      const r = await rig({ ...over, deps: { now: () => clock.ms, ...over.deps } });
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      r.tracker.states.set(9, ticket({ issue: 9 }));
+      return r;
+    }
+    /** Lets `minutes` pass, then lets whatever that started finish. */
+    async function pass(r: Rig, minutes: number): Promise<void> {
+      clock.ms += minutes * MIN;
+      await vi.advanceTimersByTimeAsync(minutes * MIN);
+      await settle(r.launcher);
+    }
+    const steps = (r: Rig): [string, number][] => r.runner.requests.map((q) => [q.command, q.ticket]);
+    const waiting = (r: Rig): { number: number; body: string }[] => r.tracker.comments.filter((c) => c.body.startsWith("⏳"));
+    const runsOf = (r: Rig, command: string): RunRecord[] => r.ledger.runs.filter((run) => run.command === command);
+    const plan: Partial<RunResult> = { marker: { kind: "plan", id: PLAN }, commentIds: [5001] };
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("starts no other Claude step until the wait is over, then runs the step that hit the limit first, then the rest", async () => {
+      const r = await paused();
+      const started = gate();
+      const release = gate();
+      let calls = 0;
+      r.runner.replies.set("pickup", async () => {
+        if (++calls > 1) return finished();
+        started.open();
+        await release.promise;
+        return limited();
+      });
+      await r.sources[0]?.emit(labelled(7));
+      await started.promise;
+      await r.sources[0]?.emit(labelled(8));
+      release.open();
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["pickup", 7]]);
+      // Both steps are kept: the one that hit the limit and the one behind it.
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state])).toEqual([[7, "queued"], [8, "queued"]]);
+      await pass(r, 29);
+      expect(steps(r)).toEqual([["pickup", 7]]);
+      await pass(r, 1);
+      expect(steps(r)).toEqual([["pickup", 7], ["pickup", 7], ["pickup", 8]]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("records the run as cancelled with its code, and posts one comment for the pause, not one per queued step", async () => {
+      const r = await paused();
+      const started = gate();
+      const release = gate();
+      let calls = 0;
+      r.runner.replies.set("pickup", async () => {
+        if (++calls > 1) return finished();
+        started.open();
+        await release.promise;
+        return limited();
+      });
+      await r.sources[0]?.emit(labelled(7));
+      await started.promise;
+      await r.sources[0]?.emit(labelled(8));
+      await r.sources[0]?.emit(labelled(9));
+      release.open();
+      await settle(r.launcher);
+      expect(runsOf(r, "pickup")).toEqual([expect.objectContaining({ issue: 7, outcome: "cancelled", failureCode: "usage-limit" })]);
+      expect(runsOf(r, "handback")).toEqual([]);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.number).toBe(7);
+      expect(r.tracker.comments[0]?.body).toBe(
+        [
+          "⏳ **Waiting: Claude Code hit its usage limit**",
+          "**What happened:** the plan stopped because Claude Code reached its usage limit. It isn't counted as a failure and no approval was used up.",
+          "**What happens next:** the launcher starts no new Claude Code step until about 2026-12-21 12:30 UTC, then starts this plan again by itself, ahead of the others in the queue. If the limit is still on, it waits longer. Merges aren't held up.",
+          "**What to do:** nothing. There is no need for `/retry`.",
+        ].join("\n\n"),
+      );
+      // The comment is recorded, as a reply that uses nothing up.
+      expect(runsOf(r, "reply")).toEqual([expect.objectContaining({ issue: 7, outcome: "done", commentIds: [7001] })]);
+      expect(runsOf(r, "reply")[0]).not.toHaveProperty("triggerCommentId");
+      expect(runsOf(r, "reply")[0]).not.toHaveProperty("retryCommentId");
+    });
+
+    it("runs a build again after the wait with its approval intact, and without a /retry", async () => {
+      const r = await paused();
+      r.runner.replies.set("pickup", plan);
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.comments.length = 0;
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      limitFirst(r, "build", 1);
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(runsOf(r, "build")).toEqual([expect.objectContaining({ outcome: "cancelled", failureCode: "usage-limit", planId: PLAN })]);
+      for (const field of ["triggerCommentId", "triggerReactionId", "retryCommentId"]) expect(runsOf(r, "build")[0]).not.toHaveProperty(field);
+      expect(r.runner.requests.filter((q) => q.command === "build")).toHaveLength(1);
+      await pass(r, 30);
+      expect(r.runner.requests.filter((q) => q.command === "build")).toHaveLength(2);
+      expect(runsOf(r, "build").map((run) => run.outcome)).toEqual(["cancelled", "done"]);
+      expect(runsOf(r, "build")[1]).toEqual(expect.objectContaining({ triggerCommentId: 5002, planId: PLAN }));
+      expect(runsOf(r, "handback")).toEqual([]);
+      expect(waiting(r)).toHaveLength(1);
+    });
+
+    it("doubles the wait with each limit hit in a row, up to 4 hours, and starts over after a run that doesn't hit it", async () => {
+      const r = await paused();
+      limitFirst(r, "pickup", 5);
+      await r.sources[0]?.emit(labelled(7));
+      await settle(r.launcher);
+      expect(steps(r)).toHaveLength(1);
+      let runs = 1;
+      for (const wait of [30, 60, 120, 240, 240]) {
+        await pass(r, wait - 1);
+        expect(steps(r)).toHaveLength(runs);
+        await pass(r, 1);
+        expect(steps(r)).toHaveLength(++runs);
+      }
+      // The sixth run finished, so nothing waits and the same ticket was told once.
+      expect(r.runner.requests).toHaveLength(6);
+      expect(runsOf(r, "pickup").map((run) => run.outcome)).toEqual(["cancelled", "cancelled", "cancelled", "cancelled", "cancelled", "done"]);
+      expect(r.active.claims).toEqual([]);
+      expect(waiting(r).map((c) => c.number)).toEqual([7]);
+      // A new limit hit waits 30 minutes again, not 4 hours, and its ticket gets its own comment.
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(8));
+      await settle(r.launcher);
+      expect(steps(r)).toHaveLength(7);
+      await pass(r, 29);
+      expect(steps(r)).toHaveLength(7);
+      await pass(r, 1);
+      expect(steps(r)).toHaveLength(8);
+      expect(waiting(r).map((c) => c.number)).toEqual([7, 8]);
+    });
+
+    it("a /retry typed during the wait is dropped, so the step doesn't run twice", async () => {
+      const r = await paused();
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(7));
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [{ id: 6100, authorId: HUMAN, body: "/retry" }] }));
+      await r.sources[0]?.emit(commentEvent(6100, "/retry"));
+      await settle(r.launcher);
+      expect(r.logs.some((line) => line.includes("a /retry while a step is running"))).toBe(true);
+      await pass(r, 30);
+      expect(steps(r)).toEqual([["pickup", 7], ["pickup", 7]]);
+    });
+
+    it("a step whose ticket was closed during the wait is dropped, and the rest of the queue goes on", async () => {
+      const r = await paused();
+      const started = gate();
+      const release = gate();
+      let calls = 0;
+      r.runner.replies.set("pickup", async () => {
+        if (++calls > 1) return finished();
+        started.open();
+        await release.promise;
+        return limited();
+      });
+      await r.sources[0]?.emit(labelled(7));
+      await started.promise;
+      await r.sources[0]?.emit(labelled(8));
+      release.open();
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ open: false }));
+      await pass(r, 30);
+      expect(steps(r)).toEqual([["pickup", 7], ["pickup", 8]]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a merge decided during the wait still happens", async () => {
+      const r = await paused();
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ reviews: [verdictReview(6001, "approve")] }) }));
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(8));
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["pickup", 8]]);
+      await r.sources[0]?.emit({
+        type: "checks-completed",
+        repo: REPO,
+        id: `checks-completed:${SHA_A}:1:${AT}`,
+        sha: SHA_A,
+        checkSuiteId: 1,
+        appId: 15368,
+        conclusion: "success",
+        updatedAt: AT,
+      });
+      await settle(r.launcher);
+      expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
+      expect(steps(r)).toEqual([["pickup", 8]]);
+    });
+
+    it("a preview decided during the wait still runs", async () => {
+      const requests: unknown[] = [];
+      const previewer: Previewer = {
+        preview: async (request) => {
+          requests.push(request);
+          return { outcome: "done", comment: "## 👀 Read this first\n\n**✅ Screenshots and tests are enough.**" };
+        },
+      };
+      const withPreview = project({ preview: { web: { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] } } });
+      const r = await paused({ project: withPreview, deps: { previewer } });
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ reviews: [verdictReview(6001, "approve")] }) }));
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(8));
+      await settle(r.launcher);
+      await r.sources[0]?.emit({
+        type: "checks-completed",
+        repo: REPO,
+        id: `checks-completed:${SHA_A}:1:${AT}`,
+        sha: SHA_A,
+        checkSuiteId: 1,
+        appId: 15368,
+        conclusion: "success",
+        updatedAt: AT,
+      });
+      await settle(r.launcher);
+      expect(requests).toHaveLength(1);
+      expect(r.tracker.merges).toHaveLength(1);
+      expect(steps(r)).toEqual([["pickup", 8]]);
+    });
+
+    it("an error the runner threw is a failure, not a usage limit, and starts no wait", async () => {
+      const r = await paused();
+      r.runner.replies.set("pickup", async () => Promise.reject(Object.assign(new Error("x"), { failureCode: "usage-limit" })));
+      await r.sources[0]?.emit(labelled(7));
+      await settle(r.launcher);
+      expect(runsOf(r, "pickup")).toEqual([expect.objectContaining({ outcome: "failed" })]);
+      r.runner.replies.set("pickup", finished());
+      await r.sources[0]?.emit(labelled(8));
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["pickup", 7], ["pickup", 8]]);
+    });
+
+    it("stopping the launcher during the wait keeps the claim and starts nothing", async () => {
+      const r = await paused();
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(7));
+      await settle(r.launcher);
+      await r.launcher.stop();
+      await pass(r, 600);
+      expect(steps(r)).toEqual([["pickup", 7]]);
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state])).toEqual([[7, "queued"]]);
+    });
+
+    it("a restart forgets the wait: the kept step runs at once", async () => {
+      const r = await paused();
+      limitFirst(r, "pickup", 1);
+      await r.sources[0]?.emit(labelled(7));
+      await settle(r.launcher);
+      await r.launcher.stop();
+      const logs: string[] = [];
+      const again = createLauncher({
+        sources: [new FakeSource()],
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        active: r.active,
+        projects: [project()],
+        log: createLogger({ write: (line) => void logs.push(line) }),
+        now: () => clock.ms,
+      });
+      await again.start();
+      await settle(again);
+      expect(steps(r)).toEqual([["pickup", 7], ["pickup", 7]]);
+      await again.stop();
     });
   });
 

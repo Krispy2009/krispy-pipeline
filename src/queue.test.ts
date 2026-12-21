@@ -78,6 +78,79 @@ describe("queue", () => {
     await createQueue().idle();
   });
 
+  describe("pause (#109)", () => {
+    it("starts no pausable job until resume, then runs them in order", async () => {
+      const queue = createQueue();
+      const ran: string[] = [];
+      queue.pause();
+      expect(queue.paused).toBe(true);
+      queue.add({ key: "a", pausable: true, run: async () => void ran.push("a") });
+      queue.add({ key: "b", pausable: true, run: async () => void ran.push("b") });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ran).toEqual([]);
+      expect(queue.size).toBe(2);
+      queue.resume();
+      expect(queue.paused).toBe(false);
+      await queue.idle();
+      expect(ran).toEqual(["a", "b"]);
+    });
+
+    it("still runs a job that isn't pausable, behind pausable ones", async () => {
+      const queue = createQueue();
+      const ran: string[] = [];
+      queue.pause();
+      queue.add({ key: "a", pausable: true, run: async () => void ran.push("a") });
+      queue.add({ key: "preview", run: async () => void ran.push("preview") });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ran).toEqual(["preview"]);
+      queue.resume();
+      await queue.idle();
+      expect(ran).toEqual(["preview", "a"]);
+    });
+
+    it("doesn't interrupt the running job, and the next pausable job waits", async () => {
+      const queue = createQueue();
+      const wait = gate();
+      const ran: string[] = [];
+      queue.add({ key: "a", pausable: true, run: async () => (await wait.promise, void ran.push("a")) });
+      queue.add({ key: "b", pausable: true, run: async () => void ran.push("b") });
+      await Promise.resolve();
+      queue.pause();
+      wait.open();
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(ran).toEqual(["a"]);
+      queue.resume();
+      await queue.idle();
+      expect(ran).toEqual(["a", "b"]);
+    });
+
+    it("puts a job first with `front`", async () => {
+      const queue = createQueue();
+      const ran: string[] = [];
+      queue.pause();
+      queue.add({ key: "a", pausable: true, run: async () => void ran.push("a") });
+      queue.add({ key: "b", pausable: true, run: async () => void ran.push("b") }, { front: true });
+      queue.resume();
+      await queue.idle();
+      expect(ran).toEqual(["b", "a"]);
+    });
+
+    it("close drops paused jobs and lets idle resolve", async () => {
+      const queue = createQueue();
+      const ran: string[] = [];
+      queue.pause();
+      queue.add({ key: "a", pausable: true, run: async () => void ran.push("a") });
+      queue.close();
+      await queue.idle();
+      expect(ran).toEqual([]);
+      expect(queue.size).toBe(0);
+    });
+  });
+
   it("reports its size", async () => {
     const queue = createQueue();
     const wait = gate();
