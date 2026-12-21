@@ -14,6 +14,11 @@ const MAX_PAGES = 30;
 const MAX_THREAD_PAGES = 10;
 /** GitHub's answers that mean "this merge won't happen as asked": no permission, not mergeable, head moved, invalid. */
 const REFUSED = new Set([403, 405, 409, 422]);
+/**
+ * The one refusal that passes by itself (#114): another PR merged a moment ago. GitHub's docs don't list the message; it is
+ * reported with status 405 in GitHub community discussion 24462. Only the status and this phrase together count.
+ */
+const BASE_MODIFIED = /base\s+branch\s+was\s+modified/i;
 const MAX_REASON_LENGTH = 200;
 
 const id = z.number().int().positive();
@@ -331,7 +336,7 @@ export class GitHubTracker implements Tracker {
 
   /**
    * Marks the PR ready if it is a draft (GitHub won't merge a draft), then merges it with `sha` pinned, so GitHub
-   * refuses if the head moved. Never retries. A refusal comes back as `merged: false`; an answer that got lost (a
+   * refuses if the head moved. Never resends. A refusal comes back as `merged: false` (with `retryable` for the one that passes by itself, #114); an answer that got lost (a
    * timeout, a 5xx) is settled by reading the PR again, never by sending the merge again.
    */
   async merge(repo: string, pr: number, options: MergeOptions): Promise<MergeResult> {
@@ -361,7 +366,8 @@ export class GitHubTracker implements Tracker {
       return { merged: false, reason: "GitHub answered without merging" };
     } catch (error) {
       if (error instanceof GitHubApiError && error.status !== undefined && REFUSED.has(error.status)) {
-        return { merged: false, reason: reasonOf(error) };
+        const reason = reasonOf(error);
+        return error.status === 405 && BASE_MODIFIED.test(error.message) ? { merged: false, reason, retryable: true } : { merged: false, reason };
       }
       return this.#confirm(repo, pr, error);
     }
