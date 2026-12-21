@@ -9,6 +9,7 @@ import {
   blockersToRead,
   checkMerge,
   commentById,
+  MAX_MERGE_RETRIES,
   decide,
   previewOwed,
   runFinishedId,
@@ -263,7 +264,16 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     return {
       runId: newId(),
       // A `sync` is named by its head and the base branch's tip too, so the same pair is one job (#66). Other keys are as they were.
-      key: [repo, issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? "", ...(command === "sync" ? [decision.baseSha ?? ""] : [])].join(":"),
+      key: [
+        repo,
+        issue,
+        command,
+        decision.sha ?? decision.planId ?? "",
+        decision.retryCommentId ?? "",
+        ...(command === "sync" ? [decision.baseSha ?? ""] : []),
+        // A fix for failing checks (#112) is a different job from a fix of the same head for a verdict or the threads.
+        ...(command === "fix" && decision.fixReason === "checks" ? ["checks"] : []),
+      ].join(":"),
       repo,
       issue,
       command,
@@ -279,6 +289,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         : { answerCommentIds: [...decision.answerCommentIds] }),
       ...(seen === undefined ? {} : { seenCommentId: seen }),
       ...(command === "pickup" && decision.unblocked === true ? { unblocked: true as const } : {}),
+      ...(command === "fix" && decision.fixReason === "checks" ? { reason: "checks" as const } : {}),
       ...(decision.planId === undefined ? {} : { planId: decision.planId }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -500,12 +511,15 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // The IDs of the `/answer` comments to read, never their text (#63). A review reads none.
     const answers = command === "review" ? [] : (decision.answerCommentIds ?? []);
     // A `fix` of an approved head is told which verdict reviews are the reviewer's, by ledger ID (#85).
-    const reviews = command === "fix" ? approvedReviewIds(state, history, repo, project) : [];
+    // A fix for failing checks (#112) works the checks, not the reviews' threads, so it is told no review IDs.
+    const checksFix = command === "fix" && claim.reason === "checks";
+    const reviews = command === "fix" && !checksFix ? approvedReviewIds(state, history, repo, project) : [];
     const request: RunRequest = {
       project,
       ticket: issue,
       command,
       branch,
+      ...(checksFix ? { checks: "failing" as const } : {}),
       ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),
@@ -575,6 +589,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(seenCommentId === undefined ? {} : { seenCommentId }),
       // Kept for a run cut short too, so a resumed one that ends blocked still counts as the one automatic plan (#107).
       ...(command === "pickup" && claim.unblocked === true ? { unblocked: true as const } : {}),
+      // Kept for a run cut short too, so a restarted one is still the head's fix for its checks (#112).
+      ...(checksFix ? { reason: "checks" as const } : {}),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -944,7 +960,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   /**
    * The launcher's merge step (ADR 0010). Re-reads the ticket, runs the merge gate again on what it reads and the ledger
    * as it is now, and merges only the head the decision was for. A refusal is recorded first, so a redelivered event
-   * can't try again, then said in one comment. Never retries.
+   * can't try again, then said in one comment. The one refusal that passes by itself (#114) is recorded `cancelled` with
+   * no comment, up to `MAX_MERGE_RETRIES` times per head, and the gate then decides again; nothing is resent here.
    */
   async function merge(project: Project, decision: Decision): Promise<void> {
     const repo = project.repo.toLowerCase();
@@ -962,11 +979,15 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         log.info("not merging: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
       }
-      const gate = checkMerge(repo, state, await ledger.load(), project);
+      const history = await ledger.load();
+      const gate = checkMerge(repo, state, history, project);
       if (!gate.ok) {
         log.info(`not merging: ${gate.reason}`, { mark: "ignore", repo, issue, pr });
         return;
       }
+      const quietTries = history.filter(
+        (run) => run.repo === repo && run.issue === issue && run.command === "merge" && run.headSha === sha && run.outcome === "cancelled",
+      ).length;
       const startedAt = iso();
       let result: MergeResult;
       try {
@@ -976,11 +997,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         log.error("the merge step threw", { repo, issue, pr, error });
         result = { merged: false, reason: "the merge step failed unexpectedly" };
       }
+      // A refusal that passes by itself (#114) is a quiet retry while some are left: recorded `cancelled`, no comment. The
+      // gate decides `merge` again from a fresh read; nothing is scheduled here. The last try is a refusal like any other.
+      const quiet = !result.merged && result.retryable === true && quietTries < MAX_MERGE_RETRIES;
       const record: RunRecord = {
         repo,
         issue,
         command: "merge",
-        outcome: result.merged ? "done" : "failed",
+        outcome: result.merged ? "done" : quiet ? "cancelled" : "failed",
         commentIds: [],
         headSha: sha,
         startedAt,
@@ -990,6 +1014,17 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       await ledger.append(record);
       if (result.merged) {
         log.info("merged", { mark: "merged", repo, issue, pr, commit: result.commitSha });
+        return;
+      }
+      if (quiet) {
+        log.info("the merge was refused for a moment; it will be tried again", {
+          mark: "merge",
+          repo,
+          issue,
+          pr,
+          attempt: quietTries + 1,
+          reason: result.reason,
+        });
         return;
       }
       log.warn("the merge was refused; handing the PR back", { mark: "handback", repo, issue, pr, reason: result.reason });

@@ -29,6 +29,10 @@ allowedTools:
   - Bash(gh pr checkout:*)
   - Bash(gh pr diff:*)
   - Bash(gh pr checks:*)
+  # Only for the fix of an approved PR's failing checks (#112): reads the log of a failed workflow run. It only reads: the
+  # runner always denies re-running, cancelling and deleting a run. A project config that predates this needs the line added
+  # by hand, and the launcher says at startup which project is missing it.
+  - Bash(gh run view:*)
   - Bash(gh api:*)
   - Bash(gh repo view:*)
   - Bash(git status:*)

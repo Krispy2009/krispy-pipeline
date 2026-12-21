@@ -209,6 +209,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     ...(next.retryCommentId === undefined ? {} : { retryCommentId: next.retryCommentId }),
     ...(next.answerCommentIds === undefined ? {} : { answerCommentIds: next.answerCommentIds }),
     ...(next.unblocked === true && next.command === "pickup" ? { unblocked: true as const } : {}),
+    ...(next.reason === "checks" && next.command === "fix" ? { fixReason: "checks" as const } : {}),
   };
   return { claim: next, project, state, decision };
 }

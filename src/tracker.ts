@@ -56,7 +56,8 @@ export interface Tracker {
   resolveThread(repo: string, threadId: string): Promise<void>;
   /**
    * The launcher's merge step (ADR 0010): marks a draft ready, then merges with `sha` pinned to the approved head, so a
-   * push since the approval makes the tracker refuse. Never retries. Resolves with a refusal rather than throwing.
+   * push since the approval makes the tracker refuse. Never resends a merge itself. Resolves with a refusal rather than
+   * throwing; a refusal that passes by itself says so with `retryable` (#114).
    */
   merge(repo: string, pr: number, options: MergeOptions): Promise<MergeResult>;
 }
@@ -74,7 +75,11 @@ export interface MergeOptions {
   method: "squash" | "merge" | "rebase";
 }
 
-export type MergeResult = { merged: true; commitSha: string } | { merged: false; reason: string };
+/**
+ * `retryable` (#114) is set only for a refusal GitHub gives for a moment, when another PR merged just before ("base branch
+ * was modified"). It is a hint to the launcher, which decides whether and when to try again; the tracker never resends.
+ */
+export type MergeResult = { merged: true; commitSha: string } | { merged: false; reason: string; retryable?: true };
 
 /**
  * When a rate limit ends, if `error` is one (#65). Read by shape, as `failureCodeOf` reads a runner's error, so the core
