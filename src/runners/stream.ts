@@ -39,7 +39,49 @@ const resultEvent = z.looseObject({
   total_cost_usd: z.unknown().optional(),
   num_turns: z.unknown().optional(),
   usage: z.unknown().optional(),
+  // Read one by one below, so a bad entry drops only itself.
+  permission_denials: z.unknown().optional(),
 });
+
+/** More refusals than this in one run are not kept: the list only has to say that there were some, and which. */
+export const MAX_REFUSALS = 50;
+/** A refused command is cut to this many characters, so one huge command can't use up memory. */
+export const MAX_REFUSED_COMMAND = 500;
+
+/** A tool call the run was refused. The command is untrusted run text: for the log only, never a comment. */
+export interface Refusal {
+  tool: string;
+  /** For a Bash call, its command. Absent for any other tool, or when the entry carried none. */
+  command?: string;
+}
+
+const refusalEntry = z.looseObject({
+  tool_name: z.string(),
+  tool_use_id: z.string(),
+  tool_input: z.looseObject({ command: z.unknown().optional() }).optional(),
+});
+
+/**
+ * The refused calls in a `result` event's `permission_denials` array (#104). Each entry is read on its own, so a malformed one
+ * drops only itself; one call counts once, whatever its `tool_use_id` is repeated for; the list is capped.
+ */
+function refusalsOf(denials: unknown): Refusal[] {
+  if (!Array.isArray(denials)) return [];
+  const seen = new Set<string>();
+  const refusals: Refusal[] = [];
+  for (const entry of denials) {
+    if (refusals.length >= MAX_REFUSALS) break;
+    const parsed = refusalEntry.safeParse(entry);
+    if (!parsed.success || seen.has(parsed.data.tool_use_id)) continue;
+    seen.add(parsed.data.tool_use_id);
+    const command = parsed.data.tool_input?.command;
+    refusals.push({
+      tool: parsed.data.tool_name,
+      ...(typeof command === "string" ? { command: command.slice(0, MAX_REFUSED_COMMAND) } : {}),
+    });
+  }
+  return refusals;
+}
 
 /** Token counts a run reported. A count that is missing or isn't a non-negative integer is left out, never zeroed. */
 export interface StreamTokens {
@@ -90,6 +132,11 @@ export interface StreamSummary {
   costUsd?: number;
   numTurns?: number;
   tokens?: StreamTokens;
+  /**
+   * The tool calls the final `result` event says were refused by permissions (#104), `[]` when none or when the run never
+   * got to its `result` event. A run can end cleanly after a refusal, so this is the only place a refusal shows.
+   */
+  refusals: Refusal[];
 }
 
 export class StreamReader {
@@ -105,6 +152,7 @@ export class StreamReader {
   #costUsd: number | undefined;
   #numTurns: number | undefined;
   #tokens: StreamTokens | undefined;
+  #refusals: Refusal[] = [];
 
   /** `repo` is `owner/name`; GitHub names are case-insensitive. */
   constructor(repo: string) {
@@ -138,6 +186,7 @@ export class StreamReader {
       isError: this.#isError,
       resultText: this.#resultText,
       commentIds: [...new Set(this.#comments)],
+      refusals: [...this.#refusals],
       ...(this.#costUsd === undefined ? {} : { costUsd: this.#costUsd }),
       ...(this.#numTurns === undefined ? {} : { numTurns: this.#numTurns }),
       ...(this.#tokens === undefined ? {} : { tokens: this.#tokens }),
@@ -167,6 +216,7 @@ export class StreamReader {
       this.#costUsd = cost(result.data.total_cost_usd);
       this.#numTurns = count(result.data.num_turns);
       this.#tokens = tokensOf(result.data.usage);
+      this.#refusals = refusalsOf(result.data.permission_denials);
       if (result.data.session_id !== undefined && result.data.session_id !== "") this.#sessionId = result.data.session_id;
       return;
     }

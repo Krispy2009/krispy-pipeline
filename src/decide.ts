@@ -1124,6 +1124,20 @@ function explainFailure(code: FailureCode, step: string, command: RunCommand, re
         log: false,
       };
     }
+    case "tool-refused":
+      // The refused command is the run's own text, so it is in the log only (#104). Nothing from the run comes in here.
+      return {
+        head: `The ${step} stopped: a command it needed isn't allowed`,
+        why: "the run was refused a command that this project's `allowedTools` doesn't allow, so it couldn't go on. A comment can't change that, so there is nothing to answer.",
+        todo: [
+          "Find the refused command in the launcher's log",
+          "If it should be allowed, add a rule for it to the project's `allowedTools`",
+          "Restart the launcher: it reads the settings only when it starts",
+          sentence(retry),
+        ],
+        started: true,
+        log: true,
+      };
   }
 }
 

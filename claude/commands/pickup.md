@@ -13,7 +13,7 @@ The first word is `<issue>`, the issue number. Everywhere below, `<issue>` means
 
 You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 7.
 
-Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling.
+Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and name it in your final message. Don't try another spelling, don't post a question about it, don't offer `/answer` and don't end with a `result=question` marker: a comment can't change what is allowed, and the launcher tells me what to do. This is about a command this run was actually refused. Step 5 is different: a command the *build* would be refused is still a blocking question, because nothing was refused yet and my answer can lead to a rule being added.
 
 ## Answers to read
 

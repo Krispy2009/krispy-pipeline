@@ -12,7 +12,7 @@ The first word is `<issue>`, the issue number. Everywhere below, `<issue>` means
 
 You are the **builder**. My running this command is my approval of the latest plan on the issue.
 
-Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and say which one; don't try another spelling. The checks in step 4 run one script at a time.
+Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and name it in your final message. Don't try another spelling, don't post a question about it, don't offer `/answer` and don't end with a `result=question` marker: a comment can't change what is allowed, and the launcher tells me what to do. The checks in step 4 run one script at a time.
 
 ## Hard rules
 

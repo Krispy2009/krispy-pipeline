@@ -59,7 +59,7 @@ describe("RunResult", () => {
 });
 
 describe("why a run failed (#74)", () => {
-  const CODES = ["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start", "usage-limit", "crashed", "no-result"];
+  const CODES = ["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start", "usage-limit", "crashed", "no-result", "tool-refused"];
 
   it("the closed list is the one in the ledger's types, in the same order", () => {
     expect(FailureCodeSchema.options).toEqual(CODES);

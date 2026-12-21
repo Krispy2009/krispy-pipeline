@@ -218,7 +218,7 @@ describe("ledger", () => {
   });
 
   describe("a failure code (#74)", () => {
-    it.each(["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start", "usage-limit", "crashed", "no-result"] as const)(
+    it.each(["branch-in-the-way", "workspace", "no-token", "setup", "setup-command", "could-not-start", "usage-limit", "crashed", "no-result", "tool-refused"] as const)(
       "round-trips a failed run's code %s",
       async (failureCode) => {
         const failed = record({ command: "fix", outcome: "failed", failureCode });
