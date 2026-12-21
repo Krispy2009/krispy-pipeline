@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -2873,6 +2873,22 @@ describe("why a run failed (#74)", () => {
       expect(text(code)).not.toContain("no work was lost");
     }
     expect(failed("build", { outcome: "timeout" }).comment).toContain("anything it hadn't pushed is thrown away");
+  });
+
+  it("a usage-limit wait is said in fixed words with only the step and the launcher's own time (#109)", () => {
+    const body = usagePauseComment("fix", "2026-12-21T12:30:00.000Z");
+    expect(body).toContain("⏳ **Waiting: Claude Code hit its usage limit**");
+    expect(body).toContain("the fix stopped because Claude Code reached its usage limit");
+    expect(body).toContain("until about 2026-12-21 12:30 UTC");
+    expect(body).toContain("There is no need for `/retry`.");
+    // A time that isn't one the launcher wrote is left out, not copied.
+    expect(usagePauseComment("build", "PLANTED-/home/x")).toContain("until the wait is over");
+    expect(usagePauseComment("build", "PLANTED-/home/x")).not.toContain("PLANTED");
+  });
+
+  it("a run that hit the usage limit and was recorded cancelled decides nothing further (#109)", () => {
+    const event = finished({ command: "build", outcome: "cancelled", failureCode: "usage-limit" });
+    expect(decide(event, planned([approval]), planLedger, config)).toMatchObject({ action: "ignore" });
   });
 
   it("is said once per failed run, and again for a new run that fails the same way", () => {

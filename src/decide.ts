@@ -1188,6 +1188,21 @@ function failureComment(explained: Explained, startedAt: string | undefined): st
   return parts.join("\n\n");
 }
 
+/**
+ * The comment for a run that hit Claude Code's usage limit and is waiting to start again by itself (#109). Fixed words: the
+ * only values in it are the step's name and the launcher's own time for the next try. The run's text never comes in here.
+ */
+export function usagePauseComment(command: RunCommand, nextTry: string): string {
+  const step = STEP_NAME[command] ?? "step";
+  const when = utcTime(nextTry);
+  return [
+    "⏳ **Waiting: Claude Code hit its usage limit**",
+    `**What happened:** the ${step} stopped because Claude Code reached its usage limit. It isn't counted as a failure and no approval was used up.`,
+    `**What happens next:** the launcher starts no new Claude Code step until ${when === undefined ? "the wait is over" : `about ${when}`}, then starts this ${step} again by itself, ahead of the others in the queue. If the limit is still on, it waits longer. Merges aren't held up.`,
+    "**What to do:** nothing. There is no need for `/retry`.",
+  ].join("\n\n");
+}
+
 /** The comment for a run that hit `limits.runMinutes`. */
 function timeoutComment(step: string, runMinutes: number, retry: string): string {
   return [

@@ -11,6 +11,7 @@ import {
   decide,
   previewOwed,
   runFinishedId,
+  usagePauseComment,
   type DecideEvent,
   type Decision,
   type RunFinished,
@@ -36,6 +37,7 @@ import {
 } from "./runner.js";
 import type { Claim, FailureCode, FollowUpRecord, RunRecord, TicketState } from "./state.js";
 import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
+import { waitFor } from "./usage-pause.js";
 
 /**
  * The launcher's main loop (ADR 0008). Events from every source pass one dedupe step, then for each one the launcher
@@ -140,6 +142,17 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // is in no decision, so what it used up (an approval, a retry) can't be seen: nothing is decided or run for the ticket
   // until a launcher that knows the record is back. Set once, at start.
   const paused = new Set<string>();
+  // The usage-limit pause (#109), in memory only: after a restart the requeued claims run, and the first to hit the limit
+  // pauses again. `hits` is how many pauses in a row (it sets the next wait), `waiting` the requeued claims of the steps
+  // that hit the limit, `told` the tickets already commented on in this run of pauses.
+  const usage = {
+    hits: 0,
+    timer: undefined as ReturnType<typeof setTimeout> | undefined,
+    waiting: [] as Claim[],
+    // The tickets marked busy while their step waits, one mark per pause.
+    marks: [] as { project: Project; issue: number; ticket: string }[],
+    told: new Set<string>(),
+  };
 
   const iso = (): string => new Date(now()).toISOString();
 
@@ -275,7 +288,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
    * if it can't be, nothing starts, and the event is rejected so the source delivers it again. The ticket is busy from
    * the moment the step is queued, so an `/answer` can't slip in between.
    */
-  async function schedule(project: Project, claim: Claim, decision: Decision, state: TicketState, taken: boolean): Promise<void> {
+  async function schedule(
+    project: Project,
+    claim: Claim,
+    decision: Decision,
+    state: TicketState,
+    taken: boolean,
+    front = false,
+  ): Promise<void> {
     const { command, issue, key } = claim;
     const ticket = `${claim.repo}:${issue}`;
     busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
@@ -317,7 +337,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         if (command === "pickup") dropHeld(project, issue);
       }
     };
-    if (!queue.add({ key, run })) {
+    // A step that runs Claude waits while the queue is paused for the usage limit (#109); a preview doesn't.
+    if (!queue.add({ key, run, pausable: true }, { front })) {
       free(false);
       // A launcher that is stopping keeps the claim: that step is picked up at the next start.
       if (!taken && stopping === undefined) await release(claim, "a step that was never queued");
@@ -340,7 +361,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
    * Goes through claims a launcher left behind (#64) and queues the ones that still make sense. A claim whose ticket
    * couldn't be read stays on file and is looked at again later.
    */
-  async function recover(all: readonly Claim[]): Promise<void> {
+  async function recover(all: readonly Claim[], front = false): Promise<void> {
     // A claim on a paused ticket stays on file as it is: recovery would read the ledger to settle it, and the ledger can't
     // say what the records it doesn't know did.
     const claims = all.filter((claim) => !paused.has(`${claim.repo}:${claim.issue}`));
@@ -351,7 +372,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     );
     const looked = new Set(claims.map((claim) => claim.runId));
     unsettled = [...unsettled.filter((claim) => !looked.has(claim.runId)), ...unread];
-    for (const item of resumed) await schedule(item.project, item.claim, item.decision, item.state, true);
+    // Steps that waited out a usage-limit pause go first (#109), in the order they hit it.
+    const ahead = front ? [...resumed].reverse() : resumed;
+    for (const item of ahead) await schedule(item.project, item.claim, item.decision, item.state, true, front);
     armRecoveryRetry();
   }
 
@@ -506,8 +529,17 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // A run that ends `failed` while the launcher is stopping was most likely killed by the same stop (systemd signals the
     // whole unit, Claude and `git` included), so it is recorded as interrupted and requeued, never as a failed attempt.
     const ended = result?.outcome ?? "failed";
-    const outcome = stopping !== undefined && ended === "failed" ? "cancelled" : ended;
-    const failureCode = failureCodeFor(outcome, result, thrown, { repo, issue, command });
+    // A run that hit Claude Code's usage limit (#109) is a clean stop too, not a failed attempt: it is recorded `cancelled`
+    // with its code kept, so it uses up no approval, and it is requeued and started again by itself after a pause. Only a
+    // result can say so: an error the runner threw never starts a pause.
+    const limited = stopping === undefined && result !== undefined && ended === "failed" && result.failureCode === "usage-limit";
+    const outcome = (stopping !== undefined && ended === "failed") || limited ? "cancelled" : ended;
+    const failureCode = limited ? "usage-limit" : failureCodeFor(outcome, result, thrown, { repo, issue, command });
+    // The first run that didn't hit the limit starts the wait over (#109). A run that never got going says nothing.
+    if (!limited && result !== undefined && outcome !== "cancelled") {
+      usage.hits = 0;
+      usage.told.clear();
+    }
     const writtenFrom = command === "pickup" && outcome === "done" ? await sameBody(repo, issue, state.bodyHash) : undefined;
     const planId = command === "build" ? decision.planId : result?.marker?.kind === "plan" ? result.marker.id : undefined;
     // On a `pickup`: the newest issue comment the run was decided with, so a later `/retry` knows which `/stop` is new.
@@ -555,7 +587,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     following.add(ticketKey);
     try {
       await ledger.append(record);
-      await afterRecord(project, command, claim, outcome, record, result?.durationMs, failureCode, recorded);
+      await afterRecord(project, command, claim, outcome, record, result?.durationMs, failureCode, recorded, limited);
     } finally {
       following.delete(ticketKey);
     }
@@ -571,9 +603,13 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     durationMs: number | undefined,
     failureCode: FailureCode | undefined,
     recorded: () => void,
+    limited: boolean,
   ): Promise<void> {
     const { repo, issue, startedAt } = record;
-    await settleClaim(claim, outcome);
+    const again = await settleClaim(claim, outcome, limited);
+    // Before `recorded()`, so the ticket stays busy while its step waits: a `/retry` typed meanwhile is dropped and an
+    // `/answer` held, instead of starting a second copy of the step beside the one that is waiting (#109).
+    const nextTry = limited && stopping === undefined ? holdForUsageLimit(project, claim, again) : undefined;
     // Now the ledger lists this run's comments, so an `/answer` held meanwhile can be told from the run's own.
     recorded();
     // Only a recorded run can tell its own plan comment from a stranger's. If the record can't be written, the held
@@ -588,6 +624,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       failureCode,
     });
     if (stopping !== undefined) return;
+    if (nextTry !== undefined) {
+      // The step isn't over, so there is nothing to decide after it: it runs again when the wait ends.
+      await tellUsagePause(repo, issue, command, nextTry);
+      return;
+    }
 
     const finished: RunFinished = {
       type: "run-finished",
@@ -636,13 +677,15 @@ export function createLauncher(deps: LauncherDeps): Launcher {
    * as a failed attempt. If this can't be written, the claim stays as it is, and the next start finds the record and sorts
    * it out.
    */
-  async function settleClaim(claim: Claim, outcome: RunResult["outcome"]): Promise<void> {
+  async function settleClaim(claim: Claim, outcome: RunResult["outcome"], limited = false): Promise<Claim | undefined> {
     try {
-      if (stopping !== undefined && outcome === "cancelled") {
-        await active.replace(claim.runId, requeue(claim, { runId: newId(), resumed: true }));
-      } else {
-        await active.finish(claim.runId);
+      // A step that hit the usage limit (#109) is kept the same way, to run again when the pause ends.
+      if ((stopping !== undefined || limited) && outcome === "cancelled") {
+        const next = requeue(claim, { runId: newId(), resumed: true });
+        await active.replace(claim.runId, next);
+        return next;
       }
+      await active.finish(claim.runId);
     } catch (error) {
       log.error("couldn't update the claim after the run was recorded; the next start sorts it out", {
         repo: claim.repo,
@@ -650,6 +693,93 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         command: claim.command,
         error,
       });
+    }
+    return undefined;
+  }
+
+  // ---- The usage-limit pause (#109) ----
+
+  /**
+   * A step ended at Claude Code's usage limit. The queue stops starting Claude steps for a wait that doubles with every
+   * limit hit in a row (`usage-pause.ts`), and the step's requeued claim waits for it. The ticket stays busy meanwhile, so a
+   * `/retry` typed during the pause is dropped, as for a running step, and an `/answer` is held. Returns when the next try
+   * is, for the log and the ticket's comment. The pause is in memory: a restart runs the claims, and the first to hit the
+   * limit pauses again. The sweep needs nothing: it leaves a ticket with a claim alone, and it never retries a failure.
+   */
+  function holdForUsageLimit(project: Project, claim: Claim, again: Claim | undefined): string {
+    const ticket = `${claim.repo}:${claim.issue}`;
+    queue.pause();
+    const wait = waitFor(usage.hits);
+    usage.hits++;
+    const nextTry = new Date(now() + wait).toISOString();
+    busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
+    usage.marks.push({ project, issue: claim.issue, ticket });
+    if (again !== undefined) usage.waiting.push(again);
+    clearTimeout(usage.timer);
+    usage.timer = setTimeout(() => {
+      usage.timer = undefined;
+      const work = chain.then(endUsagePause);
+      chain = work.catch((error: unknown) => log.error("couldn't end the usage-limit pause cleanly", { error }));
+    }, wait);
+    usage.timer.unref();
+    log.warn("Claude Code hit its usage limit; no Claude step starts until the wait is over", {
+      mark: "cancelled",
+      repo: claim.repo,
+      issue: claim.issue,
+      command: claim.command,
+      waitMinutes: Math.round(wait / 60_000),
+      nextTry,
+      waiting: usage.waiting.length,
+    });
+    return nextTry;
+  }
+
+  /** The wait is over: the steps that hit the limit are checked against their tickets again and go first, then the queue runs. */
+  async function endUsagePause(): Promise<void> {
+    if (stopping !== undefined) return;
+    const claims = usage.waiting.splice(0);
+    const marks = usage.marks.splice(0);
+    log.info("the usage-limit wait is over; the steps that hit the limit are checked again and run first", { steps: claims.length });
+    try {
+      if (claims.length > 0) await recover(claims, true);
+    } catch (error) {
+      log.error("couldn't check the steps that waited out the usage limit; their claims stay on file", { error });
+    } finally {
+      // After `schedule` has marked each ticket again, so a ticket whose step is queued never looks free in between.
+      for (const mark of marks) {
+        const left = (busy.get(mark.ticket) ?? 1) - 1;
+        if (left > 0) {
+          busy.set(mark.ticket, left);
+        } else {
+          busy.delete(mark.ticket);
+          releaseAnswers(mark.project, mark.issue);
+        }
+      }
+      queue.resume();
+    }
+  }
+
+  /**
+   * One comment for the ticket that hit the limit, in fixed words, on its PR for a `review`, `fix` or `sync`. Not for the
+   * steps queued behind it, and not again for a ticket already told in this run of pauses. A failure is logged and doesn't
+   * touch the pause.
+   */
+  async function tellUsagePause(repo: string, issue: number, command: RunnerCommand, nextTry: string): Promise<void> {
+    const ticket = `${repo}:${issue}`;
+    if (usage.told.has(ticket)) {
+      log.info("this ticket was told about the usage-limit wait already", { mark: "ignore", repo, issue });
+      return;
+    }
+    usage.told.add(ticket);
+    try {
+      const state = await tracker.read(repo, issue);
+      const onPr = (command === "review" || command === "fix" || command === "sync") && state.pr?.open === true;
+      const startedAt = iso();
+      const id = await tracker.comment(repo, onPr && state.pr !== undefined ? state.pr.number : issue, usagePauseComment(command, nextTry));
+      // Recorded as a `reply` with no trigger fields: it uses nothing up, and the ledger knows the comment is the launcher's.
+      await recordPosted({ repo, issue, command: "reply", outcome: "done", commentIds: [id], startedAt, finishedAt: iso() });
+    } catch (error) {
+      log.error("couldn't tell the ticket about the usage-limit wait; the wait goes on", { repo, issue, error });
     }
   }
 
@@ -1244,6 +1374,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     retryTimer = undefined;
     clearTimeout(sweepTimer);
     sweepTimer = undefined;
+    // A step waiting out a usage limit keeps its claim, and runs at the next start.
+    clearTimeout(usage.timer);
+    usage.timer = undefined;
     // Closed before the abort, so when the run in flight ends, no waiting step is started and recorded as a run that never
     // was. Their claims stay as they are, for the next start.
     queue.close();

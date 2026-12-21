@@ -158,6 +158,17 @@ describe("runStats", () => {
     expect(stats.overall.failures).toEqual({ byCode: { "branch-in-the-way": 2, "usage-limit": 1 }, unrecorded: 1 });
   });
 
+  it("still counts a run that hit the usage limit under it, though it is recorded as cancelled (#109)", async () => {
+    await writeLedger([run("build", 8, 1.8, 1, { outcome: "cancelled", failureCode: "usage-limit" }), run("pickup", 9, 1.7, 1)]);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    expect(text.out.join("")).toMatch(/failures\s+usage-limit 1\n/);
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    expect(stats.overall.failures).toEqual({ byCode: { "usage-limit": 1 }, unrecorded: 0 });
+  });
+
   it("says none when nothing failed", async () => {
     await writeLedger([run("pickup", 7, 2, 1)]);
     const { out, io } = capture();

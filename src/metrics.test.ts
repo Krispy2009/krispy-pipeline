@@ -370,6 +370,17 @@ describe("failures by reason (#74)", () => {
     expect(m.failures.unrecorded).toBe(0);
   });
 
+  it("counts a run that hit the usage limit under its code though it is recorded cancelled (#109), and no other cancelled run", () => {
+    const m = overall([
+      run("build", 1, 1, 2, { outcome: "cancelled", failureCode: "usage-limit" }),
+      failed("fix", 2, { failureCode: "usage-limit" }),
+      run("pickup", 3, 2, 3, { outcome: "cancelled" }),
+      run("review", 4, 3, 4, { outcome: "cancelled", failureCode: "crashed" }),
+    ]);
+    expect(m.failures).toEqual({ byCode: { "usage-limit": 2 }, unrecorded: 0 });
+    expect(m.outcomes.build).toMatchObject({ cancelled: 1, failed: 0 });
+  });
+
   it("counts a failed run with no code as unrecorded, never as one of the codes", () => {
     const m = overall([failed("pickup", 1), failed("build", 2, { failureCode: "setup" }), failed("review", 3)]);
     expect(m.failures).toEqual({ byCode: { setup: 1 }, unrecorded: 2 });

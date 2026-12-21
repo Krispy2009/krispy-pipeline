@@ -294,9 +294,11 @@ function outcomes(runs: readonly RunRecord[], unknownRuns: readonly UnknownRun[]
 
 function failures(runs: readonly RunRecord[]): Metrics["failures"] {
   const failed = runs.filter((run) => isClaudeRun(run) && run.outcome === "failed");
+  // A run that hit the usage limit is recorded `cancelled` with its code kept (#109), and still counts under it.
+  const limited = runs.filter((run) => isClaudeRun(run) && run.outcome === "cancelled" && run.failureCode === "usage-limit");
   const byCode: Metrics["failures"]["byCode"] = {};
   for (const code of FAILURE_CODES) {
-    const count = failed.filter((run) => run.failureCode === code).length;
+    const count = [...failed, ...limited].filter((run) => run.failureCode === code).length;
     if (count > 0) byCode[code] = count;
   }
   return { byCode, unrecorded: failed.filter((run) => run.failureCode === undefined).length };
