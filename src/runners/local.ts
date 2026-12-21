@@ -85,6 +85,12 @@ export const DENIED_TOOLS: readonly string[] = [
   "Bash(gh auth:*)",
   "Bash(gh secret:*)",
   "Bash(gh workflow:*)",
+  // No run re-runs, cancels or deletes a check (#112): a fix for failing checks only reads them. Best effort, as the rest.
+  "Bash(gh run rerun:*)",
+  "Bash(gh run cancel:*)",
+  "Bash(gh run delete:*)",
+  "Bash(gh api *actions/runs/*/rerun*)",
+  "Bash(gh api *actions/jobs/*/rerun*)",
   "Bash(gh api *merge*)",
   "Bash(gh api *markPullRequestReadyForReview*)",
   "Bash(gh api *state=closed*)",
@@ -193,6 +199,21 @@ export function allowsSyncMerge(tools: readonly string[]): boolean {
   });
 }
 
+/**
+ * The one rule a fix for failing checks (`fix` with `checks=failing`, #112) needs that the other steps don't: reading the
+ * log of a failed workflow run. It only reads. Re-running, cancelling and deleting a run are denied (`DENIED_TOOLS`). Like
+ * the merge rule, an existing project config has to get this line by hand: `allowsChecksLog` says whether it has.
+ */
+export const CHECKS_LOG_RULE = "Bash(gh run view:*)";
+
+/** True when `tools` lets a run read a workflow run's log: the rule above, or a broader `gh run` rule. */
+export function allowsChecksLog(tools: readonly string[]): boolean {
+  return tools.some((rule) => {
+    const trimmed = rule.trim();
+    return trimmed === CHECKS_LOG_RULE || trimmed === "Bash(gh run:*)";
+  });
+}
+
 export interface LocalRunnerOptions {
   tokens: TokenProvider;
   /** The `claude` executable. Default `claude`. */
@@ -233,6 +254,10 @@ export class LocalRunner implements Runner {
     // The step can't work without the merge rule, and Claude Code would refuse the command partway through, so say so now.
     if (request.command === "sync" && !allowsSyncMerge(project.allowedTools)) {
       throw new RunnerConfigError(`allowedTools has no rule for merging the default branch: add ${SYNC_MERGE_RULE} to the project's config`);
+    }
+    // The same for a fix of failing checks: it reads the failed run's log, which the project has to allow (#112).
+    if (request.command === "fix" && request.checks === "failing" && !allowsChecksLog(project.allowedTools)) {
+      throw new RunnerConfigError(`allowedTools has no rule for reading a workflow run's log: add ${CHECKS_LOG_RULE} to the project's config`);
     }
     const now = this.#options.now ?? Date.now;
     const started = now();

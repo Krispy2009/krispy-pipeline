@@ -95,6 +95,11 @@ export interface Decision {
    * claim and the run, so a plan that ends blocked again doesn't wake the sweep a second time.
    */
   unblocked?: true;
+  /**
+   * `fix` for an approved head whose checks are failing (#112, ADR 0013). Not `reason`: that is the log sentence. The launcher
+   * records it as `reason: "checks"` on the claim and the run, and the run's prompt gets `checks=failing`.
+   */
+  fixReason?: "checks";
 }
 
 /**
@@ -467,7 +472,7 @@ function onRestart(
     case "review":
       return restartReview(base, by, say, state, runs, config);
     case "fix":
-      return restartFix(base, by, say, state, runs, config);
+      return restartFix(base, by, say, stuck, state, runs, config);
     case "sync":
       return restartSync(base, by, say, state, runs, config);
     default:
@@ -620,6 +625,7 @@ function restartFix(
   base: RestartBase,
   by: string,
   say: Say,
+  stuck: RunRecord,
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
@@ -628,6 +634,13 @@ function restartFix(
   if (halted !== undefined) return ignore(halted);
   const pr = state.pr;
   if (pr === undefined || !pr.open) return say("there is no open PR to fix");
+  // A fix for failing checks (#112) is restarted as one, and only while what started it still holds for this head.
+  if (stuck.reason === "checks") {
+    if (stuck.headSha !== pr.headSha) return say("the PR head moved since the fix for its failing checks started, so there is nothing to retry");
+    if (pr.checks === "green") return say("the checks pass now, so there is nothing to fix");
+    if (!checksFixAllowed(state, runs, config, pr)) return say("this head isn't approved with an agent review left, so its failing checks aren't fixed");
+    return { action: "fix", reason: `${by} restarts the fix for the failing checks`, pr: pr.number, sha: pr.headSha, fixReason: "checks", ...base };
+  }
   // An approved head with the reviewer's threads still open is owed one fix too (#85); anything else needs `changes`.
   if (latestVerdict(pr, runs, config)?.value !== "changes" && !extraFixAllowed(state, runs, config, pr)) {
     return say("the latest review of the current head doesn't ask for changes, so there is nothing to fix");
@@ -758,6 +771,11 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
         }
         const rounds = trustedVerdicts(pr, runs, config).length;
         if (rounds >= config.limits.maxPrRounds) return drop(`${rounds} agent reviews are used (limit ${config.limits.maxPrRounds})`);
+        return { action: "run", answerCommentIds };
+      }
+      if (claim.reason === "checks") {
+        if (!checksFixAllowed(state, runs, config, pr)) return drop("the current head isn't approved with an agent review left");
+        if (checksFixesOf(runs, pr.headSha).some((run) => run.outcome === "done")) return drop("the failing checks of this head were already fixed");
         return { action: "run", answerCommentIds };
       }
       if (latestVerdict(pr, runs, config)?.value !== "changes" && !extraFixAllowed(state, runs, config, pr)) {
@@ -1389,9 +1407,12 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
 }
 
 /**
- * An approved head whose checks are failing (#81): nothing merges, and no fix starts, because a fix for failing checks needs
- * its own limits. A person is told once per head. A conflict comes first (a `sync` is owed), a stopped ticket is told
- * nothing, and a head a merge was tried for is with the human already. `undefined` when this isn't that case.
+ * An approved head whose checks are failing (#81, #112, ADR 0013). The first time for a head, with an agent review left to
+ * check what it pushes, it is owed one `fix` marked `checks`, and the run's push is reviewed like any other head before
+ * anything merges. Once that fix ended `done` (the head is unchanged, so it pushed nothing), or when no review is left, a
+ * person is told once per head. A fix that failed, timed out or asked something waits for a `/retry` or an `/answer`: its
+ * own hand-back said so. A conflict comes first (a `sync` is owed), a stopped ticket gets neither a fix nor a comment, and
+ * a head a merge was tried for is with the human already. `undefined` when this isn't that case.
  */
 function failingChecks(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   if (pr.checks !== "failing" || pr.conflict === "conflicting") return undefined;
@@ -1399,14 +1420,47 @@ function failingChecks(state: TicketState, runs: readonly RunRecord[], config: D
   if (mergeTried(runs, pr.headSha) || runs.some((run) => run.command === "ready" && run.headSha === pr.headSha)) return undefined;
   const marker = `checks-failing:${pr.number}:${pr.headSha}`;
   if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
+  // A `cancelled` one is a stop of the launcher or a usage-limit pause: its claim carries on by itself, so it doesn't count.
+  const latest = checksFixesOf(runs, pr.headSha).at(-1);
+  let reason: string;
+  if (latest === undefined) {
+    if (checksFixAllowed(state, runs, config, pr)) {
+      return {
+        action: "fix",
+        reason: "the PR is approved, but its checks are failing",
+        issue: state.issue,
+        pr: pr.number,
+        sha: pr.headSha,
+        fixReason: "checks",
+      };
+    }
+    // No fix: either no review is left to check one, or another lasting merge condition fails (the plan, the issue edited
+    // since), where a fix would spend a review for a PR that can't merge anyway and a resume or /retry would drop it. The
+    // full gate stops at the checks and only waits, so the person is told here, once per head, with both problems named.
+    const spent = trustedVerdicts(pr, runs, config).length >= config.limits.maxPrRounds;
+    const lasting = mergeGate(state, runs, config, { threads: false, lastingOnly: true });
+    reason =
+      spent || lasting.ok
+      ? "the PR is approved, but its checks are failing, and no agent review is left to check a fix, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix"
+      : `the PR is approved, but its checks are failing, and it also can't merge because ${lasting.reason}, so no fix was tried. Settle that, and look at why the checks fail, then re-run them or push a fix`;
+  } else if (latest.outcome !== "done") {
+    return ignore("the fix of this head's failing checks didn't finish; it waits for a /retry, an /answer or a new push");
+  } else {
+    reason =
+      "the PR is approved, but its checks are failing, and the fix run for them pushed nothing, so it can't merge until they pass. Its comment on the PR may say why the failure isn't this PR's. Look at why they fail, then re-run them or push a fix; a push gets a fresh review";
+  }
   return {
     action: "handback",
-    reason:
-      "the PR is approved, but its checks are failing, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix; a push gets a fresh review",
+    reason,
     issue: state.issue,
     pr: pr.number,
     failedRunId: marker,
   };
+}
+
+/** The `fix` runs for failing checks (#112) recorded for `sha`, whatever they ended as but `cancelled`, oldest first. */
+function checksFixesOf(runs: readonly RunRecord[], sha: string): RunRecord[] {
+  return runs.filter((run) => run.command === "fix" && run.reason === "checks" && run.headSha === sha && run.outcome !== "cancelled");
 }
 
 /**
@@ -1517,7 +1571,19 @@ function latestFollowUp(runs: readonly RunRecord[], pr: number): FollowUpRecord 
  */
 function extraFixesOf(pr: PrState, runs: readonly RunRecord[], config: DecideConfig): RunRecord[] {
   const approved = new Set(trustedVerdicts(pr, runs, config).filter((verdict) => verdict.value === "approve").map((verdict) => verdict.sha));
-  return runs.filter((run) => run.command === "fix" && run.headSha !== undefined && approved.has(run.headSha));
+  // A fix for failing checks (#112) is owed on its own, so it doesn't use up this one.
+  return runs.filter((run) => run.command === "fix" && run.reason !== "checks" && run.headSha !== undefined && approved.has(run.headSha));
+}
+
+/**
+ * Whether an approved head whose checks are failing may still get its fix, for a resume or a /retry (#112): an approved
+ * head, a review left to check the push, not stopped, no plan problem. Like `extraFixAllowed`, the checks and the conflict
+ * state aren't asked again: a restart may see them `pending` or `unknown`, and they pass by themselves.
+ */
+function checksFixAllowed(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
+  if (latestVerdict(pr, runs, config)?.value !== "approve") return false;
+  if (trustedVerdicts(pr, runs, config).length >= config.limits.maxPrRounds) return false;
+  return mergeGate(state, runs, config, { threads: false, lastingOnly: true }).ok;
 }
 
 /**

@@ -2471,8 +2471,96 @@ describe("launcher", () => {
       });
     });
 
+    describe("a fix for an approved head's failing checks (#112)", () => {
+      const NEW_HEAD = "b".repeat(40);
+      const base: RunRecord[] = [
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      ];
+      async function failing(pr: Partial<PrState> = {}, extra: RunRecord[] = []): Promise<Rig> {
+        const r = await rig();
+        r.tracker.states.set(7, approved({ checks: "failing", ...pr }));
+        r.ledger.runs.push(...base, ...extra);
+        return r;
+      }
+      const fixes = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "fix");
+      const handbacks = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "handback");
+
+      it("starts one fix with checks=failing and no reviews to work, and records it as the checks fix", async () => {
+        const r = await failing();
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        const [request] = r.runner.requests;
+        expect(request).toEqual(expect.objectContaining({ checks: "failing", pr: 30, branch: { kind: "existing", name: HEAD_REF } }));
+        expect(request).not.toHaveProperty("reviewIds");
+        expect(promptFor(request as RunRequest)).toBe("/fix-review 30 checks=failing");
+        expect(fixes(r)).toEqual([expect.objectContaining({ outcome: "done", headSha: SHA_A, reason: "checks" })]);
+      });
+
+      it("a fix that pushed nothing is followed by one hand-back that says so, and by no second fix or merge", async () => {
+        const r = await failing();
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(checksEvent(2));
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        expect(handbacks(r)).toEqual([expect.objectContaining({ failedRunId: `checks-failing:30:${SHA_A}` })]);
+        expect(r.tracker.comments).toEqual([{ number: 30, body: expect.stringContaining("pushed nothing") }]);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("no review left → the hand-back and no run", async () => {
+        const reviews = [1, 2, 3, 4, 5].map((n) => verdictReview(6000 + n, n === 5 ? "approve" : "changes"));
+        const r = await rig();
+        r.tracker.states.set(7, approved({ checks: "failing", reviews }));
+        r.ledger.runs.push(...base.slice(0, 2), ...[1, 2, 3, 4, 5].map((n): RunRecord => ({ repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6000 + n], headSha: SHA_A })));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(handbacks(r)).toEqual([expect.objectContaining({ failedRunId: `checks-failing:30:${SHA_A}` })]);
+      });
+
+      it("a stopped ticket, or one with a conflicting PR, gets no fix", async () => {
+        const stopped = await failing({}, []);
+        stopped.tracker.states.set(7, { ...approved({ checks: "failing" }), comments: [planComment, approval, { id: 5003, authorId: HUMAN, body: "/stop" }] });
+        await stopped.sources[0]?.emit(checksEvent(1));
+        await settle(stopped.launcher);
+        expect(stopped.runner.requests).toEqual([]);
+        expect(handbacks(stopped)).toEqual([]);
+        const conflicting = await failing({ conflict: "conflicting", baseSha: "c".repeat(40) });
+        await conflicting.launcher.sweep();
+        await settle(conflicting.launcher);
+        expect(conflicting.runner.requests.map((q) => q.command)).not.toContain("fix");
+      });
+
+      it("what the fix pushes is reviewed before anything merges", async () => {
+        const r = await failing();
+        r.runner.replies.set("fix", async () => {
+          // The run pushed: the head moved, the new head has green checks and no review yet.
+          r.tracker.states.set(7, approved({ checks: "green", headSha: NEW_HEAD }));
+          return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+        });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.merges).toEqual([]);
+        expect(handbacks(r)).toEqual([]);
+        r.runner.replies.set("review", async () => {
+          r.tracker.states.set(7, approved({ checks: "green", headSha: NEW_HEAD, reviews: [verdictReview(6001, "approve"), verdictReview(6002, "approve", NEW_HEAD)] }));
+          return { outcome: "done", marker: null, sessionId: null, commentIds: [6002], durationMs: 1 };
+        });
+        await r.sources[0]?.emit(headEvent(30, NEW_HEAD));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix", "review"]);
+        expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: NEW_HEAD, method: "merge" } }]);
+      });
+    });
+
     describe("findings left open on an approval (#85)", () => {
-      const thread = (n: number, over: object = {}) => ({
+      const thread =(n: number, over: object = {}) => ({
         id: `PRRT_kw${n}`,
         commentId: 8000 + n,
         reviewId: 6001,
@@ -4806,9 +4894,9 @@ describe("the sweep (#65)", () => {
       const D = "d".repeat(40);
       const cases: { name: string; state: () => TicketState; ledger: () => RunRecord[]; says: string; failedRunId: string }[] = [
         {
-          name: "failing checks on an approved head",
+          name: "failing checks on an approved head, once its one fix is spent (#112)",
           state: () => approvedPr("failing"),
-          ledger: () => approvedLedger(),
+          ledger: () => [...approvedLedger(), { ...fixRecord(), reason: "checks" as const }],
           says: "checks are failing",
           failedRunId: `checks-failing:30:${SHA_A}`,
         },
