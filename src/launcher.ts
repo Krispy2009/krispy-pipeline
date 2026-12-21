@@ -6,6 +6,7 @@ import type { Project } from "./config.js";
 import {
   approvedReviewIds,
   checkFollowUp,
+  blockersToRead,
   checkMerge,
   commentById,
   decide,
@@ -276,6 +277,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         ? {}
         : { answerCommentIds: [...decision.answerCommentIds] }),
       ...(seen === undefined ? {} : { seenCommentId: seen }),
+      ...(command === "pickup" && decision.unblocked === true ? { unblocked: true as const } : {}),
       ...(decision.planId === undefined ? {} : { planId: decision.planId }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -570,6 +572,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       // Always kept, even for a run cut short, so the next restart hands the step every answer so far.
       ...(answers.length === 0 ? {} : { answerCommentIds: [...answers] }),
       ...(seenCommentId === undefined ? {} : { seenCommentId }),
+      // Kept for a run cut short too, so a resumed one that ends blocked still counts as the one automatic plan (#107).
+      ...(command === "pickup" && claim.unblocked === true ? { unblocked: true as const } : {}),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -1299,8 +1303,33 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       }
     }
     const history = await ledger.load();
+    // A plan that stopped on blockers is started again once they have all closed (#107). Only the numbers `decide()` names
+    // are read, one at a time, and a blocker that can't be read leaves the others unread: the sweep then starts nothing.
+    let blockers: Record<number, boolean> | undefined;
+    const toRead = label === undefined ? undefined : blockersToRead(repo, state, history, project);
+    if (toRead !== undefined) {
+      blockers = {};
+      for (const number of toRead) {
+        try {
+          blockers[number] = await tracker.issueOpen(repo, number);
+        } catch (error) {
+          if (rateLimitResetOf(error) !== undefined) throw error;
+          log.warn("the sweep couldn't read a blocker, so no plan starts from the blocked run", { repo, issue, blocker: number, error });
+          blockers = undefined;
+          break;
+        }
+      }
+    }
     const at = now();
-    const event: Sweep = { type: "sweep", repo, id: `sweep:${repo}:${issue}:${at}`, issue, now: at, ...(label === undefined ? {} : { label }) };
+    const event: Sweep = {
+      type: "sweep",
+      repo,
+      id: `sweep:${repo}:${issue}:${at}`,
+      issue,
+      now: at,
+      ...(label === undefined ? {} : { label }),
+      ...(blockers === undefined ? {} : { blockers }),
+    };
     const decision = decide(event, state, history, project);
     if (decision.action === "ignore") return false;
     // What was read may be a moment old: a run that finished meanwhile is followed up by its own decision.
@@ -1315,7 +1344,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     await act(project, decision, state, event);
     // A plan started from the label has answered that label's doorbell, so one that rings late starts no second plan. This
     // only saves a read: the deduper is in memory, and after a restart `decide()` holds the same line from the ledger (#82).
-    if (decision.action === "pickup" && decision.triggerCommentId === undefined && label !== undefined) {
+    if (decision.action === "pickup" && decision.triggerCommentId === undefined && decision.unblocked !== true && label !== undefined) {
       deduper.record({
         type: "labelled",
         repo,

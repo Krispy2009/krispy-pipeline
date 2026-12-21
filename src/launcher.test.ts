@@ -4216,6 +4216,174 @@ describe("the sweep (#65)", () => {
     return { ...r, sources, launcher, logs };
   }
 
+  describe("a plan that stopped on its blockers (#107)", () => {
+    const BLOCKED = 5003;
+    const bodyWith = (blockers: string): string => `## Acceptance\n\n- [ ] one\n\n## Blockers\n\n${blockers}\n`;
+    const blockedComment = (id = BLOCKED): { id: number; authorId: number; body: string } => ({
+      id,
+      authorId: HUMAN,
+      body: `⛔ **Blocked: this ticket isn't ready to plan**\n\n- ❌ Blocker #3 is still open\n\n<!-- krispy:result=blocked -->`,
+    });
+    const blockedRun = (): RunRecord => ({
+      repo: REPO,
+      issue: 7,
+      command: "pickup",
+      outcome: "question",
+      commentIds: [BLOCKED],
+      seenCommentId: BLOCKED,
+      startedAt: at(-21),
+      finishedAt: at(-20),
+    });
+    /** A blocked ticket, labelled by an allowlisted ID before the blocked run. */
+    async function blocked(blockers = "#3, #4", over: Partial<TicketState> = {}): Promise<Rig & { clock: Clock }> {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ body: bodyWith(blockers), comments: [blockedComment()], ...over }));
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: at(-30) });
+      r.ledger.runs.push(blockedRun());
+      return r;
+    }
+    const pickups = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "pickup");
+
+    it("starts the plan once every blocker has closed, marked as the sweep's one automatic plan", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.tracker.openAsked).toEqual([3, 4]);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(pickups(r).at(-1)).toEqual(expect.objectContaining({ outcome: "done", unblocked: true }));
+      expect(r.logs.some((line) => line.includes("sweep rescue: pickup: every blocker of the ticket is closed"))).toBe(true);
+    });
+
+    it("starts nothing while a blocker is open", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, true);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(pickups(r)).toHaveLength(1);
+    });
+
+    it("a plan that is blocked again waits for a person, however often the sweep looks", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      r.runner.replies.set("pickup", { outcome: "question", commentIds: [5004] });
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      const state = r.tracker.states.get(7);
+      if (state !== undefined) state.comments.push(blockedComment(5004));
+      r.clock.ms = minutesAfter(30);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(pickups(r).at(-1)).toEqual(expect.objectContaining({ outcome: "question", unblocked: true }));
+    });
+
+    it("an automatic plan cut off by a restart keeps its mark, so blocked again it still waits for a person", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      // The claim the sweep left running when the machine went off.
+      r.active.claims.push({
+        runId: "run-old",
+        key: `${REPO}:7:pickup::`,
+        repo: REPO,
+        issue: 7,
+        command: "pickup",
+        state: "running",
+        attempt: 1,
+        machine: "box",
+        queuedAt: "2026-12-04T09:00:00.000Z",
+        startedAt: "2026-12-04T09:00:01.000Z",
+        unblocked: true,
+      });
+      r.runner.replies.set("pickup", () => {
+        r.tracker.states.get(7)?.comments.push(blockedComment(5004));
+        return Promise.resolve({ outcome: "question", marker: null, sessionId: null, commentIds: [5004], durationMs: 1 });
+      });
+      const again = await restart(r, { now: () => r.clock.ms });
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(pickups(r).at(-1)).toEqual(expect.objectContaining({ outcome: "question", unblocked: true }));
+      r.clock.ms = minutesAfter(30);
+      await again.launcher.sweep();
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it.each([
+      ["another repo", "#3 and other/repo#4"],
+      ["a link", "https://github.com/acme/widgets/issues/3"],
+      ["more than the cap", Array.from({ length: 11 }, (_, n) => `#${n + 1}`).join(" ")],
+      ["no blockers", "None"],
+    ])("reads no blocker for %s, and starts nothing", async (_name, blockers) => {
+      const r = await blocked(blockers);
+      for (let n = 1; n <= 11; n++) r.tracker.issuesOpen.set(n, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.tracker.openAsked).toEqual([]);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("reads no blocker for a ticket that isn't blocked", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, ticket({ body: bodyWith("#3"), comments: [planComment] }));
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: at(-30) });
+      r.ledger.runs.push(planned());
+      await r.launcher.sweep();
+      expect(r.tracker.openAsked).toEqual([]);
+    });
+
+    it("a blocker that can't be read starts nothing, is logged without the error's text, and is tried again next round", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, new Error(`HTTP 500 ${UNLIKELY}`));
+      r.tracker.issuesOpen.set(4, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+      expect(r.logs.some((line) => line.includes("couldn't read a blocker"))).toBe(true);
+      r.tracker.issuesOpen.set(3, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+    });
+
+    it("a ticket nobody labelled (or whose labeller can't be read) reads no blocker", async () => {
+      const r = await blocked();
+      r.tracker.labelledBys.delete(7);
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      await r.launcher.sweep();
+      expect(r.tracker.openAsked).toEqual([]);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("a label added by an ID that isn't allowlisted starts nothing", async () => {
+      const r = await blocked();
+      r.tracker.labelledBys.set(7, { name: "agent:build", actorId: 999, at: at(-30) });
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+    });
+
+    it("a /stop after the blocked run starts nothing", async () => {
+      const r = await blocked("#3, #4", { comments: [blockedComment(), { id: 5005, authorId: HUMAN, body: "/stop" }] });
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      await r.launcher.sweep();
+      await settle(r.launcher);
+      expect(r.runner.requests).toEqual([]);
+    });
+  });
+
   describe("what it finds", () => {
     it("merges an approved, green PR whose events were all missed, through the merge step", async () => {
       const r = await swept();

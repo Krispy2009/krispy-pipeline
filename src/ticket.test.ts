@@ -1,5 +1,58 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkTicket, parseTicket } from "./ticket.js";
+import { checkTicket, MAX_BLOCKERS_READ, parseTicket, sameRepoBlockers } from "./ticket.js";
+
+const withBlockers = (text: string): string => `## Acceptance\n\n- [ ] one\n\n## Blockers\n\n${text}\n\n## Out of scope\n\nNone\n`;
+
+describe("sameRepoBlockers (#107)", () => {
+  it.each([
+    ["#3, #4", [3, 4]],
+    ["#3, #4 and #3 again", [3, 4]],
+    ["- #12\n- #13", [12, 13]],
+    ["(#7)", [7]],
+    ["Blocked by #5.", [5]],
+  ])("%j → %j", (text, expected) => {
+    expect(sameRepoBlockers(withBlockers(text))).toEqual(expected);
+  });
+
+  it.each([
+    ["None", "None"],
+    ["none, in lower case", "none"],
+    ["empty", ""],
+    ["words only", "waiting on the design"],
+    ["another repo", "acme/other#12"],
+    ["another repo after a plain one", "#3 and acme/other#12"],
+    ["a link to this repo", "https://github.com/acme/widgets/issues/3"],
+    ["a pull request path", "see /pull/3 and #4"],
+    ["a word glued to the number", "abc#12"],
+    ["a doubled hash", "##12"],
+    ["zero", "#0"],
+    ["a number too long to be an issue", "#12345678901"],
+  ])("%s → nothing is read", (_name, text) => {
+    expect(sameRepoBlockers(withBlockers(text))).toBeUndefined();
+  });
+
+  it("a missing section → nothing is read", () => {
+    expect(sameRepoBlockers("## Acceptance\n\n- [ ] one\n")).toBeUndefined();
+  });
+
+  it("the cap: exactly the cap is read, one more is not", () => {
+    const list = (n: number): string => Array.from({ length: n }, (_, i) => `#${i + 1}`).join(" ");
+    expect(sameRepoBlockers(withBlockers(list(MAX_BLOCKERS_READ)))).toHaveLength(MAX_BLOCKERS_READ);
+    expect(sameRepoBlockers(withBlockers(list(MAX_BLOCKERS_READ + 1)))).toBeUndefined();
+  });
+
+  it("duplicates count once towards the cap", () => {
+    expect(sameRepoBlockers(withBlockers("#1 #1 #1 #1 #1 #1 #1 #1 #1 #1 #1 #1"))).toEqual([1]);
+  });
+
+  it("a number inside a fenced block or an HTML comment is not read", () => {
+    expect(sameRepoBlockers(withBlockers("#3\n```\n#99\n```\n<!-- #98 -->"))).toEqual([3]);
+  });
+
+  it("the first Blockers section wins, as in parseTicket", () => {
+    expect(sameRepoBlockers(`${withBlockers("#3")}\n## Blockers\n\n#77\n`)).toEqual([3]);
+  });
+});
 
 const body = `## Current thinking
 

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { blockersToRead, checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -4881,5 +4881,191 @@ describe("an approval of a plan whose issue was edited since (#106)", () => {
   it("the merge gate keeps its own check", () => {
     const state = withPr([review(1, "approve", SHA_A)], {}, { bodyHash: EDITED });
     expect(decide(finished(), state, reviewed(1), config)).toMatchObject({ action: "handback", reason: expect.stringContaining("edited after the plan") });
+  });
+});
+
+// ---- A blocked plan, woken by the sweep once its blockers are closed (#107) ----
+
+describe("a blocked ticket whose blockers have closed (#107)", () => {
+  const NOW = Date.parse("2026-12-21T12:00:00Z");
+  const ago = (minutes: number): string => new Date(NOW - minutes * 60_000).toISOString();
+  const BLOCKED = 510;
+  const blockedComment = (marker = "blocked"): CommentState =>
+    comment(BLOCKED, `⛔ **Blocked: this ticket isn't ready to plan**\n\n- ❌ Blocker #3 is still open\n\n<!-- krispy:result=${marker} -->`);
+  const bodyWith = (blockers: string): string => `## Acceptance\n\n- [ ] one\n\n## Blockers\n\n${blockers}\n\n## Out of scope\n\nNothing\n`;
+  const blockedState = (over: Partial<TicketState> = {}, extra: CommentState[] = []): TicketState =>
+    ticket({ body: bodyWith("#3, #4"), comments: [blockedComment(), ...extra], ...over });
+  const blockedRun = (over: Partial<RunRecord> = {}): RunRecord =>
+    run("pickup", { outcome: "question", commentIds: [BLOCKED], seenCommentId: BLOCKED, startedAt: ago(21), finishedAt: ago(20), ...over });
+  const label = (actorId = HUMAN): Sweep["label"] => ({ name: "agent:build", actorId, at: ago(30) });
+  const closed = { 3: false, 4: false };
+  const sweep = (over: Partial<Sweep> = {}): DecideEvent => ({
+    type: "sweep",
+    repo: REPO,
+    id: `sweep:${REPO}:${ISSUE}:${NOW}`,
+    issue: ISSUE,
+    now: NOW,
+    label: label(),
+    blockers: closed,
+    ...over,
+  });
+  const go = (state: TicketState, history: History, event: DecideEvent = sweep()): Decision => decide(event, state, history, config);
+
+  describe("what it starts", () => {
+    it("a blocked plan whose blockers are all closed → pickup, marked unblocked, with how long it was idle", () => {
+      expect(go(blockedState(), [blockedRun()])).toMatchObject({ action: "pickup", issue: ISSUE, unblocked: true, idleMs: 20 * 60_000 });
+    });
+
+    it("the reason is fixed words", () => {
+      expect(go(blockedState(), [blockedRun()]).reason).toBe("every blocker of the ticket is closed");
+    });
+
+    it("a blocker list of one number works the same", () => {
+      expect(go(blockedState({ body: bodyWith("#3") }), [blockedRun()])).toMatchObject({ action: "pickup", unblocked: true });
+    });
+  });
+
+  describe("a blocker that is open, or not known", () => {
+    it.each([
+      ["one still open", { 3: false, 4: true }],
+      ["all open", { 3: true, 4: true }],
+      ["one that wasn't read", { 3: false }],
+      ["none read", {}],
+      ["a number the body doesn't name", { 3: false, 5: false }],
+    ])("%s → nothing", (_name, blockers) => {
+      expect(go(blockedState(), [blockedRun()], sweep({ blockers })).action).toBe("ignore");
+    });
+
+    it("blockers that were never read (absent) → nothing", () => {
+      const event: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:x", issue: ISSUE, now: NOW, label: label() };
+      expect(go(blockedState(), [blockedRun()], event).action).toBe("ignore");
+    });
+  });
+
+  describe("blocked for another reason", () => {
+    it("the last run asked a question rather than being blocked → nothing", () => {
+      expect(go(blockedState({ comments: [blockedComment("question")] }), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("a blocked comment the run didn't post → no plan (a person is told its question wasn't posted, as before)", () => {
+      expect(go(blockedState(), [blockedRun({ commentIds: [] })]).action).not.toBe("pickup");
+    });
+
+    it("the run failed → nothing, as before", () => {
+      expect(go(blockedState(), [blockedRun({ outcome: "failed" })]).action).not.toBe("pickup");
+    });
+
+    it("the issue says no blockers → nothing", () => {
+      expect(go(blockedState({ body: bodyWith("None") }), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("a missing Blockers section → nothing", () => {
+      expect(go(blockedState({ body: "## Acceptance\n\n- [ ] one\n" }), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("a body that wasn't read → nothing", () => {
+      const state: TicketState = { ...blockedState() };
+      delete state.body;
+      expect(go(state, [blockedRun()]).action).toBe("ignore");
+    });
+  });
+
+  describe("one automatic plan for a blocked run", () => {
+    it("a plan the sweep started that ended blocked again → nothing, however often it looks", () => {
+      const again = blockedRun({ unblocked: true, startedAt: ago(11), finishedAt: ago(10) });
+      const history = [blockedRun(), again];
+      expect(go(blockedState(), history).action).toBe("ignore");
+      expect(go(blockedState(), history, sweep({ now: NOW + 3_600_000 })).action).toBe("ignore");
+    });
+
+    it("after a person's /retry the next blocked run can be woken once more", () => {
+      const retried = blockedRun({ startedAt: ago(11), finishedAt: ago(10), retryCommentId: 600 });
+      expect(go(blockedState(), [blockedRun({ unblocked: true }), retried])).toMatchObject({ action: "pickup", unblocked: true });
+    });
+  });
+
+  describe("the guards of a first plan", () => {
+    it("a /stop after the blocked run → nothing", () => {
+      const stop = { ...comment(600, "/stop"), createdAt: ago(5) };
+      expect(go(blockedState({}, [stop]), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("a /stop from before the blocked run was decided doesn't count", () => {
+      const early = comment(1, "/stop");
+      const state = blockedState({ comments: [early, blockedComment()] });
+      expect(go(state, [blockedRun({ seenCommentId: 1 })])).toMatchObject({ action: "pickup" });
+    });
+
+    it("a stranger's /stop doesn't count", () => {
+      expect(go(blockedState({}, [comment(600, "/stop", STRANGER)]), [blockedRun()])).toMatchObject({ action: "pickup" });
+    });
+
+    it("the trigger label gone → nothing", () => {
+      expect(go(blockedState({ labels: [] }), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("a label whose actor isn't allowlisted → nothing", () => {
+      expect(go(blockedState(), [blockedRun()], sweep({ label: label(STRANGER) })).action).toBe("ignore");
+    });
+
+    it("a label whose actor couldn't be read → nothing", () => {
+      expect(go(blockedState(), [blockedRun()], sweep({ label: undefined })).action).toBe("ignore");
+    });
+
+    it("a closed issue → nothing", () => {
+      expect(go(blockedState({ open: false }), [blockedRun()]).action).toBe("ignore");
+    });
+
+    it("an open PR → no plan", () => {
+      expect(go(blockedState({ pr: pr() }), [blockedRun()]).action).not.toBe("pickup");
+    });
+
+    it("the ticket changed a moment ago → the normal path first", () => {
+      const history = [blockedRun({ startedAt: ago(1.5), finishedAt: ago(1) })];
+      expect(go(blockedState(), history).action).toBe("ignore");
+    });
+
+    it("plan rounds used up → the hand-back, once", () => {
+      const done = (n: number): RunRecord => run("pickup", { commentIds: [n], planId: `p12-20261129000${n}`, startedAt: ago(200 - n), finishedAt: ago(190 - n) });
+      const history = [done(1), done(2), done(3), blockedRun()];
+      expect(go(blockedState(), history)).toMatchObject({ action: "handback", issue: ISSUE });
+      expect(go(blockedState(), [...history, run("handback", { commentIds: [900] })]).action).toBe("ignore");
+    });
+  });
+
+  describe("blockersToRead: only what the sweep could use", () => {
+    const read = (state: TicketState, history: History): number[] | undefined => blockersToRead(REPO, state, history, config);
+
+    it("a blocked plan → its blocker numbers", () => {
+      expect(read(blockedState(), [blockedRun()])).toEqual([3, 4]);
+    });
+
+    it.each([
+      ["no run at all", blockedState(), []],
+      ["a plan that finished", blockedState(), [run("pickup", { commentIds: [BLOCKED] })]],
+      ["a question, not blocked", blockedState({ comments: [blockedComment("question")] }), [blockedRun()]],
+      ["a plan the sweep already started", blockedState(), [blockedRun({ unblocked: true })]],
+      ["a closed issue", blockedState({ open: false }), [blockedRun()]],
+      ["no trigger label", blockedState({ labels: [] }), [blockedRun()]],
+      ["an open PR", blockedState({ pr: pr() }), [blockedRun()]],
+      ["a blocker of another repo", blockedState({ body: bodyWith("#3 and other/repo#4") }), [blockedRun()]],
+      ["a link", blockedState({ body: bodyWith("https://github.com/acme/widgets/issues/3") }), [blockedRun()]],
+      ["more than the cap", blockedState({ body: bodyWith(Array.from({ length: 11 }, (_, n) => `#${n + 1}`).join(" ")) }), [blockedRun()]],
+      ["the run of another ticket", blockedState(), [{ ...blockedRun(), issue: ISSUE + 1 }]],
+      ["the run of another repo", blockedState(), [{ ...blockedRun(), repo: "acme/other" }]],
+    ])("%s → none", (_name, state, history) => {
+      expect(read(state, history)).toBeUndefined();
+    });
+
+    it("a later run that finished makes the blocked one old news", () => {
+      expect(read(blockedState(), [blockedRun(), run("pickup", { commentIds: [511] })])).toBeUndefined();
+    });
+  });
+
+  it("copies nothing from the issue body into the decision", () => {
+    const hostile = bodyWith("#3\n\nPLANTED {{secret}}");
+    const decision = go(blockedState({ body: hostile }), [blockedRun()], sweep({ blockers: { 3: false } }));
+    expect(decision.action).toBe("pickup");
+    expect(JSON.stringify(decision)).not.toContain("PLANTED");
   });
 });

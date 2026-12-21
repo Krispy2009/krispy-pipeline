@@ -62,6 +62,15 @@ describe("the active store", () => {
     expect(await createActiveStore(file).list()).toEqual([sync]);
   });
 
+  it("round-trips a pickup the sweep started for closed blockers (#107), and refuses any other value", async () => {
+    const unblocked = claim({ unblocked: true });
+    await createActiveStore(file).claim(unblocked);
+    expect(await createActiveStore(file).list()).toEqual([unblocked]);
+    await expect(createActiveStore(file).claim(claim({ runId: "run-2", key: "k2", unblocked: false as unknown as true }))).rejects.toBeInstanceOf(
+      ActiveStoreError,
+    );
+  });
+
   it("keeps claims in the order they were made, even when the calls overlap", async () => {
     const store = createActiveStore(file);
     const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.claim(claim({ runId: `run-${n}`, key: `key-${n}`, issue: n }))));

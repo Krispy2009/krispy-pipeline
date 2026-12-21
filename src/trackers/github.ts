@@ -228,6 +228,7 @@ export class GitHubTracker implements Tracker {
       issue: data.number,
       open: data.state === "open",
       bodyHash: bodyHash(data.body),
+      body: data.body ?? "",
       labels: data.labels.map((label) => (typeof label === "string" ? label : label.name)),
       // Oldest first, which is how GitHub lists them. A deleted user can leave `user: null`: no ID, so no authority.
       comments: await Promise.all(
@@ -278,6 +279,11 @@ export class GitHubTracker implements Tracker {
     const at = timeOf(latest?.created_at);
     if (latest === undefined || name === undefined || at === undefined || latest.actor == null) return undefined;
     return { name, actorId: latest.actor.id, at: latest.created_at };
+  }
+
+  async issueOpen(repo: string, issue: number): Promise<boolean> {
+    const { data } = await this.#client.get(`/repos/${repo}/issues/${issue}`, issueSchema);
+    return data.state === "open";
   }
 
   async comment(repo: string, number: number, body: string): Promise<number> {
