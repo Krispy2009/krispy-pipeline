@@ -5322,3 +5322,81 @@ describe("a blocked ticket whose blockers have closed (#107)", () => {
     expect(JSON.stringify(decision)).not.toContain("PLANTED");
   });
 });
+
+describe("a fix that only pushed back gets one review of its replies (#113)", () => {
+  const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-10T12:00:00Z") };
+  const repliedFix = (over: Partial<RunRecord> = {}): RunRecord => run("fix", { headSha: SHA_A, commentIds: [700], ...over });
+  const marker = `fix-no-push:${PR}:${SHA_A}`;
+  const changed = (): TicketState => withPr([review(1, "changes", SHA_A)]);
+  const REVIEW = { action: "review", issue: ISSUE, pr: PR, sha: SHA_A };
+  const events: [string, DecideEvent][] = [
+    ["the fix finishing", finished({ command: "fix" })],
+    ["a sweep", sweepEvent],
+  ];
+
+  it.each(events)("a fix that replied and pushed nothing → one review of the same head, on %s", (_name, event) => {
+    expect(decide(event, changed(), [...reviewed(1), repliedFix()], config)).toMatchObject(REVIEW);
+  });
+
+  it("a fix that posted nothing → handback as before", () => {
+    const decision = decide(finished({ command: "fix" }), changed(), [...reviewed(1), run("fix", { headSha: SHA_A })], config);
+    expect(decision).toMatchObject({ action: "handback", failedRunId: marker });
+  });
+
+  it("replied, but no agent review is left → handback as before", () => {
+    const state = withPr([review(1, "changes", SHA_C), review(2, "changes", SHA_B), review(3, "changes", SHA_A)]);
+    const history = [...builtLedger, reviewRun([1], SHA_C), reviewRun([2], SHA_B), reviewRun([3], SHA_A), repliedFix()];
+    expect(decide(finished({ command: "fix" }), state, history, config)).toMatchObject({ action: "handback", failedRunId: marker });
+  });
+
+  it("a head already handed back before this change is not reviewed again", () => {
+    const history = [...reviewed(1), repliedFix(), run("handback", { commentIds: [900], failedRunId: marker })];
+    for (const [, event] of events) expect(decide(event, changed(), history, config).action).toBe("ignore");
+  });
+
+  it("the replies review approving leads to the merge gate", () => {
+    const state = withPr([review(1, "changes", SHA_A), review(2, "approve", SHA_A)]);
+    const history = [...reviewed(1), repliedFix(), reviewRun([2])];
+    expect(decide(finished(), state, history, config)).toMatchObject({ action: "merge", pr: PR, sha: SHA_A });
+  });
+
+  describe("the replies review insisting on changes", () => {
+    const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_A)]);
+    const history = [...reviewed(1), repliedFix(), reviewRun([2])];
+    it("is handed back once, in its own words, with no fix or review", () => {
+      const decision = decide(finished(), state, history, config);
+      expect(decision).toMatchObject({ action: "handback", pr: PR, failedRunId: marker });
+      expect(decision.reason).toContain("read the fix's replies");
+    });
+    it.each<[string, DecideEvent]>([...events, ["checks completing", checksEvent(SHA_A)], ["a finished review", finished()]])(
+      "and then nothing starts, on %s",
+      (_name, event) => {
+        const told = [...history, run("handback", { commentIds: [900], failedRunId: marker })];
+        expect(decide(event, state, told, config).action).toBe("ignore");
+      },
+    );
+    it("a review with no verdict that counts is handed back too, never reviewed a third time", () => {
+      const unrecorded = [...reviewed(1), repliedFix(), reviewRun([])];
+      const decision = decide(finished(), changed(), unrecorded, config);
+      expect(decision).toMatchObject({ action: "handback", failedRunId: marker });
+      expect(decision.reason).toContain("left no verdict that counts");
+      expect(decision.reason).not.toContain("still asks for changes");
+    });
+  });
+
+  describe("the replies review didn't finish", () => {
+    const history = [...reviewed(1), repliedFix(), reviewRun([], SHA_A, { outcome: "failed" })];
+    it("no second review starts by itself", () => {
+      expect(decide(checksEvent(SHA_A), changed(), history, config).action).toBe("ignore");
+    });
+    it("a /retry starts it again", () => {
+      const state = withPr([review(1, "changes", SHA_A)], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      expect(decide(retryEvent(), state, history, config)).toMatchObject({ action: "review", pr: PR, sha: SHA_A, retryCommentId: RETRY });
+    });
+    it("a /retry after it finished starts nothing", () => {
+      const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_A)], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
+      const done = [...reviewed(1), repliedFix(), reviewRun([2])];
+      expect(decide(retryEvent(), state, done, config)).toMatchObject({ action: "reply", reason: expect.stringContaining("the latest review run finished") });
+    });
+  });
+});

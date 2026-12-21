@@ -845,6 +845,22 @@ describe("launcher", () => {
       expect(r.ledger.runs.filter((run) => run.command === "handback").at(-1)).toHaveProperty("headSha", SHA_A);
     });
 
+    it("a fix that replied and pushed nothing gets one more review, told replies=only, and no more (#113)", async () => {
+      const r = await withPr("changes");
+      r.runner.replies.set("review", { commentIds: [6001] });
+      r.runner.replies.set("fix", { commentIds: [7001] });
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["review", "fix", "review"]);
+      expect(r.runner.requests[0]).not.toHaveProperty("repliesOnly");
+      expect(r.runner.requests[2]).toEqual(expect.objectContaining({ command: "review", pr: 30, repliesOnly: true }));
+      expect(promptFor(r.runner.requests[2] as RunRequest)).toBe("/review-pr 30 replies=only");
+      // It still asks for changes, so a person is told once, and no second fix or review starts.
+      expect(r.ledger.runs.filter((run) => run.command === "handback")).toEqual([
+        expect.objectContaining({ failedRunId: `fix-no-push:30:${SHA_A}` }),
+      ]);
+    });
+
     it("a failed review with no open PR is handed back on the issue", async () => {
       const r = await withPr("approve");
       r.runner.replies.set("review", async () => {

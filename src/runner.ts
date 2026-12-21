@@ -103,6 +103,11 @@ export interface RunRequest {
    */
   reviewIds?: readonly number[];
   /**
+   * A `review` of a head that already has a finished review (#113): the reviewer reads the fix's replies and nothing else.
+   * The prompt carries the fixed word `replies=only`. Never set for another step.
+   */
+  repliesOnly?: boolean;
+  /**
    * A `fix` for an approved head whose checks are failing (#112): the prompt gets the fixed word `checks=failing`. Never
    * together with `reviewIds`, and for a `fix` alone.
    */
@@ -223,15 +228,18 @@ void failureCodesMatch;
  * nothing else: no file name and no patch text. With `older` (#83) the word `older=kept` follows it: earlier edits that never
  * applied are in a second file for the run to read. It can come with either `saved=` word or alone. A `review` whose project
  * sets `models.review` gets `model=<value>` after the PR number (#119): the outer run can't choose its reviewer helper's model.
+ * A `review` of a fix's replies gets `replies=only` before it (#113).
  */
 export function promptFor(
-  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "checks"> & { reviewModel?: string | undefined },
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly" | "checks"> & {
+    reviewModel?: string | undefined;
+  },
   saved?: SavedWork,
   older = false,
 ): string {
   if (request.command !== "fix") reviewsOf(request);
   const checks = checksOf(request);
-  const reviewModel = reviewModelOf(request);
+  const reviewModel = `${repliesOf(request)}${reviewModelOf(request)}`;
   const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
@@ -245,6 +253,13 @@ export function promptFor(
     case "sync":
       return `/sync-pr ${requirePr(request)}${tail()}`;
   }
+}
+
+/** ` replies=only` for a `review` of a push-back (#113), and for nothing else. */
+function repliesOf(request: Pick<RunRequest, "command" | "repliesOnly">): string {
+  if (request.repliesOnly !== true) return "";
+  if (request.command !== "review") throw new Error(`${request.command} was given a replies-only review`);
+  return " replies=only";
 }
 
 /** ` model=<value>` for a `review` that was given one (#119), and only for a `review`; a value outside the pattern is refused. */

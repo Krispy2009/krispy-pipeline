@@ -514,11 +514,18 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // A fix for failing checks (#112) works the checks, not the reviews' threads, so it is told no review IDs.
     const checksFix = command === "fix" && claim.reason === "checks";
     const reviews = command === "fix" && !checksFix ? approvedReviewIds(state, history, repo, project) : [];
+    // A review of a head that already has a finished review can only be the one read of a fix's replies (#113): the decision
+    // refuses any other second review. The word is worked out here, so a restart or a /retry gets it again.
+    const repliesOnly =
+      command === "review" &&
+      decision.sha !== undefined &&
+      history.some((run) => run.repo === repo && run.issue === issue && run.command === "review" && run.headSha === decision.sha && run.outcome === "done");
     const request: RunRequest = {
       project,
       ticket: issue,
       command,
       branch,
+      ...(repliesOnly ? { repliesOnly: true } : {}),
       ...(checksFix ? { checks: "failing" as const } : {}),
       ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),

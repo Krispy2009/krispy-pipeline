@@ -29,3 +29,11 @@ Reviews that approved used to resolve the reviewer's own `[non-blocking]` thread
 - **The reviewer opens a `[non-blocking]` thread for each follow-up the approved plan or the PR description names that has no issue link**, so a promise made in the PR can't merge unrecorded. This is exempt from the "worth another round" rule.
 - **What happens to open reviewer threads on an approved, green PR** is the launcher's job, and is in [0010](0010-launcher-merges.md): one extra `fix` run per PR, then one follow-up ticket for what is still open.
 - A person's thread is never touched, whoever wrote what is around it.
+
+## Amendment, 2026-12-21 (#113): a push-back gets one review of its own
+
+A `fix` of a `changes` verdict may disagree with every finding and push nothing. That used to go straight to a person (0010, #81), though the reviewer is the one who can judge a push-back. Now:
+
+- **A `fix` that ended `done` with the head unchanged, and posted at least one reply, gets one more review of the same head**, if the cap leaves one. The prompt carries the fixed word `replies=only`. The scope is empty: the reviewer judges only its own open threads, resolves a push-back that holds up, and raises again one that doesn't.
+- **It counts against the cap** like any verdict review, so the PR has one fewer for later pushes. With none left, or with no reply posted, the hand-back is as before.
+- **At most one per head.** A second `changes` on that head gets the `fix-no-push` hand-back, and no second fix starts. An `approve` goes to the merge gate as usual. A head already handed back before this change is not reviewed again.
