@@ -3997,6 +3997,39 @@ describe("the sweep (#65)", () => {
       expect(pickups(r).at(-1)).toEqual(expect.objectContaining({ outcome: "question", unblocked: true }));
     });
 
+    it("an automatic plan cut off by a restart keeps its mark, so blocked again it still waits for a person", async () => {
+      const r = await blocked();
+      r.tracker.issuesOpen.set(3, false);
+      r.tracker.issuesOpen.set(4, false);
+      // The claim the sweep left running when the machine went off.
+      r.active.claims.push({
+        runId: "run-old",
+        key: `${REPO}:7:pickup::`,
+        repo: REPO,
+        issue: 7,
+        command: "pickup",
+        state: "running",
+        attempt: 1,
+        machine: "box",
+        queuedAt: "2026-12-04T09:00:00.000Z",
+        startedAt: "2026-12-04T09:00:01.000Z",
+        unblocked: true,
+      });
+      r.runner.replies.set("pickup", () => {
+        r.tracker.states.get(7)?.comments.push(blockedComment(5004));
+        return Promise.resolve({ outcome: "question", marker: null, sessionId: null, commentIds: [5004], durationMs: 1 });
+      });
+      const again = await restart(r, { now: () => r.clock.ms });
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(pickups(r).at(-1)).toEqual(expect.objectContaining({ outcome: "question", unblocked: true }));
+      r.clock.ms = minutesAfter(30);
+      await again.launcher.sweep();
+      await settle(again.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup"]);
+      expect(r.active.claims).toEqual([]);
+    });
+
     it.each([
       ["another repo", "#3 and other/repo#4"],
       ["a link", "https://github.com/acme/widgets/issues/3"],
