@@ -5,6 +5,7 @@ import { writePreviewHint } from "../preview/hint.js";
 import {
   areCommentIds,
   KEEPS_EDITS,
+  modelFor,
   promptFor,
   RUNS_SETUP,
   RunResult,
@@ -14,6 +15,7 @@ import {
   type RunRequest,
   type Runner,
   type SavedWork,
+  startModelFor,
 } from "../runner.js";
 import type { FailureCode, ProcessRef } from "../state.js";
 import { writeAllowedToolsHint } from "./allowed-tools-hint.js";
@@ -247,6 +249,8 @@ export class LocalRunner implements Runner {
         sessionId: summary?.sessionId ?? null,
         commentIds: summary?.commentIds ?? [],
         durationMs: Math.max(0, Math.round(now() - started)),
+        // The model the step's work ran on (#119), for the ledger; a review's is the reviewer helper's, not the relay's.
+        model: modelFor(project, request.command),
         // Why a run failed (#74), a code from a closed list, set only for a failed run. No text goes with it.
         ...(outcome === "failed" && failureCode !== undefined ? { failureCode } : {}),
         // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
@@ -420,7 +424,8 @@ export class LocalRunner implements Runner {
 
     const args = [
       "-p",
-      promptFor(request, restored === "none" ? undefined : restored, older),
+      // A review's helper can't be reached by `--model`, so a project's `models.review` goes in the prompt (#119). Only a review's.
+      promptFor({ ...request, reviewModel: request.command === "review" ? project.models?.review : undefined }, restored === "none" ? undefined : restored, older),
       "--output-format",
       "stream-json",
       "--verbose",
@@ -428,6 +433,9 @@ export class LocalRunner implements Runner {
       "dontAsk",
       "--permission-prompts",
       "none",
+      // Always passed (#119): the command files no longer name a model, and `--model` loses to one that does.
+      "--model",
+      startModelFor(project, request.command),
       ...(request.resumeSessionId === undefined ? [] : ["--resume", request.resumeSessionId]),
       "--disallowedTools",
       ...deniedToolsFor(request.command),

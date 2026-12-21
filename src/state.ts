@@ -273,6 +273,11 @@ export interface RunRecord {
   costUsd?: number;
   numTurns?: number;
   tokens?: RunTokens;
+  /**
+   * The model the step's work ran on (#119): the project's choice or the default, a short name or ID. For a `review`, the
+   * reviewer helper's. Absent on a run from before this field, and on one a runner didn't report it for.
+   */
+  model?: string;
   /** ISO times the launcher started and finished the run, for the log and for people reading `runs.json`. */
   startedAt?: string;
   finishedAt?: string;

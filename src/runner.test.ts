@@ -2,13 +2,17 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
 import {
+  DEFAULT_MODELS,
   failureCodeOf,
   FailureCodeSchema,
   isSafeBranchName,
   KEEPS_EDITS,
+  modelFor,
   promptFor,
+  REVIEW_RELAY_MODEL,
   RunOutcomeSchema,
   RUNNER_COMMANDS,
+  startModelFor,
   RUNS_SETUP,
   RunResult,
   sessionToResume,
@@ -279,6 +283,57 @@ describe("promptFor", () => {
         expect(() => promptFor({ command: "build", ticket: 12, answerCommentIds: ids as unknown as number[] })).toThrow(/isn't a comment ID/);
       },
     );
+  });
+
+  describe("the reviewer's model (#119)", () => {
+    it("a review gets model=<value> right after the PR number, and nothing without one", () => {
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: "opus" })).toBe("/review-pr 32 model=opus");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: "opus[1m]" })).toBe("/review-pr 32 model=opus[1m]");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: undefined })).toBe("/review-pr 32");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32 })).toBe("/review-pr 32");
+    });
+
+    it.each(["pickup", "build", "fix", "sync"] as const)("refuses to give %s a review model", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, reviewModel: "opus" })).toThrow(/review model/);
+    });
+
+    it.each(["-p", "opus sonnet", "opus; rm -rf", "", "a/b", "opus\nsonnet"])("refuses %j, so no text reaches a prompt", (model) => {
+      expect(() => promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: model })).toThrow(/isn't a model name/);
+    });
+  });
+});
+
+describe("which model a step runs on (#119)", () => {
+  const project = (models?: object) => projectSchema.parse({ id: "w", repo: "acme/widgets", workdir: "/srv/w", commandUserIds: [1], reviewerBotUserId: 2, ...(models === undefined ? {} : { models }) });
+
+  it("has today's defaults for every step", () => {
+    expect(DEFAULT_MODELS).toEqual({ pickup: "opus", build: "sonnet", review: "opus", fix: "sonnet", sync: "sonnet" });
+    expect(Object.keys(DEFAULT_MODELS).sort()).toEqual([...RUNNER_COMMANDS].sort());
+  });
+
+  it.each(RUNNER_COMMANDS)("%s takes the default when the project names nothing", (command) => {
+    expect(modelFor(project(), command)).toBe(DEFAULT_MODELS[command]);
+    expect(modelFor(project({}), command)).toBe(DEFAULT_MODELS[command]);
+    expect(startModelFor(project(), command)).toBe(command === "review" ? REVIEW_RELAY_MODEL : DEFAULT_MODELS[command]);
+  });
+
+  it("takes the project's value for the step it names, and the default for the others", () => {
+    const p = project({ build: "opus", sync: "haiku" });
+    expect(modelFor(p, "build")).toBe("opus");
+    expect(startModelFor(p, "build")).toBe("opus");
+    expect(modelFor(p, "sync")).toBe("haiku");
+    expect(modelFor(p, "fix")).toBe("sonnet");
+  });
+
+  it("starts a review's outer run on the relay model whatever the project says, and keeps the reviewer's value apart", () => {
+    expect(modelFor(project({ review: "haiku" }), "review")).toBe("haiku");
+    expect(startModelFor(project({ review: "haiku" }), "review")).toBe(REVIEW_RELAY_MODEL);
+  });
+
+  it("RunResult takes a model, and refuses text that isn't one", () => {
+    expect(RunResult.parse({ ...valid, model: "opus" }).model).toBe("opus");
+    expect(RunResult.parse(valid)).not.toHaveProperty("model");
+    expect(RunResult.safeParse({ ...valid, model: "opus; x" }).success).toBe(false);
   });
 });
 

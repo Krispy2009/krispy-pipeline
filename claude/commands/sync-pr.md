@@ -1,7 +1,6 @@
 ---
 description: Merge the default branch into a PR whose branch conflicts with it, resolve the conflict by keeping the intent of both sides, push, and say what was kept
 argument-hint: <pr-number>
-model: sonnet
 ---
 
 # Fix the merge conflict on PR #<pr>

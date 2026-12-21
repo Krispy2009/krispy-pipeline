@@ -97,6 +97,17 @@ preview:
     - { name: Maps, paths: ["src/maps/**", "src/screens/Map*.tsx"] }
     - { name: Payments, paths: ["src/payments/**"] }
   minutes: 20                                 # time limit for the whole preview
+# Optional (#119): the model each step runs on. Leave the block out, or any key, and that step uses the default shown here.
+# A value is a model alias or ID: letters, digits, `.`, `-`, `[` and `]`. The launcher passes it as `--model`, and the run
+# record in `runs.json` keeps it. `review` is the reviewer helper's model: it gets it through the review prompt, and the
+# helper takes a short name (`opus`, `sonnet`), not a full model ID. The command files name no model, so a command you run by
+# hand uses your session's model.
+models:
+  pickup: opus
+  build: sonnet
+  review: opus
+  fix: sonnet
+  sync: sonnet
 limits:
   maxPlanRounds: 3
   maxPrRounds: 5
