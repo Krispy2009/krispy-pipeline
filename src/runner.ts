@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Project } from "./config.js";
 import { markerSchema } from "./markers.js";
+import { MODEL_PATTERN } from "./models.js";
 import { FAILURE_CODES, type FailureCode, type History, type ProcessRef, type RunOutcome } from "./state.js";
 
 /**
@@ -15,6 +16,31 @@ import { FAILURE_CODES, type FailureCode, type History, type ProcessRef, type Ru
 /** The steps a runner can carry out. `decide()` calls them pickup, build, review, fix and sync (#66). */
 export const RUNNER_COMMANDS = ["pickup", "build", "review", "fix", "sync"] as const;
 export type RunnerCommand = (typeof RUNNER_COMMANDS)[number];
+
+/**
+ * The model each step runs on when the project names none (#119): today's behaviour, from before the command files stopped
+ * naming one. `review` is the reviewer helper's model; a `Record`, so a step added later doesn't compile until someone decides.
+ */
+export const DEFAULT_MODELS: Readonly<Record<RunnerCommand, string>> = {
+  pickup: "opus",
+  build: "sonnet",
+  review: "opus",
+  fix: "sonnet",
+  sync: "sonnet",
+};
+
+/** What the outer `/review-pr` run starts on: it only relays the reviewer helper's answer, so the smaller model does. */
+export const REVIEW_RELAY_MODEL = "sonnet";
+
+/** The model a step's work runs on: the project's, or the default. For `review` that is the reviewer helper's. */
+export function modelFor(project: Pick<Project, "models">, command: RunnerCommand): string {
+  return project.models?.[command] ?? DEFAULT_MODELS[command];
+}
+
+/** The model the `claude` process is started with (`--model`). A review's helper gets its own through the prompt. */
+export function startModelFor(project: Pick<Project, "models">, command: RunnerCommand): string {
+  return command === "review" ? REVIEW_RELAY_MODEL : modelFor(project, command);
+}
 
 /**
  * Which steps run the project's `setup` commands before Claude starts (#76). Only the steps that write code and run its
@@ -117,6 +143,11 @@ export const RunResult = z.strictObject({
   commentIds: z.array(z.number().int().positive()),
   durationMs: z.number().int().nonnegative(),
   /**
+   * The model the step's work ran on (#119): the project's choice or the default, and for a review the reviewer helper's.
+   * Optional, so a runner that doesn't report one stays valid.
+   */
+  model: z.string().regex(MODEL_PATTERN).optional(),
+  /**
    * Set only on a `failed` run, and only when the runner knows why (#74; it replaces the `usageLimit` flag of #54). A
    * code from a closed list, never text: a final message or an error is untrusted, and the launcher only uses this to pick
    * fixed wording for the handback comment.
@@ -185,14 +216,16 @@ void failureCodesMatch;
  * them as a last word, `answers=501,502`: the first word stays the number the command works on (#63). A `build` or `fix`
  * that has saved edits to pick up (#77) gets `saved=restored` or `saved=conflict` just before the answers, a fixed word and
  * nothing else: no file name and no patch text. With `older` (#83) the word `older=kept` follows it: earlier edits that never
- * applied are in a second file for the run to read. It can come with either `saved=` word or alone.
+ * applied are in a second file for the run to read. It can come with either `saved=` word or alone. A `review` whose project
+ * sets `models.review` gets `model=<value>` after the PR number (#119): the outer run can't choose its reviewer helper's model.
  */
 export function promptFor(
-  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds">,
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds"> & { reviewModel?: string | undefined },
   saved?: SavedWork,
   older = false,
 ): string {
   if (request.command !== "fix") reviewsOf(request);
+  const reviewModel = reviewModelOf(request);
   const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
@@ -200,12 +233,21 @@ export function promptFor(
     case "build":
       return `/build ${request.ticket}${tail()}`;
     case "review":
-      return `/review-pr ${requirePr(request)}`;
+      return `/review-pr ${requirePr(request)}${reviewModel}`;
     case "fix":
       return `/fix-review ${requirePr(request)}${reviewsOf(request)}${tail()}`;
     case "sync":
       return `/sync-pr ${requirePr(request)}${tail()}`;
   }
+}
+
+/** ` model=<value>` for a `review` that was given one (#119), and only for a `review`; a value outside the pattern is refused. */
+function reviewModelOf(request: Pick<RunRequest, "command"> & { reviewModel?: string | undefined }): string {
+  const model = request.reviewModel;
+  if (model === undefined) return "";
+  if (request.command !== "review") throw new Error(`${request.command} was given a review model`);
+  if (!MODEL_PATTERN.test(model)) throw new Error("review was given a model that isn't a model name");
+  return ` model=${model}`;
 }
 
 function savedOf(request: Pick<RunRequest, "command">, saved: SavedWork | undefined): string {

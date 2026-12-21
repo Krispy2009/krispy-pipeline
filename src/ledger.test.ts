@@ -365,6 +365,28 @@ describe("ledger", () => {
     expect(await createLedger(file).load()).toEqual([costed, partial]);
   });
 
+  it("round-trips the model a run ran on (#119), and loads records written without one", async () => {
+    const ledger = createLedger(file);
+    const withModel = record({ model: "claude-opus-5-5" });
+    const bracketed = record({ command: "build", model: "opus[1m]" });
+    const without = record({ command: "review" });
+    await ledger.append(withModel);
+    await ledger.append(bracketed);
+    await ledger.append(without);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([withModel, bracketed, without]);
+    expect(loaded[2]).not.toHaveProperty("model");
+  });
+
+  it.each([
+    ["a model that looks like a flag", "-p"],
+    ["a model with a space", "opus sonnet"],
+    ["an empty model", ""],
+    ["a model with a semicolon", "opus;x"],
+  ])("refuses %s", async (_name, model) => {
+    await expect(createLedger(file).append(record({ model }))).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it("loads a ledger written before cost fields existed", async () => {
     // As #37 left it: a pickup with a body hash, a merge with its commit, and a legacy ready, none with a cost.
     const sha = "a".repeat(40);

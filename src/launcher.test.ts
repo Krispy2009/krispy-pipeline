@@ -197,6 +197,21 @@ describe("launcher", () => {
     for (const key of ["costUsd", "numTurns", "tokens"]) expect(r.ledger.runs[0]).not.toHaveProperty(key);
   });
 
+  it("a finished run's model is in the ledger, and a result without one writes a record without it (#119)", async () => {
+    const r = await rig();
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001], model: "opus" });
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    expect(r.ledger.runs[0]).toEqual(expect.objectContaining({ command: "pickup", model: "opus" }));
+
+    const bare = await rig();
+    bare.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await bare.sources[0]?.emit(labelled());
+    await settle(bare.launcher);
+    expect(bare.ledger.runs[0]?.command).toBe("pickup");
+    expect(bare.ledger.runs[0]).not.toHaveProperty("model");
+  });
+
   it("a runner that throws leaves a record with no cost", async () => {
     const r = await rig();
     r.runner.replies.set("pickup", async () => Promise.reject(new Error("workdir isn't a clone")));

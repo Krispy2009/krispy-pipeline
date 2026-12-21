@@ -584,6 +584,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(result?.costUsd === undefined ? {} : { costUsd: result.costUsd }),
       ...(result?.numTurns === undefined ? {} : { numTurns: result.numTurns }),
       ...(result?.tokens === undefined ? {} : { tokens: result.tokens }),
+      // The model the step ran on (#119), so stats can split by it later. A run that never got going has none.
+      ...(result?.model === undefined ? {} : { model: result.model }),
     };
     // From the record until the follow-up has decided, the claim goes and the ticket isn't busy, but it still owes what that
     // decision says, so the sweep (#65) must not decide it a second time beside it.

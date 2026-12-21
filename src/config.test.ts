@@ -169,6 +169,40 @@ describe("projectSchema", () => {
     expect(project?.setup).toHaveLength(3);
     expect(project?.preview?.web.screens).toHaveLength(2);
     expect(project?.preview?.phone?.platform).toBe("ios");
+    // The example documents today's defaults (#119), so copying it changes no step's model.
+    expect(project?.models).toEqual({ pickup: "opus", build: "sonnet", review: "opus", fix: "sonnet", sync: "sonnet" });
+  });
+});
+
+describe("models (#119)", () => {
+  it("is absent without the block, so each step takes its default", () => {
+    expect(projectSchema.parse(base)).not.toHaveProperty("models");
+  });
+
+  it("accepts an alias or an ID for each step, and leaves a key out unset", () => {
+    const { models } = projectSchema.parse({ ...base, models: { pickup: "opus", build: "claude-opus-5-5", fix: "opus[1m]", sync: "claude-sonnet-5.5" } });
+    expect(models).toEqual({ pickup: "opus", build: "claude-opus-5-5", fix: "opus[1m]", sync: "claude-sonnet-5.5" });
+    expect(models).not.toHaveProperty("review");
+  });
+
+  const bad: [string, unknown][] = [
+    ["a value that looks like a flag", { build: "-p" }],
+    ["a value with a space", { build: "opus sonnet" }],
+    ["a value with a semicolon", { build: "opus;x" }],
+    ["a value with a slash", { build: "a/b" }],
+    ["a value with a newline", { build: "opus\nsonnet" }],
+    ["an empty value", { build: "" }],
+    ["a value that isn't text", { build: 5 }],
+    ["a value over 100 characters", { build: "a".repeat(101) }],
+    ["a bad review value", { review: "opus --x" }],
+    ["an unknown step", { buld: "opus" }],
+  ];
+  it.each(bad)("rejects %s", (_name, models) => {
+    expect(projectSchema.safeParse({ ...base, models }).success).toBe(false);
+  });
+
+  it("accepts a value of exactly 100 characters", () => {
+    expect(projectSchema.safeParse({ ...base, models: { build: "a".repeat(100) } }).success).toBe(true);
   });
 });
 
