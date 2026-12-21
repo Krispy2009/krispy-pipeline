@@ -682,7 +682,8 @@ export function interruptedReason(command: Claim["command"], why: "twice" | "pro
  * goes through (`haltReason`, the plan and approval, the head and the caps), so there is no second set of rules.
  *
  * - `drop`: it no longer makes sense, or someone else already did it. Nothing is said; the caller logs why.
- * - `handback`: it can't be run again safely, and a person is told. Only a build whose PR is already open.
+ * - `handback`: it can't be run again safely, and a person is told. A build whose PR is already open, or a build of an
+ *   edited issue whose approval the ledger already holds a (cancelled) build for, which nothing else would answer.
  * - `run`: go ahead, with the answers that still stand and, for a build, the approval that stands now.
  */
 export function checkResume(claim: Claim, state: TicketState, history: History, config: DecideConfig): Resume {
@@ -723,9 +724,12 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
       const approval = standingApproval(plan, state, runs, config);
       if (approval === undefined) return drop(`plan ${plan.id} has no approval that still stands`);
       const next = approveLatestPlan(plan, state, runs, config, approval);
-      // An edited issue is told to a person, not dropped (#106): after a clean stop the ledger holds a cancelled build for this
-      // approval, so neither the event path nor the sweep would ever answer it, and no PR is opened for the merge gate to refuse.
-      if (next.action === "reply") return { action: "handback", reason: next.reason };
+      // An edited issue is told to a person (#106) only when the ledger already holds a build for this plan (a clean stop wrote a
+      // cancelled one): then neither the event path nor the sweep would ever answer it, and no PR is opened for the merge gate to
+      // refuse. Without one, the claim is dropped and the sweep's own reply is the single answer, so one approval isn't told twice.
+      if (next.action === "reply") {
+        return runs.some((run) => run.command === "build" && run.planId === plan.id) ? { action: "handback", reason: next.reason } : drop(next.reason);
+      }
       if (next.action !== "build") return drop(next.reason);
       return { action: "run", answerCommentIds, ...approval };
     }

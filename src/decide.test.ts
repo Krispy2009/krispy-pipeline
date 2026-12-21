@@ -4835,7 +4835,7 @@ describe("an approval of a plan whose issue was edited since (#106)", () => {
     });
   });
 
-  it("a build queued before the edit is handed back when it is resumed, after a cancelled 👍 build too", () => {
+  it("a build queued before the edit is dropped on resume, so the sweep answers once; after a cancelled build it is handed back", () => {
     const claim: Claim = {
       runId: "r1",
       key: `${REPO}:${ISSUE}:build:${PLAN1}:`,
@@ -4849,8 +4849,11 @@ describe("an approval of a plan whose issue was edited since (#106)", () => {
       planId: PLAN1,
       triggerCommentId: 501,
     };
-    expect(checkResume(claim, edited([approval]), planLedger, config)).toMatchObject({ action: "handback", reason: expect.stringContaining("/changes") });
+    // Never started: no build is recorded, so the sweep's reply is the one answer and the claim is only dropped.
+    expect(checkResume(claim, edited([approval]), planLedger, config)).toMatchObject({ action: "drop", reason: expect.stringContaining("/changes") });
     expect(checkResume(claim, planned([approval]), planLedger, config).action).toBe("run");
+    // The drop writes nothing, so the next sweep finds the approval unanswered and replies: one answer, not a hand-back and a reply.
+    expect(decide(sweepEvent, edited([approval]), planLedger, config)).toMatchObject({ action: "reply", triggerCommentId: 501 });
 
     // A clean stop left a cancelled build recorded against the 👍, so the sweep has nothing to fire on: the person is told here.
     const thumbClaim: Claim = { ...claim, triggerCommentId: undefined, triggerReactionId: THUMB };
