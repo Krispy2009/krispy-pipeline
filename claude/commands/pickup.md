@@ -135,7 +135,7 @@ Use this structure:
 
 | Acceptance item | Step(s) | Verified by |
 |---|---|---|
-(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or, only for an item kept on my answer in step 6, "a person at review"; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`, and for a change to a part named in its `nativeAreas`, a phone check)
+(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or, only for an item kept on my answer in step 6, "a person at review"; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`; a phone check is never a free choice here, because step 6 treats it as person-only)
 
 ### 🪜 Steps
 

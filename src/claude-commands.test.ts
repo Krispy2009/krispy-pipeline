@@ -713,6 +713,14 @@ describe("the commands in claude/", () => {
       expect(pickup).toMatch(/or, only for an item kept on my answer in step 6, "a person at review"/);
     });
 
+    it("does not offer a phone check as a free 'Verified by' choice in the mapping template", () => {
+      const start = pickup.indexOf("| Acceptance item | Step(s) | Verified by |");
+      expect(start, "the mapping template").toBeGreaterThan(-1);
+      const mapping = pickup.slice(start, pickup.indexOf("### 🪜 Steps", start));
+      expect(mapping).not.toMatch(/for a change to a part named in its `nativeAreas`, a phone check/);
+      expect(mapping).toMatch(/a phone check is never a free choice here/);
+    });
+
     it("has the issue template say an acceptance item must be something a run can show", () => {
       const template = read(".github/ISSUE_TEMPLATE/agent-task.md");
       const acceptance = template.slice(template.indexOf("## Acceptance"), template.indexOf("## Blockers"));
