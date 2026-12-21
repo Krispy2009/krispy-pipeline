@@ -5124,7 +5124,10 @@ describe("a fix that only pushed back gets one review of its replies (#113)", ()
     );
     it("a review with no verdict that counts is handed back too, never reviewed a third time", () => {
       const unrecorded = [...reviewed(1), repliedFix(), reviewRun([])];
-      expect(decide(finished(), changed(), unrecorded, config)).toMatchObject({ action: "handback", failedRunId: marker });
+      const decision = decide(finished(), changed(), unrecorded, config);
+      expect(decision).toMatchObject({ action: "handback", failedRunId: marker });
+      expect(decision.reason).toContain("left no verdict that counts");
+      expect(decision.reason).not.toContain("still asks for changes");
     });
   });
 

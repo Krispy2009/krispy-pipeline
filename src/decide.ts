@@ -1371,18 +1371,23 @@ function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKi
  * Where the review of a push-back stands (#113), for a head whose latest `fix` ended `done` and whose verdict is `changes`:
  * - `owed`: the fix posted at least one comment (a reply), no review of the head came after it, and an agent review is left;
  * - `unfinished`: a review came after the fix and none of them ended `done` (a `/retry` starts it again);
- * - `judged`: a review came after the fix and one ended `done`, and the verdict is still `changes`;
+ * - `judged`: a review came after the fix, and the latest trusted verdict (`changes`) is one that review posted;
+ * - `silent`: a review came after the fix and one ended `done`, but it left no verdict that counts, so the `changes` is the earlier one;
  * - `none`: the fix posted nothing, or no review is left. The person is told as before.
  * One review per head: once any review of the head follows the fix, `owed` is never answered again.
  */
-type RepliesReview = "owed" | "unfinished" | "judged" | "none";
+type RepliesReview = "owed" | "unfinished" | "judged" | "silent" | "none";
 
 function repliesReview(runs: readonly RunRecord[], config: DecideConfig, pr: PrState): RepliesReview {
   const fix = runs.filter((run) => run.command === "fix" && run.headSha === pr.headSha).at(-1);
   if (fix === undefined) return "none";
   const at = runs.indexOf(fix);
   const after = runs.slice(at + 1).filter((run) => run.command === "review" && run.headSha === pr.headSha);
-  if (after.length > 0) return after.some((run) => run.outcome === "done") ? "judged" : "unfinished";
+  if (after.length > 0) {
+    if (!after.some((run) => run.outcome === "done")) return "unfinished";
+    const latest = latestVerdict(pr, runs, config);
+    return latest !== undefined && after.some((run) => run.commentIds.includes(latest.reviewId)) ? "judged" : "silent";
+  }
   if (fix.commentIds.length === 0) return "none";
   return trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds ? "owed" : "none";
 }
@@ -1418,7 +1423,9 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
     reason:
       replies === "judged"
         ? "the reviewer read the fix's replies on this head and still asks for changes. Read the review and the replies, then push a commit or settle the PR yourself"
-        : "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
+        : replies === "silent"
+          ? "the reviewer read the fix's replies on this head but left no verdict that counts, so the earlier review's findings still stand. Read the review and the replies, then push a commit or settle the PR yourself"
+          : "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
     issue: state.issue,
     pr: pr.number,
     failedRunId: marker,
