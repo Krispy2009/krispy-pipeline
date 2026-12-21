@@ -39,6 +39,8 @@ This isn't part of the contract: anything the builder must do also goes in the s
 
 ## Acceptance
 
+<!-- Each item must be something a run can show: a test, a check or a file. Anything that needs a person or a device (a phone check, closing other tickets) goes in a follow-up or in Out of scope. -->
+
 - [ ] 
 - [ ] 
 

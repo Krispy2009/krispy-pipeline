@@ -11,7 +11,7 @@ Arguments: `$ARGUMENTS`
 
 The first word is `<issue>`, the issue number. Everywhere below, `<issue>` means that number. A last word of the form `answers=<id>,<id>` may follow: see "Answers to read" below.
 
-You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 7.
+You are the **builder**. This command only checks and plans. Do not create branches, edit files or write code. The only files you write are the comment you post: the blocked message in step 2, or the plan in step 8.
 
 Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and name it in your final message. Don't try another spelling, don't post a question about it, don't offer `/answer` and don't end with a `result=question` marker: a comment can't change what is allowed, and the launcher tells me what to do. This is about a command this run was actually refused. Step 5 is different: a command the *build* would be refused is still a blocking question, because nothing was refused yet and my answer can lead to a rule being added.
 
@@ -66,9 +66,36 @@ If `.krispy/allowed-tools.txt` exists in the working directory, read it with `Re
 1. List every shell command the build will run: the install, each check with the exact flags the plan gives (such as a workspace filter), code generation, removing or moving files, and any script.
 2. Compare each with the rules. `Bash(<prefix>:*)` allows any command that starts with that prefix. `Bash(<text>)` without `:*` allows exactly that text, and a `*` in it matches anything. A `deny` rule beats an `allow` rule. A command is allowed only if an `allow` rule matches it and no `deny` rule does.
 3. A bare interpreter (`node`, `python`, `sh`, `npx` and the like) can never be allowed: the launcher refuses a rule for one. Plan a package script instead and check the rule for that, or ask.
-4. Each command that no rule allows is a **blocking question**. Put it under "What I need from you" and in `### ❓ Questions`: name the command, give the exact rule to add to the project's `allowedTools`, and say the launcher must be restarted after the change, because it reads its config at start. Quote only the rule to add, never the rest of the list. Then end the plan with `<!-- krispy:result=question -->` as described in step 6. If the project's own setup may already cover a command (an install, say), offer "it is already in the project's setup, carry on" as one of the options.
+4. Each command that no rule allows is a **blocking question**. Put it under "What I need from you" and in `### ❓ Questions`: name the command, give the exact rule to add to the project's `allowedTools`, and say the launcher must be restarted after the change, because it reads its config at start. Quote only the rule to add, never the rest of the list. Then end the plan with `<!-- krispy:result=question -->` as described in step 7. If the project's own setup may already cover a command (an install, say), offer "it is already in the project's setup, carry on" as one of the options.
 
-## 6. Write the plan
+## 6. Sort the acceptance items
+
+A run can only show some things. The reviewer marks an acceptance item it can't verify as blocking, and the fixer can't do it, so a person-only item loops at review. Find each one now.
+
+Sort every `## Acceptance` item into one of two groups:
+
+- **A run can show it:** a named test, a check, a `file:line`, a file in the diff, or, if `.krispy/preview.json` exists, a screenshot of one of its `screens`.
+- **Needs a person or a device:** a check on a real phone or another device (a phone check for a part named in `nativeAreas` is one), a manual step, or an action outside the PR, such as closing or editing other tickets, changing settings or talking to someone.
+
+If every item is in the first group, go on to step 7. Each item in the second group is a **blocking question**. Put it under "What I need from you" and in `### ❓ Questions`: quote the item, say why a run can't show it, and give three options:
+
+- **Reword** it so a run can show it. Suggest the wording.
+- **Move** it to a follow-up ticket.
+- **Keep** it as written, and accept that the PR will wait for a person at review, because the reviewer marks an item it can't verify as blocking.
+
+Several items go in the same plan, one question each. Then end the plan with `<!-- krispy:result=question -->` as described in step 7.
+
+Each question must say: **edit the issue before you comment `/answer`**, because the restarted plan is written from the issue as it is then. An edit to the issue after a plan is posted stops the merge until a new plan is written and approved.
+
+You never edit the issue or open a ticket yourself: rewording the acceptance list is mine.
+
+If this run has `answers=`, read them against the issue as it is now:
+
+- An item the issue no longer has, or now words so that a run can show it, needs nothing more.
+- An item my answer says to **keep** goes in the Acceptance mapping with "a person at review" as "Verified by", and the plan names it under "Decisions touched / risks".
+- An item my answer says to reword or move, but that is unchanged in the issue, is asked again, because the plan can't edit the ticket.
+
+## 7. Write the plan
 
 Plan ID: `p<issue>-<YYYYMMDDHHmm>` (UTC).
 
@@ -108,7 +135,7 @@ Use this structure:
 
 | Acceptance item | Step(s) | Verified by |
 |---|---|---|
-(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or a manual step; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`, and for a change to a part named in its `nativeAreas`, a phone check)
+(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or, only for an item kept on my answer in step 6, "a person at review"; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`; a phone check is never a free choice here, because step 6 treats it as person-only)
 
 ### 🪜 Steps
 
@@ -135,7 +162,7 @@ The callouts are GitHub's coloured boxes: every line in one starts with `> `, wi
 
 Style: short and concrete. No filler ("This plan outlines…", "In summary…"), no repeating the same point in two sections. Prefer one specific sentence to three general ones.
 
-## 7. Post
+## 8. Post
 
 Write the plan with `Write` to `.krispy/plan-<issue>.md` in the working directory (`.krispy/` is kept out of git in every launcher clone), then run `gh issue comment <issue> --body-file .krispy/plan-<issue>.md`.
 

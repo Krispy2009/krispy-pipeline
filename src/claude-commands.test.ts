@@ -587,15 +587,17 @@ describe("the commands in claude/", () => {
     const step = (): string => {
       const start = text.indexOf("## 5. Check the commands the build will need");
       expect(start, "the compare step").toBeGreaterThan(-1);
-      return text.slice(start, text.indexOf("## 6. Write the plan"));
+      return text.slice(start, text.indexOf("## 6. Sort the acceptance items"));
     };
 
     it("sits between investigating and writing the plan, and the later steps are renumbered", () => {
-      const order = ["## 4. Investigate", "## 5. Check the commands", "## 6. Write the plan", "## 7. Post"].map((heading) => text.indexOf(heading));
+      const order = ["## 4. Investigate", "## 5. Check the commands", "## 6. Sort the acceptance items", "## 7. Write the plan", "## 8. Post"].map((heading) =>
+        text.indexOf(heading),
+      );
       expect(order.every((at) => at > -1)).toBe(true);
       expect([...order].sort((a, b) => a - b)).toEqual(order);
-      expect(text).toContain("the blocked message in step 2, or the plan in step 7.");
-      expect(step()).toContain("as described in step 6");
+      expect(text).toContain("the blocked message in step 2, or the plan in step 8.");
+      expect(step()).toContain("as described in step 7");
     });
 
     it("reads the rules file as data with Read, and says what its lines are", () => {
@@ -646,6 +648,87 @@ describe("the commands in claude/", () => {
       expect(commandsIn(step())).toEqual([]);
       expect(step()).not.toContain("gh api");
       expect(step().match(/<!-- krispy:[^>]*-->/g)).toEqual(["<!-- krispy:result=question -->"]);
+    });
+  });
+
+  describe("sorts acceptance items (#105)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    const pickup = read("claude/commands/pickup.md");
+    /** The sorting step, up to the step that writes the plan. */
+    const step = (): string => {
+      const start = pickup.indexOf("## 6. Sort the acceptance items");
+      expect(start, "the sorting step").toBeGreaterThan(-1);
+      return pickup.slice(start, pickup.indexOf("## 7. Write the plan"));
+    };
+
+    it("sits after the allowlist check and before the plan is written", () => {
+      const order = ["## 5. Check the commands", "## 6. Sort the acceptance items", "## 7. Write the plan"].map((heading) => pickup.indexOf(heading));
+      expect([...order].sort((a, b) => a - b)).toEqual(order);
+      expect(order.every((at) => at > -1)).toBe(true);
+    });
+
+    it("names both groups, and what puts an item in the person group", () => {
+      const text = step();
+      expect(text).toContain("**A run can show it:**");
+      expect(text).toContain("**Needs a person or a device:**");
+      expect(text).toMatch(/a check on a real phone or another device/);
+      expect(text).toMatch(/a manual step/);
+      expect(text).toMatch(/an action outside the PR, such as closing or editing other tickets/);
+      expect(text).toMatch(/a screenshot of one of its `screens`/);
+      expect(text).toMatch(/a phone check for a part named in `nativeAreas`/);
+    });
+
+    it("asks a blocking question for each person-only item, with the three options", () => {
+      const text = step();
+      expect(text).toMatch(/Each item in the second group is a \*\*blocking question\*\*/);
+      expect(text).toContain('"What I need from you" and in `### ❓ Questions`');
+      expect(text).toContain("- **Reword** it so a run can show it.");
+      expect(text).toContain("- **Move** it to a follow-up ticket.");
+      expect(text).toMatch(/- \*\*Keep\*\* it as written, and accept that the PR will wait for a person at review/);
+      expect(text).toContain("`<!-- krispy:result=question -->`");
+    });
+
+    it("tells the person to edit the issue before /answer, and that an edit afterwards stops the merge", () => {
+      const text = step();
+      expect(text).toMatch(/\*\*edit the issue before you comment `\/answer`\*\*/);
+      expect(text).toMatch(/the restarted plan is written from the issue as it is then/);
+      expect(text).toMatch(/An edit to the issue after a plan is posted stops the merge until a new plan is written and approved/);
+    });
+
+    it("never edits the issue itself, and reads an answer against the issue as it is now", () => {
+      const text = step();
+      expect(text).toMatch(/You never edit the issue or open a ticket yourself/);
+      expect(text).toMatch(/needs nothing more/);
+      expect(text).toMatch(/goes in the Acceptance mapping with "a person at review" as "Verified by"/);
+      expect(text).toMatch(/unchanged in the issue, is asked again/);
+    });
+
+    it("adds no command and no marker but the one pickup already uses", () => {
+      expect(commandsIn(step())).toEqual([]);
+      expect(step()).not.toContain("gh api");
+      expect(step().match(/<!-- krispy:[^>]*-->/g)).toEqual(["<!-- krispy:result=question -->"]);
+    });
+
+    it("lets a plan name a person at review as 'Verified by' only for a kept item", () => {
+      expect(pickup).toMatch(/or, only for an item kept on my answer in step 6, "a person at review"/);
+    });
+
+    it("does not offer a phone check as a free 'Verified by' choice in the mapping template", () => {
+      const start = pickup.indexOf("| Acceptance item | Step(s) | Verified by |");
+      expect(start, "the mapping template").toBeGreaterThan(-1);
+      const mapping = pickup.slice(start, pickup.indexOf("### 🪜 Steps", start));
+      expect(mapping).not.toMatch(/for a change to a part named in its `nativeAreas`, a phone check/);
+      expect(mapping).toMatch(/a phone check is never a free choice here/);
+    });
+
+    it("has the issue template say an acceptance item must be something a run can show", () => {
+      const template = read(".github/ISSUE_TEMPLATE/agent-task.md");
+      const acceptance = template.slice(template.indexOf("## Acceptance"), template.indexOf("## Blockers"));
+      expect(acceptance).toMatch(/<!-- Each item must be something a run can show: a test, a check or a file\./);
+      expect(acceptance).toMatch(/a person or a device \(a phone check, closing other tickets\) goes in a follow-up or in Out of scope/);
+      // The comment sits above the two empty items, and parseTicket strips it.
+      expect(acceptance.indexOf("<!--")).toBeLessThan(acceptance.indexOf("- [ ]"));
+      expect(parseTicket(template.replace("- [ ] \n- [ ] ", "- [ ] Widgets spin")).acceptance.map((item) => item.text)).toEqual(["Widgets spin"]);
     });
   });
 
