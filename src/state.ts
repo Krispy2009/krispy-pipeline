@@ -262,6 +262,12 @@ export interface RunRecord {
    * it never wakes the sweep again: at most one automatic plan per blocked run.
    */
   unblocked?: true;
+  /**
+   * On a `fix` the launcher started because an approved head's checks were failing (#112, ADR 0013): `checks`. It tells that
+   * fix apart from one for a `changes` verdict or for the reviewer's open threads, so each is owed separately. Absent on
+   * every other record.
+   */
+  reason?: "checks";
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */
@@ -323,6 +329,8 @@ export interface Claim {
   seenCommentId?: number;
   /** `pickup` started by the sweep because the ticket's blockers had closed (#107). */
   unblocked?: true;
+  /** `fix` for failing checks (#112). */
+  reason?: "checks";
   planId?: string;
   pr?: number;
   headSha?: string;
