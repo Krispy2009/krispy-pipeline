@@ -103,6 +103,11 @@ export interface TicketState {
   labels: string[];
   /** `bodyHash()` of the issue body as it is now, so an edit after the plan was written can be noticed (ADR 0010). */
   bodyHash: string;
+  /**
+   * The issue body as it is now (#107). Untrusted text: the sweep reads only the `#N` of its `## Blockers` section from it.
+   * Absent when the tracker didn't give it.
+   */
+  body?: string;
   /** Issue comments, oldest first. Position is the order they were posted in. */
   comments: CommentState[];
   /** The ticket's open or closed pipeline PR, if there is one. */
@@ -252,6 +257,11 @@ export interface RunRecord {
    * and after the run, so a plan written while the body changed never counts as written from it.
    */
   bodyHash?: string;
+  /**
+   * On a `pickup` the sweep started because every blocker of a blocked ticket had closed (#107). A blocked run that carries
+   * it never wakes the sweep again: at most one automatic plan per blocked run.
+   */
+  unblocked?: true;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */
@@ -311,6 +321,8 @@ export interface Claim {
   answerCommentIds?: number[];
   /** `pickup`: the newest issue comment when it was decided, so a `/stop` before it can be told from one after. */
   seenCommentId?: number;
+  /** `pickup` started by the sweep because the ticket's blockers had closed (#107). */
+  unblocked?: true;
   planId?: string;
   pr?: number;
   headSha?: string;

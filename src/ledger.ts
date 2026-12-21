@@ -66,6 +66,8 @@ const common = {
   baseSha: sha.optional(),
   failedRunId: z.string().min(1).optional(),
   bodyHash: z.string().regex(/^[0-9a-f]{12}$/).optional(),
+  // A `pickup` the sweep started because the ticket's blockers had closed (#107).
+  unblocked: z.literal(true).optional(),
   mergeCommitSha: sha.optional(),
   // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
   followUp: followUpSchema.optional(),

@@ -80,6 +80,32 @@ export function parseTicket(body: string): Ticket {
   };
 }
 
+/** The most blocker issues the sweep reads the state of for one ticket (#107). */
+export const MAX_BLOCKERS_READ = 10;
+
+/**
+ * The issues a ticket's `## Blockers` section names, for the sweep to read (#107). Stricter than `parseTicket`, because the
+ * body is untrusted and each number makes the launcher read another issue: only plain `#N` of this repo count. It returns
+ * `undefined`, so nothing is read, when the section is missing, says `None` or names nothing, when any reference is
+ * qualified with another repo (`owner/repo#N`) or is a link, when a number isn't a plain positive one, or when there are more
+ * than `cap` distinct numbers. HTML comments and fenced code are ignored, as in `parseTicket`.
+ */
+export function sameRepoBlockers(body: string, cap: number = MAX_BLOCKERS_READ): number[] | undefined {
+  const text = sections(body).get("blockers")?.trim() ?? "";
+  if (text === "" || text.toLowerCase() === "none") return undefined;
+  if (/github\.com|\/issues\/|\/pull\/|\w\/[\w.-]*#\d/i.test(text)) return undefined;
+  const found = new Set<number>();
+  for (const match of text.matchAll(/#(\d+)/g)) {
+    const before = match.index > 0 ? text.charAt(match.index - 1) : "";
+    if (/[\w/#]/.test(before)) return undefined;
+    const digits = match[1] ?? "";
+    const number = Number(digits);
+    if (digits.length > 9 || !Number.isSafeInteger(number) || number < 1) return undefined;
+    found.add(number);
+  }
+  return found.size === 0 || found.size > cap ? undefined : [...found];
+}
+
 export async function checkTicket(
   ticket: Ticket,
   isClosed: (n: number) => Promise<boolean>,

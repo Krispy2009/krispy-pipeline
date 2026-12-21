@@ -201,6 +201,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     ...(next.triggerReactionId === undefined ? {} : { triggerReactionId: next.triggerReactionId }),
     ...(next.retryCommentId === undefined ? {} : { retryCommentId: next.retryCommentId }),
     ...(next.answerCommentIds === undefined ? {} : { answerCommentIds: next.answerCommentIds }),
+    ...(next.unblocked === true && next.command === "pickup" ? { unblocked: true as const } : {}),
   };
   return { claim: next, project, state, decision };
 }
