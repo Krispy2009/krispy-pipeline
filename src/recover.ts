@@ -16,7 +16,8 @@ import type { Tracker } from "./tracker.js";
  * 2. a step that had started: the Claude process it left, if any, is stopped first, and a `cancelled` record is written;
  * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped;
  * 4. a person is told, once, when the step was cut off a second time, when its Claude process couldn't be settled, or when
- *    a build had already opened its PR;
+ *    a build had already opened its PR, or a build was cut off cleanly and the issue was edited since (a queued build of an
+ *    edited issue is dropped instead: the sweep answers that approval);
  * 5. otherwise it is kept, and handed back to the launcher to queue again.
  *
  * Every write is safe to do twice, so a launcher that dies in the middle of this finds the claim again and finishes the

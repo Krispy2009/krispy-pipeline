@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved. Amended 2026-12-16 (#81): failing checks on an approved head are told to a person once; see the amendment below.
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved. Amended 2026-12-16 (#81): failing checks on an approved head are told to a person once; see the amendment below. Amended 2026-12-21 (#106): the "issue body not edited" part of condition 6 is also checked when the plan is approved; see the amendment below.
 
 ## Context
 
@@ -53,6 +53,10 @@ Condition 3 still means what it said, and a person's open thread still stops the
 - **If the ticket can't be created or a thread can't be resolved, the PR isn't merged** and one hand-back says so. `/stop` and a removed label stop the extra fix and the ticket.
 - **New writes by the launcher:** creating an issue, replying in a review thread, and resolving a thread. These are the launcher's, never a run's. The agent deny list is unchanged: a `pickup`, `build` or `fix` run still can't resolve a thread or open an issue.
 - Rolling back to a launcher from before #85 fails on a ledger with a `followup` record, because the ledger is strict.
+
+## Amendment, 2026-12-21 (#106): condition 6 is also checked at approval
+
+Condition 6 still holds as written, and is still checked at the merge. The "issue body has not been edited since the plan" part is now also checked when a `/approve` or a 👍 would start the build, so a ticket that was edited after its plan costs one reply instead of a whole build and its reviews. If the body differs from the one the plan's `pickup` record hashed, or no hash was recorded, the launcher posts one fixed-words reply asking for `/changes` and starts no build. The reply is recorded against the approval, so it is posted once and that approval doesn't start a build later. An edit made while the build runs is still caught only at the merge.
 
 ## Amendment, 2026-12-16 (#81): condition 2 and failing checks
 

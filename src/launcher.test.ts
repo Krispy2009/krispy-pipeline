@@ -334,6 +334,49 @@ describe("launcher", () => {
       return { ...r, sources, launcher };
     }
 
+    describe("when the issue was edited since the plan (#106)", () => {
+      const EDITED = "fedcba987654";
+      it("a 👍 gets one reply, recorded against the reaction, and starts no build", async () => {
+        const r = await waiting();
+        r.tracker.states.set(7, { ...thumbed(4001), bodyHash: EDITED });
+        await r.sources[0]?.emit(reactionEvent(4001));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.comments[0]?.body).toMatch(/^💬 .*`\/changes`/);
+        expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "reply", outcome: "done", triggerReactionId: 4001 }));
+        // A repeated doorbell, and one after a restart (no dedupe memory, only the ledger), say nothing more.
+        await r.sources[0]?.emit(reactionEvent(4001));
+        const again = await restarted(r);
+        await again.sources[0]?.emit(reactionEvent(4001));
+        await settle(again.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.runner.requests).toEqual([]);
+      });
+
+      it("a /approve gets one reply, recorded against the comment, and starts no build", async () => {
+        const r = await waiting();
+        const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+        r.tracker.states.set(7, ticket({ bodyHash: EDITED, comments: [planComment, approve] }));
+        await r.sources[0]?.emit(commentEvent(5002, approve.body));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(commentEvent(5002, approve.body, "2026-12-04T11:00:00Z"));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "reply", triggerCommentId: 5002 }));
+        expect(r.ledger.runs.some((run) => run.command === "build")).toBe(false);
+      });
+
+      it("with the issue unchanged the same 👍 builds", async () => {
+        const r = await waiting();
+        await r.sources[0]?.emit(reactionEvent(4001));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+    });
+
     it("starts the build for that plan and records the reaction, not a comment", async () => {
       const r = await waiting();
       await r.sources[0]?.emit(reactionEvent(4001));
