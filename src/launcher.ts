@@ -696,7 +696,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   /**
    * The answer to a `/retry` or `/answer` that started nothing (#63): fixed words from `decide()`, posted on the issue or
    * on the PR it was typed on, then recorded against that comment so an edit to it isn't answered twice. Posted first
-   * and recorded after, as the reminder is: a failed post rejects the event, so the source delivers it again.
+   * and recorded after, as the reminder is: a failed post rejects the event, so the source delivers it again. A reply to a
+   * `/approve` or 👍 that wasn't built because the issue was edited (#106) is recorded against that approval instead, in
+   * `triggerCommentId` or `triggerReactionId`, which is what stops a repeated event from answering it again. Only a `build`
+   * record counts as an approval anywhere else, so this uses nothing up.
    */
   async function reply(project: Project, decision: Decision, state: TicketState): Promise<void> {
     const repo = project.repo.toLowerCase();
@@ -712,6 +715,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       startedAt,
       finishedAt: iso(),
       ...(decision.retryCommentId === undefined ? {} : { retryCommentId: decision.retryCommentId }),
+      ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
+      ...(decision.triggerReactionId === undefined ? {} : { triggerReactionId: decision.triggerReactionId }),
     });
   }
 

@@ -56,7 +56,10 @@ export interface Decision {
    */
   threads?: ReviewerThread[];
   followUpIssue?: number;
-  /** The command comment this decision acts on. The ledger records it so an edited copy never fires again. */
+  /**
+   * The command comment this decision acts on. The ledger records it so an edited copy never fires again. A `reply` to a
+   * `/approve` that wasn't built because the issue was edited (#106) carries it too.
+   */
   triggerCommentId?: number;
   /**
    * A `/retry` or `/answer` comment (#63): the one a restarted step, or a `reply`, answers. The ledger records it so an
@@ -66,7 +69,10 @@ export interface Decision {
   retryCommentId?: number;
   /** A restarted step: the `/answer` comments it is to read, oldest first. IDs only; the text never leaves GitHub. */
   answerCommentIds?: number[];
-  /** `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. */
+  /**
+   * `build` approved by a 👍: the reaction. The ledger records it so the same reaction never starts a second build. A
+   * `reply` to a 👍 that wasn't built because the issue was edited (#106) carries it too.
+   */
   triggerReactionId?: number;
   /**
    * A `handback` about a run that failed, timed out, or asked a question that wasn't posted (#54, #62): the
@@ -568,6 +574,8 @@ function restartBuild(
     return say(`plan ${plan.id} has no approval that still stands, so it isn't built. Comment /approve on it, or give it a 👍`);
   }
   const decision = approveLatestPlan(plan, state, runs, config, approval);
+  // An edited issue (#106): the reply is recorded against this `/retry`, not the original approval, so a repeat isn't answered twice.
+  if (decision.action === "reply") return say(decision.reason);
   if (decision.action !== "build") return decision;
   return { ...decision, reason: `${by} restarts the build of plan ${plan.id}`, ...base };
 }
@@ -872,6 +880,21 @@ function approveLatestPlan(
   if (state.pr?.open) return ignore("a PR is already open for this ticket");
   if (runs.some((run) => run.command === "build" && run.planId === plan.id && run.outcome === "done")) {
     return ignore(`plan ${plan.id} was already built`);
+  }
+  // The merge gate refuses a PR whose issue was edited after the plan (ADR 0010 condition 6), so say so now, before a whole
+  // build and its reviews are spent on it (#106). Fixed words: nothing from the issue is copied. The reply carries the
+  // approval, so the ledger records it and the same comment or 👍 is never answered twice.
+  const body = planBodyProblem(plan.id, state, runs);
+  if (body !== undefined) {
+    const recorded = body === NO_BODY_HASH;
+    return {
+      action: "reply",
+      reason: recorded
+        ? `the issue text plan ${plan.id} was written from wasn't recorded, so it isn't built. Comment \`/changes\` to get a new plan`
+        : `the issue was edited after plan ${plan.id} was written, so it isn't built. Comment \`/changes\` and say what changed to get a new plan`,
+      issue: state.issue,
+      ...trigger,
+    };
   }
   return { action: "build", reason: `plan ${plan.id} was approved`, issue: state.issue, planId: plan.id, ...trigger };
 }
@@ -2042,8 +2065,19 @@ function planProblem(state: TicketState, runs: readonly RunRecord[], config: Dec
       return "the approval the build ran on is gone or isn't a person's /approve";
     }
   }
-  const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === plan.id).at(-1);
-  if (pickup?.bodyHash === undefined) return "the issue body the plan was written from wasn't recorded";
+  return planBodyProblem(plan.id, state, runs);
+}
+
+/**
+ * The part of condition 6 about the issue body, as the reason it fails, or `undefined` when it holds (#106): the `pickup`
+ * run that wrote plan `planId` recorded the body's hash, and the body is still that one. Shared by the merge gate and by
+ * `approveLatestPlan()`, so an edit is found when the plan is approved and not only after the whole build.
+ */
+function planBodyProblem(planId: string, state: TicketState, runs: readonly RunRecord[]): string | undefined {
+  const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === planId).at(-1);
+  if (pickup?.bodyHash === undefined) return NO_BODY_HASH;
   if (pickup.bodyHash !== state.bodyHash) return "the issue body was edited after the plan was written";
   return undefined;
 }
+
+const NO_BODY_HASH = "the issue body the plan was written from wasn't recorded";
