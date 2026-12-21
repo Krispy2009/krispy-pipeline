@@ -3,6 +3,7 @@ import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
 import { lastMarker, parseMarkers } from "./markers.js";
 import { isSafeBranchName } from "./runner.js";
+import { sameRepoBlockers } from "./ticket.js";
 import {
   FAILURE_CODES,
   type Claim,
@@ -89,6 +90,11 @@ export interface Decision {
    * it. Absent when nothing on the ticket carries a time, and on every decision a real event makes.
    */
   idleMs?: number;
+  /**
+   * `pickup` the sweep started because every blocker of a blocked ticket had closed (#107). The launcher records it on the
+   * claim and the run, so a plan that ends blocked again doesn't wake the sweep a second time.
+   */
+  unblocked?: true;
 }
 
 /**
@@ -108,6 +114,11 @@ export interface Sweep {
    * read (or isn't asked for: a ticket with a PR doesn't need it), and then the sweep starts no plan from the label.
    */
   label?: { name: string; actorId: number; at: string };
+  /**
+   * Whether each blocker named by `blockersToRead()` is still open (#107), as the tracker read it. Absent when none was
+   * asked for or one couldn't be read, and then the sweep starts no plan from a blocked run.
+   */
+  blockers?: Readonly<Record<number, boolean>>;
 }
 
 /** A run ended. Not a source event: the main loop feeds it in so a finished review can lead to `fix` or `merge`. */
@@ -1655,6 +1666,10 @@ function owedStep(event: Sweep, state: TicketState, runs: readonly RunRecord[], 
   }
   const labelled = sweepLabel(event, state, runs, config);
   if (labelled !== undefined) return labelled;
+  if (stuck !== undefined) {
+    const unblocked = sweepUnblocked(event, state, runs, config, stuck);
+    if (unblocked !== undefined) return unblocked;
+  }
   return sweepPr(event, state, runs, config, stuck);
 }
 
@@ -1799,6 +1814,56 @@ function sweepLabel(event: Sweep, state: TicketState, runs: readonly RunRecord[]
   if (stoppedAfter(state, runs, config, at)) return undefined;
   const decision = pickupOrHandback(state, runs, config, undefined);
   return decision.action === "ignore" ? undefined : decision;
+}
+
+/**
+ * The blockers of a ticket whose latest step is a plan run that stopped because of them (#107): a `pickup` that ended
+ * `question`, was not itself started by the sweep for closed blockers, and posted a comment whose last marker is
+ * `result=blocked` (the same test `onQuestion` makes), for an issue whose `## Blockers` names only plain `#N` of this repo,
+ * few enough to read. `undefined` for anything else.
+ */
+function blockedOn(state: TicketState, stuck: RunRecord | undefined): number[] | undefined {
+  if (stuck?.command !== "pickup" || stuck.outcome !== "question" || stuck.unblocked === true || state.body === undefined) return undefined;
+  const posted = new Set(stuck.commentIds);
+  const blocked = state.comments.some((comment) => {
+    if (!posted.has(comment.id)) return false;
+    const last = parseMarkers(comment.body).at(-1);
+    return last?.kind === "result" && last.value === "blocked";
+  });
+  return blocked ? sameRepoBlockers(state.body) : undefined;
+}
+
+/**
+ * The blockers whose state the sweep is to read for this ticket (#107), or `undefined` when it needs none. The launcher
+ * calls it first, so it asks the tracker only for a ticket the sweep could start a plan on. Every other guard is `decide()`'s.
+ */
+export function blockersToRead(repo: string, state: TicketState, history: History, config: DecideConfig): number[] | undefined {
+  if (!state.open || state.pr?.open === true) return undefined;
+  const wanted = config.triggerLabel.toLowerCase();
+  if (!state.labels.some((label) => label.toLowerCase() === wanted)) return undefined;
+  const runs = history.filter((run) => run.repo === repo && run.issue === state.issue);
+  const latest = runs.filter((run) => RESTARTABLE.has(run.command)).at(-1);
+  return latest !== undefined && latest.outcome !== "done" ? blockedOn(state, latest) : undefined;
+}
+
+/**
+ * A plan run that stopped on blockers that have all closed since (#107): the one place the sweep starts a step again after
+ * one that didn't end `done`. Everything a first plan needs holds again: the label was added by an allowlisted numeric ID
+ * the tracker could read, no `/stop` came after the blocked run was decided, no PR is open and the plan rounds aren't used
+ * up (`pickupOrHandback`). The blocker numbers come from the issue body, so they only choose what to read: a number the
+ * tracker didn't report, or one that is still open, starts nothing. The plan it starts is marked `unblocked`, so if it is
+ * blocked again the ticket waits for a person.
+ */
+function sweepUnblocked(event: Sweep, state: TicketState, runs: readonly RunRecord[], config: DecideConfig, stuck: RunRecord): Decision | undefined {
+  const blockers = blockedOn(state, stuck);
+  if (blockers === undefined || event.blockers === undefined) return undefined;
+  if (!blockers.every((number) => event.blockers?.[number] === false)) return undefined;
+  const label = event.label;
+  if (label === undefined || !isAllowlisted(config, label.actorId) || state.pr?.open) return undefined;
+  if (haltReason(state, runs, config, pickupStopPosition(stuck, state, runs)) !== undefined) return undefined;
+  const decision = pickupOrHandback(state, runs, config, undefined);
+  if (decision.action !== "pickup") return decision.action === "ignore" ? undefined : decision;
+  return { ...decision, reason: "every blocker of the ticket is closed", unblocked: true };
 }
 
 /**

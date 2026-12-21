@@ -88,6 +88,18 @@ export class FakeTracker implements Tracker {
     if (found instanceof Error) throw found;
     return found;
   }
+  /** Whether each issue is open, as `issueOpen` answers (#107). No entry throws, like a read that failed; an Error is thrown. */
+  readonly issuesOpen = new Map<number, boolean | Error>();
+  /** The issues `issueOpen` was asked about, in order. */
+  readonly openAsked: number[] = [];
+  async issueOpen(_repo: string, issue: number): Promise<boolean> {
+    this.trace.push("issueOpen");
+    this.openAsked.push(issue);
+    const found = this.issuesOpen.get(issue);
+    if (found === undefined) throw new Error(`no state for issue ${issue}`);
+    if (found instanceof Error) throw found;
+    return found;
+  }
   async comment(_repo: string, number: number, body: string): Promise<number> {
     this.writes.push("comment");
     this.comments.push({ number, body });

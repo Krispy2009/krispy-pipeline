@@ -69,6 +69,7 @@ const common = {
   retryCommentId: id.optional(),
   answerCommentIds: z.array(id).optional(),
   seenCommentId: id.optional(),
+  unblocked: z.literal(true).optional(),
   planId: z.string().min(1).optional(),
   pr: id.optional(),
   headSha: sha.optional(),

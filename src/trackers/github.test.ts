@@ -25,6 +25,20 @@ const headEvent = (pr: number, sha = SHA_A): LauncherEvent => ({
   authorId: HUMAN,
 });
 
+describe("GitHubTracker.issueOpen (#107)", () => {
+  it("says whether an issue is open", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issues.push({ ...(ghIssue(8, "done") as object), state: "closed" });
+    expect(await tracker.issueOpen(REPO, 7)).toBe(true);
+    expect(await tracker.issueOpen(REPO, 8)).toBe(false);
+  });
+
+  it("throws for an issue that can't be read, so it is never taken for closed", async () => {
+    const { tracker } = setup();
+    await expect(tracker.issueOpen(REPO, 99)).rejects.toThrow();
+  });
+});
+
 describe("GitHubTracker.read", () => {
   it("reads the issue, its comments by numeric author ID, oldest first", async () => {
     const { github, tracker } = setup();
@@ -36,12 +50,19 @@ describe("GitHubTracker.read", () => {
       issue: 7,
       open: true,
       bodyHash: bodyHash("Add widgets"),
+      body: "Add widgets",
       labels: ["agent:build"],
       comments: [
         { id: 10, authorId: HUMAN, body: "/approve", createdAt: AT },
         { id: 11, authorId: 2002, body: "later", createdAt: AT },
       ],
     });
+  });
+
+  it("carries the issue body as text, an empty one when there is none (#107)", async () => {
+    const { github, tracker } = setup();
+    github.repo(REPO).issues.push({ ...(ghIssue(8, "x") as object), body: null });
+    expect((await tracker.read(REPO, 8)).body).toBe("");
   });
 
   it("takes authorship from the numeric ID, never from the login", async () => {

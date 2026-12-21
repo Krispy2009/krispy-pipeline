@@ -30,6 +30,12 @@ export interface Tracker {
    * older entry in its place: a label whose author isn't known starts nothing.
    */
   labelledBy(repo: string, issue: number, label: string): Promise<LabelledBy | undefined>;
+  /**
+   * Whether issue `issue` of the same repo is open (#107), read-only: what the sweep asks about each blocker a ticket names.
+   * A number that is a PR is answered the same way, and one that doesn't exist throws. Throws when it couldn't be read, so a
+   * blocker whose state isn't known is never taken for closed.
+   */
+  issueOpen(repo: string, issue: number): Promise<boolean>;
   /** Posts a comment on an issue or PR and returns its ID. */
   comment(repo: string, number: number, body: string): Promise<number>;
   addLabel(repo: string, number: number, label: string): Promise<void>;
