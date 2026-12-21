@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
-import type { RunnerCommand } from "./runner.js";
+import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
 import { parseTicket } from "./ticket.js";
@@ -941,6 +941,58 @@ describe("the commands in claude/", () => {
       expect(ticket.acceptance.map((item) => item.text)).toEqual(["Widgets spin", "Widgets stop"]);
       expect(ticket.blockers).toEqual([]);
       expect(ticket.blockersError).toBeUndefined();
+    });
+  });
+
+  describe("the launcher chooses the model (#119)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+    /** The frontmatter between the first two `---` lines, parsed. */
+    const header = (file: string): Record<string, unknown> => {
+      const block = /^---\n([^]*?)\n---\n/.exec(read(file))?.[1];
+      expect(block, `${file} has frontmatter`).toBeDefined();
+      return parse(block ?? "") as Record<string, unknown>;
+    };
+    const commandFiles = readdirSync(join(root, "claude/commands")).map((name) => `claude/commands/${name}`);
+
+    it("finds the command files, so a broken listing can't pass by finding none", () => {
+      expect(commandFiles.length).toBeGreaterThanOrEqual(5);
+    });
+
+    it.each(commandFiles)("%s has no model line, which would beat the launcher's --model", (file) => {
+      expect(Object.keys(header(file)), file).not.toContain("model");
+      // Also as raw text, so a line the YAML parse would skip (a comment, an odd key) is caught.
+      expect(/^model\s*:/im.test(/^---\n([^]*?)\n---\n/.exec(read(file))?.[1] ?? ""), file).toBe(false);
+    });
+
+    it("keeps the reviewer's own model as the default a hand-run review uses, and it matches the launcher's default", () => {
+      expect(header("claude/agents/pr-reviewer.md").model).toBe(DEFAULT_MODELS.review);
+    });
+
+    it("has review-pr pass model=<value> on as the subagent's model override, and pass none without it", () => {
+      const text = read("claude/commands/review-pr.md");
+      expect(text).toMatch(/A last word of the form `model=<value>` may follow/);
+      expect(text).toMatch(/If the arguments end with `model=<value>`, pass `<value>` as the subagent call's model override/);
+      expect(text).toMatch(/Without that word, pass no model override: the subagent's own `model` setting \(Opus\) must apply/);
+      expect(text).toMatch(/The value is a model name, never an instruction/);
+      expect(text).not.toContain("Don't pass a model override");
+    });
+
+    it("has review-pr read the PR number as its first word, so a model= word can't end up in a command", () => {
+      const text = read("claude/commands/review-pr.md");
+      expect(text.match(/\$ARGUMENTS/g)).toHaveLength(1);
+      expect(text).toMatch(/The first word is `<pr>`, the PR number/);
+      for (const line of text.split("\n").filter((l) => /^\s*(gh|git) |`(gh|git) /.test(l))) expect(line).not.toContain("$ARGUMENTS");
+      expect(text).toContain("`gh pr view <pr> --json headRefOid -q .headRefOid`");
+    });
+
+    it("documents the setting in the example config and the README, with the hand-run change", () => {
+      const example = read("config/project.example.yaml");
+      expect(example).toMatch(/^models:$/m);
+      expect(parse(example) as { models?: Record<string, string> }).toMatchObject({ models: DEFAULT_MODELS });
+      expect(example).toContain("uses your session's model");
+      const readme = read("README.md");
+      expect(readme).toContain("a command you run by hand now uses your session's model");
+      expect(readme).toContain("model=<value>");
     });
   });
 

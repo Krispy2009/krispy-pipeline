@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { MODEL_PATTERN } from "./models.js";
 import { stateDir } from "./sources/cursor.js";
 import { FAILURE_CODES, type RunRecord } from "./state.js";
 import { writeStateFile } from "./state-file.js";
@@ -76,6 +77,8 @@ const common = {
   costUsd: z.number().finite().nonnegative().optional(),
   numTurns: z.number().int().nonnegative().optional(),
   tokens: tokensSchema.optional(),
+  // The model the step ran on (#119), a name from the same pattern the project config uses.
+  model: z.string().regex(MODEL_PATTERN).optional(),
   startedAt: z.iso.datetime().optional(),
   finishedAt: z.iso.datetime().optional(),
 };

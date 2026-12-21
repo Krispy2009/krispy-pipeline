@@ -1,7 +1,6 @@
 ---
 description: Address unresolved review threads and unthreaded verdict findings on a PR, push fixes, reply to each, and ask before deferring any or when a blocker can be neither fixed nor argued
 argument-hint: <pr-number>
-model: sonnet
 ---
 
 # Fix review on PR #<pr>

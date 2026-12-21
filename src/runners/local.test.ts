@@ -17,6 +17,7 @@ import {
   LocalRunner,
   REVIEW_ONLY_TOOLS,
   RunnerConfigError,
+  SYNC_MERGE_RULE,
   validateAllowedTools,
   type LocalRunnerOptions,
 } from "./local.js";
@@ -279,6 +280,92 @@ describe("LocalRunner", () => {
     const outcome = await runner().run(make(), never);
     expect(outcome.outcome).toBe("done");
     expect(seen().argv[1]).toBe(prompt);
+  });
+
+  describe("the model each step is started on (#119)", () => {
+    const withSync = [...ALLOWED, SYNC_MERGE_RULE];
+    const sync = (models?: object): RunRequest => ({
+      ...fix(),
+      command: "sync",
+      project: project({ allowedTools: withSync, ...(models === undefined ? {} : { models }) }),
+    });
+    const text = (command: string): string => (command === "pickup" ? planText : command === "build" ? "PR opened.\n<!-- krispy:result=pr pr=32 -->" : "Done.");
+    const make = (command: "pickup" | "build" | "fix" | "sync", models?: object): RunRequest => {
+      if (command === "sync") return sync(models);
+      const base = { pickup, build, fix }[command];
+      return base({ project: project(models === undefined ? {} : { models }) });
+    };
+    /** The value after `--model`, which must appear exactly once. */
+    const modelArg = (argv: string[]): string | undefined => {
+      expect(argv.filter((arg) => arg === "--model")).toHaveLength(1);
+      return argv[argv.indexOf("--model") + 1];
+    };
+
+    it.each([
+      ["pickup", "opus"],
+      ["build", "sonnet"],
+      ["fix", "sonnet"],
+      ["sync", "sonnet"],
+    ] as const)("starts a %s on the default, %s, when the project names none", async (command, expected) => {
+      scenario({ events: [init, result(text(command))] });
+      const outcome = await runner().run(make(command), never);
+      expect(modelArg(seen().argv)).toBe(expected);
+      expect(outcome.model).toBe(expected);
+    });
+
+    it.each(["pickup", "build", "fix", "sync"] as const)("starts a %s on the project's own model", async (command) => {
+      scenario({ events: [init, result(text(command))] });
+      const outcome = await runner().run(make(command, { [command]: "claude-opus-5-5" }), never);
+      expect(modelArg(seen().argv)).toBe("claude-opus-5-5");
+      expect(outcome.model).toBe("claude-opus-5-5");
+    });
+
+    it("uses each step's own key: naming one step changes no other", async () => {
+      scenario({ events: [init, result(text("build"))] });
+      await runner().run(make("build", { pickup: "haiku", fix: "haiku", sync: "haiku", review: "haiku" }), never);
+      expect(modelArg(seen().argv)).toBe("sonnet");
+    });
+
+    it("keeps --model on a build that continues its pickup's session, on its own model", async () => {
+      scenario({ events: [init, result(text("build"))] });
+      await runner().run(build({ project: project({ models: { build: "opus" } }), resumeSessionId: "11111111-2222-3333-4444-555555555555" }), never);
+      const { argv } = seen();
+      expect(modelArg(argv)).toBe("opus");
+      expect(argv).toContain("--resume");
+    });
+
+    it("starts a review's own run on the relay model, and puts nothing about a model in the prompt when the project sets none", async () => {
+      scenario({ events: [init, result(`Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`)] });
+      const outcome = await runner().run(review(), never);
+      const { argv } = seen();
+      expect(modelArg(argv)).toBe("sonnet");
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32");
+      // The reviewer helper runs on its own default, opus, and that is what the run record says.
+      expect(outcome.model).toBe("opus");
+    });
+
+    it("puts model=<value> in a review's prompt only when the project sets models.review, and still starts the outer run on the relay model", async () => {
+      scenario({ events: [init, result(`Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`)] });
+      const outcome = await runner().run(review({ project: project({ models: { review: "sonnet" } }) }), never);
+      const { argv } = seen();
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32 model=sonnet");
+      expect(modelArg(argv)).toBe("sonnet");
+      expect(outcome.model).toBe("sonnet");
+      await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
+      scenario({ events: [init, result(`Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`)] });
+      await runner().run(review({ project: project({ models: { build: "opus" } }) }), never);
+      expect(seen().argv[seen().argv.indexOf("-p") + 1]).toBe("/review-pr 32");
+    });
+
+    it("never puts model= in the prompt of any other step", async () => {
+      for (const command of ["pickup", "build"] as const) {
+        scenario({ events: [init, result(text(command))] });
+        await runner().run(make(command, { review: "haiku" }), never);
+        const { argv } = seen();
+        expect(argv[argv.indexOf("-p") + 1]).not.toContain("model=");
+        await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
+      }
+    });
   });
 
   it("works a fix on the PR's head branch itself, tracking it on origin", async () => {
@@ -976,6 +1063,7 @@ describe("LocalRunner", () => {
       "--verbose",
       "--permission-mode",
       "--permission-prompts",
+      "--model",
       "--resume",
       "--disallowedTools",
       "--allowedTools",
@@ -990,6 +1078,7 @@ describe("LocalRunner", () => {
       expect(argv[argv.indexOf("--output-format") + 1]).toBe("stream-json");
       expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("dontAsk");
       expect(argv[argv.indexOf("--permission-prompts") + 1]).toBe("none");
+      expect(argv[argv.indexOf("--model") + 1]).toBe("sonnet");
     });
 
     it("puts the prompt right after -p, before any list that takes many values", async () => {

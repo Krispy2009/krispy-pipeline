@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
+import { MODEL_PATTERN } from "./models.js";
 import { previewSchema } from "./preview/schema.js";
 
 const DEFAULT_CONFIG_DIR = "~/.config/krispy-pipeline/projects";
@@ -30,6 +31,20 @@ const repoSchema = z.string().regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/, "must 
 
 /** A numeric GitHub user or App ID. Logins are never accepted (ADR 0003). */
 const numericIdSchema = z.number().int().positive();
+
+const modelSchema = z.string().regex(MODEL_PATTERN, "must be a model alias or ID: letters, digits, '.', '-', '[' and ']'");
+
+/**
+ * The model each runner command starts on (#119). Every key is optional: an unset one takes the default in `runner.ts`,
+ * and an unset `review` adds nothing to the review prompt. Strict, so a misspelled key is an error, not a silent default.
+ */
+const modelsSchema = z.strictObject({
+  pickup: modelSchema.optional(),
+  build: modelSchema.optional(),
+  review: modelSchema.optional(),
+  fix: modelSchema.optional(),
+  sync: modelSchema.optional(),
+});
 
 export const projectSchema = z.strictObject({
   id: idSchema,
@@ -61,6 +76,8 @@ export const projectSchema = z.strictObject({
    */
   mergeMethod: z.enum(["merge", "squash", "rebase"]).default("merge"),
   limits: limitsSchema.prefault({}),
+  /** The model for each step (#119). Absent, or a key left out, means the default for that step. */
+  models: modelsSchema.optional(),
   /** Opt-in phone-app previews (#96). Absent means the project runs exactly as before. */
   preview: previewSchema.optional(),
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {

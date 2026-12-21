@@ -42,6 +42,8 @@ Then, in any repo with `gh` authenticated:
 | `/fix-review <pr>` | Works the unresolved threads, pushes, replies |
 | `/sync-pr <pr>` | Merges the default branch into a conflicting PR, resolves the conflict, pushes, says what it did (the launcher runs it; see "A PR that conflicts") |
 
+A command you run by hand uses your session's model: the command files don't name one (#119). The launcher chooses the model per step from the project's `models` (see "Run the launcher").
+
 Copy `.github/ISSUE_TEMPLATE/agent-task.md` into a repo to give its issues the contract shape.
 
 Every ticket, plan, PR description and review opens with **👀 Read this first**: what is being built and why, in plain words, for the person who approves it. The detail the agents work from sits below it and is the part that counts ([ADR 0004](docs/decisions/0004-ticket-is-the-contract.md)).
@@ -51,6 +53,8 @@ Every ticket, plan, PR description and review opens with **👀 Read this first*
 The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.
 
 The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head, and `/fix-review` works a `changes` verdict (at most 5 reviews) → the launcher merges an approved, green PR, after one extra fix and a follow-up ticket for any reviewer findings still open (see "Review threads"), or after one fix of its failing checks (see "Failing checks on an approved head"). `Closes #N` in the PR closes the issue.
+
+**Models.** A project's `models` setting names the model for each step (`pickup`, `build`, `review`, `fix`, `sync`); a step left out uses its default (`pickup` and `review` on `opus`, the others on `sonnet`). The launcher starts each run with `--model`, and the run record in `runs.json` keeps the model. `review` is the reviewer helper's model, which `--model` doesn't reach, so the launcher adds `model=<value>` to the review prompt when `models.review` is set, and `/review-pr` passes it as the helper's model override; use a short name there (`opus`, `sonnet`). The command files name no model, so **a command you run by hand now uses your session's model**; `/review-pr` still runs the reviewer on Opus unless it is given a `model=` word.
 
 **Set up once**
 
