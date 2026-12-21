@@ -4598,6 +4598,14 @@ describe("the last silent dead ends (#81)", () => {
         expect(decide(event, used, history, config).action, event.type).toBe("handback");
       }
     });
+    it("an issue edited after the plan → no fix, since the merge gate would hand the PR back afterwards", () => {
+      const edited = failing({}, { bodyHash: "fedcba987654" });
+      for (const [, event] of events) {
+        const decision = decide(event, edited, reviewed(1), config);
+        expect(decision.action, event.type).not.toBe("fix");
+        expect(decision, event.type).not.toMatchObject({ failedRunId: mark.checks() });
+      }
+    });
     it("the last review but one still leaves a review to check the fix", () => {
       const two = withPr([review(1, "changes", SHA_A), review(2, "approve", SHA_B)], { checks: "failing", headSha: SHA_B });
       const history = [...builtLedger, reviewRun([1], SHA_A), reviewRun([2], SHA_B)];

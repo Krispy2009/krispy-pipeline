@@ -1424,6 +1424,9 @@ function failingChecks(state: TicketState, runs: readonly RunRecord[], config: D
   const latest = checksFixesOf(runs, pr.headSha).at(-1);
   if (latest === undefined) {
     if (trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
+      // Another lasting merge condition fails (the plan, the issue edited since): a fix would spend a review for a PR that
+      // can't merge anyway, and a resume or /retry would drop it. The gate's own hand-back says what stops the merge.
+      if (!checksFixAllowed(state, runs, config, pr)) return undefined;
       return {
         action: "fix",
         reason: "the PR is approved, but its checks are failing",
