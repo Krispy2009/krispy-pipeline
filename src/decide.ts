@@ -1422,11 +1422,9 @@ function failingChecks(state: TicketState, runs: readonly RunRecord[], config: D
   if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
   // A `cancelled` one is a stop of the launcher or a usage-limit pause: its claim carries on by itself, so it doesn't count.
   const latest = checksFixesOf(runs, pr.headSha).at(-1);
+  let reason: string;
   if (latest === undefined) {
-    if (trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
-      // Another lasting merge condition fails (the plan, the issue edited since): a fix would spend a review for a PR that
-      // can't merge anyway, and a resume or /retry would drop it. The gate's own hand-back says what stops the merge.
-      if (!checksFixAllowed(state, runs, config, pr)) return undefined;
+    if (checksFixAllowed(state, runs, config, pr)) {
       return {
         action: "fix",
         reason: "the PR is approved, but its checks are failing",
@@ -1436,15 +1434,24 @@ function failingChecks(state: TicketState, runs: readonly RunRecord[], config: D
         fixReason: "checks",
       };
     }
+    // No fix: either no review is left to check one, or another lasting merge condition fails (the plan, the issue edited
+    // since), where a fix would spend a review for a PR that can't merge anyway and a resume or /retry would drop it. The
+    // full gate stops at the checks and only waits, so the person is told here, once per head, with both problems named.
+    const spent = trustedVerdicts(pr, runs, config).length >= config.limits.maxPrRounds;
+    const lasting = mergeGate(state, runs, config, { threads: false, lastingOnly: true });
+    reason =
+      spent || lasting.ok
+      ? "the PR is approved, but its checks are failing, and no agent review is left to check a fix, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix"
+      : `the PR is approved, but its checks are failing, and it also can't merge because ${lasting.reason}, so no fix was tried. Settle that, and look at why the checks fail, then re-run them or push a fix`;
   } else if (latest.outcome !== "done") {
     return ignore("the fix of this head's failing checks didn't finish; it waits for a /retry, an /answer or a new push");
+  } else {
+    reason =
+      "the PR is approved, but its checks are failing, and the fix run for them pushed nothing, so it can't merge until they pass. Its comment on the PR may say why the failure isn't this PR's. Look at why they fail, then re-run them or push a fix; a push gets a fresh review";
   }
   return {
     action: "handback",
-    reason:
-      latest === undefined
-        ? "the PR is approved, but its checks are failing, and no agent review is left to check a fix, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix"
-        : "the PR is approved, but its checks are failing, and the fix run for them pushed nothing, so it can't merge until they pass. Its comment on the PR may say why the failure isn't this PR's. Look at why they fail, then re-run them or push a fix; a push gets a fresh review",
+    reason,
     issue: state.issue,
     pr: pr.number,
     failedRunId: marker,

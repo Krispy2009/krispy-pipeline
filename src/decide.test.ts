@@ -4598,12 +4598,15 @@ describe("the last silent dead ends (#81)", () => {
         expect(decide(event, used, history, config).action, event.type).toBe("handback");
       }
     });
-    it("an issue edited after the plan → no fix, since the merge gate would hand the PR back afterwards", () => {
+    it("an issue edited after the plan → no fix, and the hand-back names both problems, once per head", () => {
       const edited = failing({}, { bodyHash: "fedcba987654" });
       for (const [, event] of events) {
-        const decision = decide(event, edited, reviewed(1), config);
-        expect(decision.action, event.type).not.toBe("fix");
-        expect(decision, event.type).not.toMatchObject({ failedRunId: mark.checks() });
+        expect(decide(event, edited, reviewed(1), config), event.type).toMatchObject({
+          action: "handback",
+          failedRunId: mark.checks(),
+          reason: expect.stringContaining("edited after the plan"),
+        });
+        expect(decide(event, edited, [...reviewed(1), told(mark.checks())], config).action, event.type).toBe("ignore");
       }
     });
     it("the last review but one still leaves a review to check the fix", () => {
