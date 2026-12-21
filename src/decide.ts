@@ -723,6 +723,9 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
       const approval = standingApproval(plan, state, runs, config);
       if (approval === undefined) return drop(`plan ${plan.id} has no approval that still stands`);
       const next = approveLatestPlan(plan, state, runs, config, approval);
+      // An edited issue is told to a person, not dropped (#106): after a clean stop the ledger holds a cancelled build for this
+      // approval, so neither the event path nor the sweep would ever answer it, and no PR is opened for the merge gate to refuse.
+      if (next.action === "reply") return { action: "handback", reason: next.reason };
       if (next.action !== "build") return drop(next.reason);
       return { action: "run", answerCommentIds, ...approval };
     }
