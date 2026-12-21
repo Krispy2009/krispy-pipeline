@@ -1,6 +1,7 @@
 import { nearMiss, parseCommand, type CommandName } from "./commands.js";
 import type { Project } from "./config.js";
 import type { LauncherEvent } from "./events.js";
+import { handbackFields, handedBack, runHandbackFields } from "./handback.js";
 import { lastMarker, parseMarkers } from "./markers.js";
 import { isSafeBranchName } from "./runner.js";
 import { sameRepoBlockers } from "./ticket.js";
@@ -9,6 +10,7 @@ import {
   type Claim,
   type FailureCode,
   type FollowUpRecord,
+  type HandbackSubject,
   type History,
   type PrState,
   type ReviewerThread,
@@ -80,6 +82,8 @@ export interface Decision {
    * `run-finished` event it answers. The ledger records it so the comment is posted once.
    */
   failedRunId?: string;
+  /** Every `handback` (#122): what it is about, and the PR, head and base where that applies. The ledger records it. */
+  handback?: HandbackSubject;
   /**
    * `handback` about a failed run (#74): the whole comment, in fixed words, when one line isn't enough. `reason` stays the
    * one sentence for the log. Without it the comment is `reason` in the usual hand-back wrapper.
@@ -285,13 +289,14 @@ function pickupOrHandback(
   const max = config.limits.maxPlanRounds;
   if (rounds >= max) {
     // Once per ticket: a relabel or a new `/changes` comment shouldn't post the same handback again.
-    if (runs.some((run) => run.command === "handback" && run.headSha === undefined && run.failedRunId === undefined)) {
+    if (handedBack(runs, { kind: "plan-rounds" })) {
       return ignore("the ticket was already handed back after the plan rounds ran out");
     }
     return {
       action: "handback",
       reason: `${rounds} plan rounds are used (limit ${max}); the ticket goes back to the human`,
       issue: state.issue,
+      ...handbackFields({ kind: "plan-rounds" }),
       ...(triggerCommentId === undefined ? {} : { triggerCommentId }),
     };
   }
@@ -964,7 +969,7 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
   if (rounds >= max) {
     // Once per ticket: a push after the hand-over shouldn't post the same handback again. Only this hand-back counts (#81):
     // one about a thread or the checks must not stand in for it.
-    if (runs.some((run) => handbackKind(runs, run) === "cap")) {
+    if (handedBack(runs, { kind: "reviews-used" })) {
       return ignore("the PR was already handed back after the agent reviews ran out");
     }
     return {
@@ -973,7 +978,7 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
       issue: state.issue,
       pr: pr.number,
       sha: pr.headSha,
-      failedRunId: REVIEWS_USED,
+      ...handbackFields({ kind: "reviews-used", pr: pr.number, headSha: pr.headSha }),
     };
   }
   return { action: "review", reason: "the PR head changed", issue: state.issue, pr: pr.number, sha: pr.headSha };
@@ -1238,13 +1243,13 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   const hint = restartHint(event.command);
   const step = STEP_NAME[event.command];
   if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
-  if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
+  if (handedBack(runs, { kind: "failed-run", runId: event.id })) {
     return ignore("this failed run was already handed back");
   }
   const onPr = (event.command === "review" || event.command === "fix" || event.command === "sync") && state.pr?.open === true;
   const where = {
     issue: state.issue,
-    failedRunId: event.id,
+    ...runHandbackFields({ kind: "failed-run", ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}) }, event.id),
     ...(onPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
   };
   if (event.outcome === "timeout") {
@@ -1295,14 +1300,14 @@ function onQuestion(event: RunFinished, state: TicketState, runs: readonly RunRe
     return last?.kind === "result" && (last.value === "question" || last.value === "blocked");
   });
   if (asked) return ignore("the run posted its question on the ticket, so the person has been told");
-  if (runs.some((run) => run.command === "handback" && run.failedRunId === event.id)) {
+  if (handedBack(runs, { kind: "question-unposted", runId: event.id })) {
     return ignore("this question was already handed back");
   }
   return {
     action: "handback",
     reason: `the ${step} run stopped to ask you something, but its question couldn't be posted. To start it again, ${hint}`,
     issue: state.issue,
-    failedRunId: event.id,
+    ...runHandbackFields({ kind: "question-unposted" }, event.id),
   };
 }
 
@@ -1321,8 +1326,8 @@ function unrecordedReview(state: TicketState, runs: readonly RunRecord[], config
   if (review === undefined) return undefined;
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
-  const marker = `no-verdict:${pr.number}:${pr.headSha}`;
-  if (runs.some((run) => run.headSha === pr.headSha && (run.failedRunId === marker || handbackKind(runs, run) === "unrecorded"))) {
+  const about: HandbackSubject = { kind: "no-verdict", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) {
     return ignore("the review of this head left no verdict that counts; this head was already handed back");
   }
   return {
@@ -1334,35 +1339,8 @@ function unrecordedReview(state: TicketState, runs: readonly RunRecord[], config
     issue: state.issue,
     pr: pr.number,
     sha: pr.headSha,
-    failedRunId: marker,
+    ...handbackFields(about),
   };
-}
-
-/** The `failedRunId` of the hand-back about the agent reviews running out. One per ticket, so it carries no PR or head. */
-const REVIEWS_USED = "reviews-used";
-
-type HandbackKind = "cap" | "unrecorded" | "gate" | "other";
-
-/**
- * What a recorded `handback` was about (#81), so one kind never stands in for another. A record with a `failedRunId` says
- * it itself. One without it (from before, and a merge-gate hand-back, which `onVerdict` still records with only a
- * `headSha`) is told apart by the `review` runs of its head recorded before it. A run counts if it ended `done` or
- * recorded a review ID, because a review can post its approval and then time out or crash. None counted → the reviews
- * ran out; only ones that recorded no review ID → no recorded review; otherwise the merge gate. A plan-round hand-back
- * has no head and is `other`.
- */
-function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKind {
-  if (record.command !== "handback") return "other";
-  if (record.failedRunId !== undefined) {
-    if (record.failedRunId === REVIEWS_USED) return "cap";
-    return record.failedRunId.startsWith("no-verdict:") ? "unrecorded" : "other";
-  }
-  if (record.headSha === undefined) return "other";
-  const before = runs
-    .slice(0, Math.max(runs.indexOf(record), 0))
-    .filter((run) => run.command === "review" && (run.outcome === "done" || run.commentIds.length > 0) && run.headSha === record.headSha);
-  if (before.length === 0) return "cap";
-  return before.every((run) => run.commentIds.length === 0) ? "unrecorded" : "gate";
 }
 
 /**
@@ -1374,8 +1352,8 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
   if (runs.filter((run) => run.command === "fix" && run.headSha === pr.headSha).at(-1)?.outcome !== "done") return undefined;
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
-  const marker = `fix-no-push:${pr.number}:${pr.headSha}`;
-  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) {
+  const about: HandbackSubject = { kind: "fix-no-push", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) {
     return ignore("the fix of this head pushed nothing; this head was already handed back");
   }
   return {
@@ -1384,7 +1362,7 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
       "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
     issue: state.issue,
     pr: pr.number,
-    failedRunId: marker,
+    ...handbackFields(about),
   };
 }
 
@@ -1397,15 +1375,15 @@ function failingChecks(state: TicketState, runs: readonly RunRecord[], config: D
   if (pr.checks !== "failing" || pr.conflict === "conflicting") return undefined;
   if (haltReason(state, runs, config) !== undefined) return undefined;
   if (runs.some((run) => (run.command === "merge" || run.command === "ready") && run.headSha === pr.headSha)) return undefined;
-  const marker = `checks-failing:${pr.number}:${pr.headSha}`;
-  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
+  const about: HandbackSubject = { kind: "checks-failing", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) return undefined;
   return {
     action: "handback",
     reason:
       "the PR is approved, but its checks are failing, so it can't merge until they pass. Look at why they fail, then re-run them or push a fix; a push gets a fresh review",
     issue: state.issue,
     pr: pr.number,
-    failedRunId: marker,
+    ...handbackFields(about),
   };
 }
 
@@ -1452,13 +1430,15 @@ function onVerdict(
   const shown = others.ok ? gate : others;
   if (!shown.handback) return ignore(shown.reason);
   // Only a hand-back about the merge gate counts: one about the checks, the reviews or a missing verdict is another matter (#81).
-  if (runs.some((run) => run.headSha === pr.headSha && handbackKind(runs, run) === "gate")) {
+  const about: HandbackSubject = { kind: "merge-gate", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) {
     return ignore(`${shown.reason}; this head was already handed back`);
   }
   return {
     action: "handback",
     reason: `the PR is approved and its checks are green, but ${shown.reason}, so it won't be merged automatically`,
     ...target,
+    ...handbackFields(about),
   };
 }
 
@@ -1547,14 +1527,12 @@ function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], conf
   if (mine === undefined || mine.length === 0) return undefined;
   if (!mergeGate(state, runs, config, { threads: false }).ok) return undefined;
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
-  const told = (marker: string): boolean => runs.some((run) => run.command === "handback" && run.failedRunId === marker);
-  const failed = `followup:${pr.number}`;
 
   const record = latestFollowUp(runs, pr.number);
   if (record !== undefined) {
     const covered = mine.filter((thread) => record.threads.includes(thread.id));
     if (covered.length > 0) {
-      if (told(failed)) return ignore("the follow-up ticket for this PR couldn't be finished and a person was told");
+      if (handedBack(runs, { kind: "followup-failed", pr: pr.number })) return ignore("the follow-up ticket for this PR couldn't be finished and a person was told");
       return {
         action: "followup",
         reason: record.issue === undefined ? "the follow-up ticket for the open findings is being opened" : `the open findings are moved to #${record.issue}`,
@@ -1564,15 +1542,15 @@ function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], conf
       };
     }
     // Open reviewer threads that the ticket doesn't hold: told once, because one ticket per PR is all this opens.
-    const marker = `followup-new:${pr.number}`;
-    if (told(marker)) return ignore("findings opened after the follow-up ticket were already handed back");
+    const about: HandbackSubject = { kind: "followup-new", pr: pr.number };
+    if (handedBack(runs, about)) return ignore("findings opened after the follow-up ticket were already handed back");
     const where = record.issue === undefined ? "the follow-up ticket" : `follow-up ticket #${record.issue}`;
     return {
       action: "handback",
       reason: `${mine.length} review thread${mine.length === 1 ? " was" : "s were"} opened after ${where} was made, so ${mine.length === 1 ? "it isn't" : "they aren't"} in it. One ticket is opened for each PR, so it won't be merged automatically`,
       issue: state.issue,
       pr: pr.number,
-      failedRunId: marker,
+      ...handbackFields(about),
     };
   }
 
@@ -1757,7 +1735,7 @@ function sweepCommand(event: Sweep, state: TicketState, runs: readonly RunRecord
  */
 function missingHandback(stuck: RunRecord, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
   if (stuck.outcome === "cancelled") return undefined;
-  if (stuck.runId !== undefined && runs.some((run) => run.command === "handback" && run.failedRunId === stuck.runId)) return undefined;
+  if (stuck.runId !== undefined && handedBack(runs, { kind: "failed-run", runId: stuck.runId })) return undefined;
   // A person who stopped the ticket after the run doesn't need to be told it failed (#82). Only here: the event path still
   // reports a failure on a stopped ticket, on purpose (`onFailedRun`).
   if (stoppedAfter(state, runs, config, timeOf(stuck.finishedAt) ?? timeOf(stuck.startedAt))) return undefined;
@@ -1964,33 +1942,32 @@ function conflictStep(state: TicketState, runs: readonly RunRecord[], config: De
   if (latest?.outcome === "question" && (latest.command === "fix" || latest.command === "sync") && latest.headSha === pr.headSha) {
     return ignore("a question about this PR is waiting for your answer, so its conflict isn't fixed until you answer");
   }
-  const told = (marker: string): boolean => runs.some((run) => run.command === "handback" && run.failedRunId === marker);
   const rounds = trustedVerdicts(pr, runs, config).length;
   const max = config.limits.maxPrRounds;
   if (rounds >= max) {
     // No `sha`: the hand-back about the reviews running out looks for one, and this one must not stand in for it.
-    const marker = `conflict:${pr.number}`;
-    if (told(marker)) return ignore("the PR was already handed back with a conflict and no agent reviews left");
+    const about: HandbackSubject = { kind: "conflict-no-reviews", pr: pr.number };
+    if (handedBack(runs, about)) return ignore("the PR was already handed back with a conflict and no agent reviews left");
     return {
       action: "handback",
       reason: `the PR conflicts with its base branch and ${rounds} agent reviews are used (limit ${max}), so no review is left to check a fix; it goes to the human (ADR 0009)`,
       issue: state.issue,
       pr: pr.number,
-      failedRunId: marker,
+      ...handbackFields(about),
     };
   }
   if (pr.baseSha === undefined) return ignore("the base branch's tip couldn't be read, so a conflict fix can't be recorded");
   const tried = runs.filter((run) => run.command === "sync" && run.headSha === pr.headSha && run.baseSha === pr.baseSha);
   if (tried.length > 0) {
     if (!tried.some((run) => run.outcome === "done")) return ignore("a conflict fix of this head and base branch was already tried");
-    const marker = `conflict-left:${pr.number}:${pr.headSha}:${pr.baseSha}`;
-    if (told(marker)) return ignore("the conflict fix pushed nothing and a person was already told");
+    const about: HandbackSubject = { kind: "conflict-left", pr: pr.number, headSha: pr.headSha, baseSha: pr.baseSha };
+    if (handedBack(runs, about)) return ignore("the conflict fix pushed nothing and a person was already told");
     return {
       action: "handback",
       reason: "the conflict fix finished, but the PR still conflicts with its base branch",
       issue: state.issue,
       pr: pr.number,
-      failedRunId: marker,
+      ...handbackFields(about),
     };
   }
   return {
@@ -2009,8 +1986,8 @@ function stuckChecks(event: Sweep, state: TicketState, runs: readonly RunRecord[
   if (latestVerdict(pr, runs, config)?.value !== "approve") return undefined;
   if (haltReason(state, runs, config) !== undefined) return undefined;
   // Not `headSha`: the other hand-backs on a head look for one, and this one must not stand in for them.
-  const marker = `checks-stuck:${pr.number}:${pr.headSha}`;
-  if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
+  const about: HandbackSubject = { kind: "checks-stuck", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) return undefined;
   const review = runs.filter((run) => run.command === "review" && run.outcome === "done" && run.headSha === pr.headSha).at(-1);
   const since = timeOf(review?.finishedAt) ?? timeOf(review?.startedAt);
   if (since === undefined || event.now - since <= STUCK_CHECKS_MS) return undefined;
@@ -2021,7 +1998,7 @@ function stuckChecks(event: Sweep, state: TicketState, runs: readonly RunRecord[
       "so look at why they haven't",
     issue: state.issue,
     pr: pr.number,
-    failedRunId: marker,
+    ...handbackFields(about),
   };
 }
 

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { MODEL_PATTERN } from "./models.js";
 import { stateDir } from "./sources/cursor.js";
-import { FAILURE_CODES, type RunRecord } from "./state.js";
+import { FAILURE_CODES, HANDBACK_KINDS, type RunRecord } from "./state.js";
 import { writeStateFile } from "./state-file.js";
 import { knownKeysOnly, type Raw } from "./tolerant.js";
 
@@ -49,7 +49,13 @@ const followUpSchema = z.strictObject({
   issue: id.optional(),
 });
 
-/** Every field except the three whose values come from a list this version knows. */
+const handbackFields = { pr: id.optional(), headSha: sha.optional(), baseSha: sha.optional() };
+/** What a hand-back was about (#122). */
+const handbackSchema = z.strictObject({ kind: z.enum(HANDBACK_KINDS), ...handbackFields });
+/** The same, with a kind this version doesn't have: the record is then an unknown run (#116) and not a refused file. */
+const openHandbackSchema = z.strictObject({ kind: name, ...handbackFields });
+
+/** Every field except the four whose values come from a list this version knows. */
 const common = {
   repo: z.string().regex(/^[a-z0-9_.-]+\/[a-z0-9_.-]+$/),
   issue: id,
@@ -90,13 +96,24 @@ const runRecordSchema = z.strictObject({
   command: z.enum(["pickup", "build", "review", "fix", "sync", "merge", "handback", "ready", "remind", "reply", "followup", "preview"]),
   outcome: z.enum(["done", "question", "failed", "timeout", "cancelled"]),
   failureCode: z.enum(FAILURE_CODES).optional(),
+  handback: handbackSchema.optional(),
 });
 
-/** A record that is valid except for a command, outcome or failure code this version doesn't have. */
-const openRecordSchema = z.strictObject({ ...common, command: name, outcome: name, failureCode: name.optional() });
+/** A record that is valid except for a command, outcome, failure code or hand-back kind this version doesn't have. */
+const openRecordSchema = z.strictObject({
+  ...common,
+  command: name,
+  outcome: name,
+  failureCode: name.optional(),
+  handback: openHandbackSchema.optional(),
+});
 
 const KNOWN_KEYS = Object.keys(runRecordSchema.shape);
-const NESTED_KEYS = { followUp: Object.keys(followUpSchema.shape), tokens: Object.keys(tokensSchema.shape) };
+const NESTED_KEYS = {
+  followUp: Object.keys(followUpSchema.shape),
+  tokens: Object.keys(tokensSchema.shape),
+  handback: Object.keys(handbackSchema.shape),
+};
 
 const fileSchema = z.looseObject({ version: z.literal(1), runs: z.array(z.unknown()) });
 
