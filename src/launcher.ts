@@ -22,6 +22,7 @@ import {
 import { createDeduper } from "./dedupe.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
 import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
+import { handbackFields } from "./handback.js";
 import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
 import type { Previewer } from "./preview/previewer.js";
@@ -263,7 +264,16 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     return {
       runId: newId(),
       // A `sync` is named by its head and the base branch's tip too, so the same pair is one job (#66). Other keys are as they were.
-      key: [repo, issue, command, decision.sha ?? decision.planId ?? "", decision.retryCommentId ?? "", ...(command === "sync" ? [decision.baseSha ?? ""] : [])].join(":"),
+      key: [
+        repo,
+        issue,
+        command,
+        decision.sha ?? decision.planId ?? "",
+        decision.retryCommentId ?? "",
+        ...(command === "sync" ? [decision.baseSha ?? ""] : []),
+        // A fix for failing checks (#112) is a different job from a fix of the same head for a verdict or the threads.
+        ...(command === "fix" && decision.fixReason === "checks" ? ["checks"] : []),
+      ].join(":"),
       repo,
       issue,
       command,
@@ -279,6 +289,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         : { answerCommentIds: [...decision.answerCommentIds] }),
       ...(seen === undefined ? {} : { seenCommentId: seen }),
       ...(command === "pickup" && decision.unblocked === true ? { unblocked: true as const } : {}),
+      ...(command === "fix" && decision.fixReason === "checks" ? { reason: "checks" as const } : {}),
       ...(decision.planId === undefined ? {} : { planId: decision.planId }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -500,7 +511,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // The IDs of the `/answer` comments to read, never their text (#63). A review reads none.
     const answers = command === "review" ? [] : (decision.answerCommentIds ?? []);
     // A `fix` of an approved head is told which verdict reviews are the reviewer's, by ledger ID (#85).
-    const reviews = command === "fix" ? approvedReviewIds(state, history, repo, project) : [];
+    // A fix for failing checks (#112) works the checks, not the reviews' threads, so it is told no review IDs.
+    const checksFix = command === "fix" && claim.reason === "checks";
+    const reviews = command === "fix" && !checksFix ? approvedReviewIds(state, history, repo, project) : [];
     // A review of a head that already has a finished review can only be the one read of a fix's replies (#113): the decision
     // refuses any other second review. The word is worked out here, so a restart or a /retry gets it again.
     const repliesOnly =
@@ -513,6 +526,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       command,
       branch,
       ...(repliesOnly ? { repliesOnly: true } : {}),
+      ...(checksFix ? { checks: "failing" as const } : {}),
       ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),
@@ -582,6 +596,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(seenCommentId === undefined ? {} : { seenCommentId }),
       // Kept for a run cut short too, so a resumed one that ends blocked still counts as the one automatic plan (#107).
       ...(command === "pickup" && claim.unblocked === true ? { unblocked: true as const } : {}),
+      // Kept for a run cut short too, so a restarted one is still the head's fix for its checks (#112).
+      ...(checksFix ? { reason: "checks" as const } : {}),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -834,6 +850,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
       ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
+      ...(decision.handback === undefined ? {} : { handback: decision.handback }),
     });
   }
 
@@ -1162,7 +1179,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       const threads = again.threads;
       const told = async (reason: string): Promise<void> => {
         log.warn(`the follow-up ticket couldn't be finished; handing the PR back: ${reason}`, { mark: "handback", repo, issue, pr });
-        await handback(project, { action: "handback", reason, issue, pr, failedRunId: `followup:${pr}` }, state);
+        await handback(project, { action: "handback", reason, issue, pr, ...handbackFields({ kind: "followup-failed", pr }) }, state);
       };
       const write = (followUp: FollowUpRecord): RunRecord => ({
         repo,

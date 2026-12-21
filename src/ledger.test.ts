@@ -108,6 +108,61 @@ describe("ledger", () => {
     expect(loaded[1]).not.toHaveProperty("failedRunId");
   });
 
+  describe("a hand-back's kind (#122)", () => {
+    const SHA = "a".repeat(40);
+    const BASE = "c".repeat(40);
+    const back = (handback: unknown, over: Partial<RunRecord> = {}): RunRecord =>
+      record({ command: "handback", commentIds: [7001], handback, ...over } as Partial<RunRecord>);
+
+    it("round-trips every kind with the PR, head and base it is about", async () => {
+      const ledger = createLedger(file);
+      const records = [
+        back({ kind: "failed-run" }, { failedRunId: "run-1" }),
+        back({ kind: "plan-rounds" }),
+        back({ kind: "reviews-used", pr: 30, headSha: SHA }, { headSha: SHA, failedRunId: "reviews-used" }),
+        back({ kind: "conflict-left", pr: 30, headSha: SHA, baseSha: BASE }, { failedRunId: `conflict-left:30:${SHA}:${BASE}` }),
+      ];
+      for (const one of records) await ledger.append(one);
+      expect(await createLedger(file).load()).toEqual(records);
+    });
+
+    it("a record without it still loads, and has none", async () => {
+      await createLedger(file).append(record({ command: "handback", commentIds: [7002] }));
+      const [loaded] = await createLedger(file).load();
+      expect(loaded).not.toHaveProperty("handback");
+    });
+
+    it("a kind from a newer launcher makes an unknown run, kept in the file, and not a refused ledger", async () => {
+      await createLedger(file).append(back({ kind: "plan-rounds" }));
+      const text = JSON.parse(await readFile(file, "utf8")) as { runs: Record<string, unknown>[] };
+      text.runs.push({ ...record(), issue: 9, command: "handback", commentIds: [7003], handback: { kind: "from-the-future", pr: 30, extra: true } });
+      await writeFile(file, JSON.stringify(text));
+      const loaded = await createLedger(file).loadAll();
+      expect(loaded.runs).toHaveLength(1);
+      expect(loaded.unknown).toEqual([expect.objectContaining({ issue: 9, command: "handback" })]);
+      await createLedger(file).append(back({ kind: "followup-new", pr: 30 }));
+      const kept = JSON.parse(await readFile(file, "utf8")) as { runs: Record<string, unknown>[] };
+      expect(kept.runs[1]?.handback).toEqual({ kind: "from-the-future", pr: 30, extra: true });
+    });
+
+    it.each([
+      ["a head that isn't a SHA", { kind: "no-verdict", pr: 30, headSha: "nope" }],
+      ["a PR that isn't a number", { kind: "no-verdict", pr: "30" }],
+      ["a kind that is empty", { kind: "" }],
+      ["no kind", { pr: 30 }],
+    ])("%s refuses the ledger, as any bad value in a known field does", async (_name, handback) => {
+      await createLedger(file).append(record());
+      const text = JSON.parse(await readFile(file, "utf8")) as { runs: Record<string, unknown>[] };
+      text.runs.push({ ...record(), command: "handback", handback });
+      await writeFile(file, JSON.stringify(text));
+      await expect(createLedger(file).load()).rejects.toBeInstanceOf(LedgerError);
+    });
+
+    it("refuses to write a hand-back of a kind this version doesn't have", async () => {
+      await expect(createLedger(file).append(back({ kind: "from-the-future" }))).rejects.toBeInstanceOf(LedgerError);
+    });
+  });
+
   it("round-trips a reminder about a plan the launcher didn't post (#57), and it is a command of its own", async () => {
     const ledger = createLedger(file);
     const reminder: RunRecord = {
@@ -187,6 +242,14 @@ describe("ledger", () => {
     await ledger.append(marked);
     expect(await createLedger(file).load()).toEqual([marked]);
     await expect(createLedger(file).append(record({ unblocked: false as unknown as true }))).rejects.toBeInstanceOf(LedgerError);
+  });
+
+  it("round-trips the mark of a fix for failing checks (#112), and refuses any other value", async () => {
+    const ledger = createLedger(file);
+    const marked = record({ command: "fix", reason: "checks" });
+    await ledger.append(marked);
+    expect(await createLedger(file).load()).toEqual([marked]);
+    await expect(createLedger(file).append(record({ command: "fix", reason: "threads" as unknown as "checks" }))).rejects.toBeInstanceOf(LedgerError);
   });
 
   it("round-trips the run ID a record ends (#64), and loads records written without one", async () => {

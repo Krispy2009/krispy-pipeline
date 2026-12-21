@@ -107,6 +107,11 @@ export interface RunRequest {
    * The prompt carries the fixed word `replies=only`. Never set for another step.
    */
   repliesOnly?: boolean;
+  /**
+   * A `fix` for an approved head whose checks are failing (#112): the prompt gets the fixed word `checks=failing`. Never
+   * together with `reviewIds`, and for a `fix` alone.
+   */
+  checks?: "failing";
 }
 
 /** True when `ids` is a list of positive integers, the only thing a prompt may carry about an answer. */
@@ -226,11 +231,14 @@ void failureCodesMatch;
  * A `review` of a fix's replies gets `replies=only` before it (#113).
  */
 export function promptFor(
-  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly"> & { reviewModel?: string | undefined },
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly" | "checks"> & {
+    reviewModel?: string | undefined;
+  },
   saved?: SavedWork,
   older = false,
 ): string {
   if (request.command !== "fix") reviewsOf(request);
+  const checks = checksOf(request);
   const reviewModel = `${repliesOf(request)}${reviewModelOf(request)}`;
   const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
@@ -241,7 +249,7 @@ export function promptFor(
     case "review":
       return `/review-pr ${requirePr(request)}${reviewModel}`;
     case "fix":
-      return `/fix-review ${requirePr(request)}${reviewsOf(request)}${tail()}`;
+      return `/fix-review ${requirePr(request)}${reviewsOf(request)}${checks}${tail()}`;
     case "sync":
       return `/sync-pr ${requirePr(request)}${tail()}`;
   }
@@ -282,6 +290,15 @@ function reviewsOf(request: Pick<RunRequest, "command" | "reviewIds">): string {
   if (request.command !== "fix" && ids.length > 0) throw new Error(`${request.command} was given reviews to work`);
   if (!areCommentIds(ids)) throw new Error(`${request.command} was given a review that isn't an ID`);
   return ids.length === 0 ? "" : ` reviews=${ids.join(",")}`;
+}
+
+/** `checks=failing` right after a `fix`'s PR number (#112): one fixed word, for a `fix` alone, never with reviews to work. */
+function checksOf(request: Pick<RunRequest, "command" | "reviewIds" | "checks">): string {
+  if (request.checks === undefined) return "";
+  if (request.checks !== "failing") throw new Error(`${request.command} was given an unknown checks word`);
+  if (request.command !== "fix") throw new Error(`${request.command} was given failing checks to fix`);
+  if ((request.reviewIds ?? []).length > 0) throw new Error("a fix was given both reviews and failing checks to work");
+  return " checks=failing";
 }
 
 function answersOf(request: Pick<RunRequest, "command" | "answerCommentIds">): string {

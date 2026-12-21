@@ -178,6 +178,49 @@ export const FAILURE_CODES = [
 ] as const;
 export type FailureCode = (typeof FAILURE_CODES)[number];
 
+/**
+ * What a `handback` record was about (#122), a closed list so no one has to read it out of an ID string:
+ * - `failed-run`, `question-unposted`, `interrupted`: a run that failed or timed out, asked a question that never reached the
+ *   ticket, or was cut off twice. Told once per run, so the run's ID is in `failedRunId`;
+ * - `plan-rounds`: the plan rounds ran out;
+ * - `reviews-used`: the agent reviews ran out (ADR 0009);
+ * - `merge-gate`: an approved, green head fails a merge condition a person has to settle;
+ * - `no-verdict`: a review of the head left no verdict that counts;
+ * - `fix-no-push`: a fix of a head with findings pushed nothing;
+ * - `checks-failing`, `checks-stuck`: an approved head whose checks fail, or stay pending for over an hour;
+ * - `conflict-no-reviews`, `conflict-left`: a conflicting PR with no review left to check a `sync`, or one a `sync` left
+ *   conflicting;
+ * - `followup-failed`, `followup-new`: the follow-up ticket couldn't be finished, or threads opened after it was made.
+ */
+export const HANDBACK_KINDS = [
+  "failed-run",
+  "question-unposted",
+  "plan-rounds",
+  "reviews-used",
+  "merge-gate",
+  "no-verdict",
+  "fix-no-push",
+  "checks-failing",
+  "checks-stuck",
+  "conflict-no-reviews",
+  "conflict-left",
+  "followup-failed",
+  "followup-new",
+  "interrupted",
+] as const;
+export type HandbackKind = (typeof HANDBACK_KINDS)[number];
+
+/**
+ * What a hand-back is about (#122): its kind, and the PR, head and base where that kind has them. The head and base are
+ * here and not in `RunRecord.headSha`, because most kinds deliberately carry no top-level head: other checks look at it.
+ */
+export interface HandbackSubject {
+  kind: HandbackKind;
+  pr?: number;
+  headSha?: string;
+  baseSha?: string;
+}
+
 /** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */
 export interface RunTokens {
   input?: number;
@@ -247,6 +290,12 @@ export interface RunRecord {
    */
   failedRunId?: string;
   /**
+   * On a `handback` (#122): what it was about. Every hand-back written from #122 on has it; an older one doesn't, and is
+   * read through the fallback in `handback.ts`. `failedRunId` is still written beside it (a real run ID for the three run
+   * kinds, the old marker for the rest) so a launcher without this field dedupes as before.
+   */
+  handback?: HandbackSubject;
+  /**
    * Why a run ended `failed` (#74), from a closed list. Absent on a run that didn't fail, and on one that failed before
    * this field existed or for a reason the runner couldn't name. A launcher that doesn't know a code keeps the record
    * and leaves it out of every decision (#116, see `ledger.ts`).
@@ -262,6 +311,12 @@ export interface RunRecord {
    * it never wakes the sweep again: at most one automatic plan per blocked run.
    */
   unblocked?: true;
+  /**
+   * On a `fix` the launcher started because an approved head's checks were failing (#112, ADR 0013): `checks`. It tells that
+   * fix apart from one for a `changes` verdict or for the reviewer's open threads, so each is owed separately. Absent on
+   * every other record.
+   */
+  reason?: "checks";
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */
@@ -328,6 +383,8 @@ export interface Claim {
   seenCommentId?: number;
   /** `pickup` started by the sweep because the ticket's blockers had closed (#107). */
   unblocked?: true;
+  /** `fix` for failing checks (#112). */
+  reason?: "checks";
   planId?: string;
   pr?: number;
   headSha?: string;

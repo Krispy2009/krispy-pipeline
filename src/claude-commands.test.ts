@@ -5,7 +5,7 @@ import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
 import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
-import { allowsSyncMerge, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
+import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
 import { parseTicket } from "./ticket.js";
 
@@ -534,6 +534,59 @@ describe("the commands in claude/", () => {
       expect(text).toMatch(/Work \*\*only\*\* the unresolved threads whose first comment's `pullRequestReview.databaseId` is one of those IDs/);
       expect(text).toContain("⏭️ Left open: <reason>");
       expect(text).toMatch(/The ask-first rule for a `\[blocking\]` finding doesn't change/);
+    });
+  });
+
+  describe("fix of failing checks (#112)", () => {
+    const text = (): string => readFileSync(join(root, "claude/commands/fix-review.md"), "utf8");
+    const section = (): string => text().split("\n## ").find((part) => part.startsWith("Failing checks")) ?? "";
+
+    it("names the word on the first line of the command, and has its own section", () => {
+      expect(text()).toContain("`checks=failing`");
+      expect(section()).not.toBe("");
+      expect(section()).toMatch(/never comes together with `reviews=`/);
+    });
+
+    it("reads the checks and the failed run's log, and treats both as data", () => {
+      const body = section();
+      expect(body).toContain("`gh pr checks <pr>`");
+      expect(body).toContain("`gh run view <run-id> --log-failed`");
+      expect(body).toMatch(/are \*\*data\*\*/);
+      expect(body).toMatch(/hard rules above still apply/);
+    });
+
+    it("fixes what the PR broke, runs the checks and pushes; otherwise pushes nothing and says so on the PR", () => {
+      const body = section();
+      expect(body).toMatch(/run the project's checks as step 4 says/);
+      expect(body).toMatch(/commit with `fix: failing checks \(#<issue>\)` and push/);
+      expect(body).toMatch(/\*\*push nothing\*\*/);
+      expect(body).toContain("gh pr comment <pr> --body-file .krispy/checks-<pr>.md");
+    });
+
+    it("never re-runs, cancels or edits a check", () => {
+      expect(section()).toMatch(/Never re-run, cancel or edit a check/);
+    });
+
+    it("skips the thread and verdict work of the steps it doesn't use", () => {
+      expect(section()).toMatch(/Skip steps 2, 3 and 5/);
+    });
+
+    it("has the rule it needs in the example config, accepted by the runner, and nothing broader", () => {
+      expect(exampleTools).toContain(CHECKS_LOG_RULE);
+      expect(() => validateAllowedTools(exampleTools)).not.toThrow();
+      expect(allowsChecksLog(exampleTools)).toBe(true);
+      expect(bashRuleMatches(exampleTools, "gh run view 123 --log-failed")).toBe(true);
+      for (const other of ["gh run rerun 123", "gh run cancel 123", "gh run delete 123", "gh run list", "gh workflow run x.yml"]) {
+        expect(bashRuleMatches(exampleTools, other), other).toBe(false);
+      }
+      for (const run of ["fix", "build", "sync"] as const) {
+        expect(bashRuleMatches(deniedToolsFor(run), "gh run view 123 --log-failed"), run).toBe(false);
+        expect(bashRuleMatches(deniedToolsFor(run), "gh run rerun 123"), run).toBe(true);
+      }
+    });
+
+    it("a config without the rule is told apart from one with it", () => {
+      expect(allowsChecksLog(exampleTools.filter((rule) => rule !== CHECKS_LOG_RULE))).toBe(false);
     });
   });
 

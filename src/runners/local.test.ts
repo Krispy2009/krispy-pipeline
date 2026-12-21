@@ -10,6 +10,8 @@ import type { ProcessRef } from "../state.js";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { bashRuleMatches } from "../testing/tool-rules.js";
 import {
+  allowsChecksLog,
+  CHECKS_LOG_RULE,
   deniedToolsFor,
   DENIED_TOOLS,
   LocalRunner,
@@ -950,6 +952,42 @@ describe("LocalRunner", () => {
     });
   });
 
+  describe("failing checks to fix (#112)", () => {
+    const withLog = (): Project => project({ allowedTools: [...ALLOWED, CHECKS_LOG_RULE] });
+
+    it("puts the fixed word in the prompt when the project allows reading a run's log", async () => {
+      scenario({ events: [init, result("Fixed.")] });
+      await runner().run(fix({ checks: "failing", project: withLog() }), never);
+      const { argv } = seen();
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/fix-review 32 checks=failing");
+    });
+
+    it("refuses without the rule, before anything is started, and says which line to add", async () => {
+      await expect(runner().run(fix({ checks: "failing" }), never)).rejects.toThrow(RunnerConfigError);
+      await expect(runner().run(fix({ checks: "failing" }), never)).rejects.toThrow(CHECKS_LOG_RULE);
+    });
+
+    it("a fix of anything else needs no such rule", async () => {
+      scenario({ events: [init, result("Fixed.")] });
+      await expect(runner().run(fix(), never)).resolves.toMatchObject({ outcome: "done" });
+    });
+
+    it("the rule is told apart from other `gh run` rules", () => {
+      expect(allowsChecksLog([CHECKS_LOG_RULE])).toBe(true);
+      expect(allowsChecksLog([`  ${CHECKS_LOG_RULE}  `])).toBe(true);
+      expect(allowsChecksLog(["Bash(gh run:*)"])).toBe(true);
+      expect(allowsChecksLog(["Bash(gh run list:*)", "Bash(gh pr checks:*)"])).toBe(false);
+      expect(allowsChecksLog(ALLOWED)).toBe(false);
+    });
+
+    it("is accepted by the allowlist check, and a run is still refused re-running", () => {
+      expect(() => validateAllowedTools([...ALLOWED, CHECKS_LOG_RULE])).not.toThrow();
+      expect(bashRuleMatches([CHECKS_LOG_RULE], "gh run view 123 --log-failed")).toBe(true);
+      expect(bashRuleMatches(deniedToolsFor("fix"), "gh run view 123 --log-failed")).toBe(false);
+      expect(bashRuleMatches(deniedToolsFor("fix"), "gh run rerun 123")).toBe(true);
+    });
+  });
+
   describe("the tool list", () => {
     it("is passed exactly as configured, never skipping permissions", async () => {
       scenario({ events: [init, result(planText)] });
@@ -1075,6 +1113,14 @@ describe("LocalRunner", () => {
       "gh api repos/acme/widgets/issues/comments/9/reactions --method POST --field content=+1",
       "gh api repos/acme/widgets/issues/9/reactions -f content=+1",
       "gh api graphql -f query='mutation { addReaction(input: {subjectId: \"IC_x\", content: THUMBS_UP}) { clientMutationId } }'",
+      // A fix for failing checks only reads a run's log (#112): re-running, cancelling and deleting are the human's.
+      "gh run rerun 123",
+      "gh run rerun 123 --failed",
+      "gh run cancel 123",
+      "gh run delete 123",
+      "gh api -X POST repos/acme/widgets/actions/runs/123/rerun",
+      "gh api repos/acme/widgets/actions/runs/123/rerun-failed-jobs -X POST",
+      "gh api -X POST repos/acme/widgets/actions/jobs/456/rerun",
       "git push --force origin x",
       "git push origin x --force-with-lease",
       "git push -f origin x",

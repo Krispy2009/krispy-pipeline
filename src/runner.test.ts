@@ -256,6 +256,31 @@ describe("promptFor", () => {
     });
   });
 
+  describe("failing checks (#112)", () => {
+    it("a fix gets checks=failing right after the PR number, before saved work and answers", () => {
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, checks: "failing" })).toBe("/fix-review 32 checks=failing");
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, checks: "failing", answerCommentIds: [501] }, "restored", true)).toBe(
+        "/fix-review 32 checks=failing saved=restored older=kept answers=501",
+      );
+    });
+
+    it("no checks word leaves the prompt as it was", () => {
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32 })).toBe("/fix-review 32");
+    });
+
+    it.each(["pickup", "build", "review", "sync"] as const)("refuses to give %s failing checks to fix", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, checks: "failing" })).toThrow(/failing checks/);
+    });
+
+    it("refuses reviews to work and failing checks together", () => {
+      expect(() => promptFor({ command: "fix", ticket: 12, pr: 32, checks: "failing", reviewIds: [6001] })).toThrow(/both reviews and failing checks/);
+    });
+
+    it("refuses any other word, so no text reaches a prompt", () => {
+      expect(() => promptFor({ command: "fix", ticket: 12, pr: 32, checks: "failing; rm -rf" as unknown as "failing" })).toThrow(/unknown checks word/);
+    });
+  });
+
   describe("answers (#63)", () => {
     it.each([
       [{ command: "pickup", ticket: 12, answerCommentIds: [501] }, "/pickup 12 answers=501"],

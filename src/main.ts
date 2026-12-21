@@ -15,7 +15,7 @@ import { KeyringExpoTokenProvider } from "./preview/expo-token.js";
 import { LocalPreviewer } from "./preview/local.js";
 import type { Previewer } from "./preview/previewer.js";
 import type { Runner } from "./runner.js";
-import { allowsSyncMerge, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
+import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
 import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
 import type { Tracker } from "./tracker.js";
@@ -118,6 +118,22 @@ export function warnAboutSyncRule(projects: readonly Project[], config: Launcher
   }
 }
 
+/**
+ * The same for the fix of failing checks (#112): a project config without the rule for reading a workflow run's log would
+ * get a `fix` that fails to start, on the first approved PR whose checks fail. Say so once per project at startup.
+ */
+export function warnAboutChecksRule(projects: readonly Project[], config: LauncherConfig, log: Logger): void {
+  if (config.runner !== "local") return;
+  for (const project of projects) {
+    if (allowsChecksLog(project.allowedTools)) continue;
+    log.warn(
+      `project ${project.id} has no rule for reading a workflow run's log, so a PR of it that is approved with failing checks can't be fixed by the launcher. ` +
+        `Add "${CHECKS_LOG_RULE}" to allowedTools in its config and restart`,
+      { project: project.id },
+    );
+  }
+}
+
 /** Loads the config, builds the launcher, starts it and arranges a clean exit on SIGTERM or SIGINT. */
 export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const env = deps.env ?? process.env;
@@ -129,6 +145,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const config = loadLauncherConfig(launcherConfigPath(env));
   checkLauncherConfig(config, projects);
   warnAboutSyncRule(projects, config, log);
+  warnAboutChecksRule(projects, config, log);
 
   // The sources need a callback into the launcher they feed, and the launcher needs the sources.
   const late: { launcher?: Launcher } = {};

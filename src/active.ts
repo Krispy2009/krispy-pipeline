@@ -70,6 +70,8 @@ const common = {
   answerCommentIds: z.array(id).optional(),
   seenCommentId: id.optional(),
   unblocked: z.literal(true).optional(),
+  // A `fix` for failing checks (#112), as on the ledger record.
+  reason: z.literal("checks").optional(),
   planId: z.string().min(1).optional(),
   pr: id.optional(),
   headSha: sha.optional(),

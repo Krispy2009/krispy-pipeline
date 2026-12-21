@@ -71,6 +71,15 @@ describe("the active store", () => {
     );
   });
 
+  it("round-trips a fix for failing checks (#112), and refuses any other value", async () => {
+    const checks = claim({ command: "fix", pr: 30, headSha: SHA, key: `acme/widgets:7:fix:${SHA}::checks`, reason: "checks" });
+    await createActiveStore(file).claim(checks);
+    expect(await createActiveStore(file).list()).toEqual([checks]);
+    await expect(
+      createActiveStore(file).claim(claim({ runId: "run-2", key: "k2", command: "fix", reason: "threads" as unknown as "checks" })),
+    ).rejects.toBeInstanceOf(ActiveStoreError);
+  });
+
   it("keeps claims in the order they were made, even when the calls overlap", async () => {
     const store = createActiveStore(file);
     const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.claim(claim({ runId: `run-${n}`, key: `key-${n}`, issue: n }))));
