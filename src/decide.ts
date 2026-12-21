@@ -1417,7 +1417,7 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
 function failingChecks(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   if (pr.checks !== "failing" || pr.conflict === "conflicting") return undefined;
   if (haltReason(state, runs, config) !== undefined) return undefined;
-  if (runs.some((run) => (run.command === "merge" || run.command === "ready") && run.headSha === pr.headSha)) return undefined;
+  if (mergeTried(runs, pr.headSha) || runs.some((run) => run.command === "ready" && run.headSha === pr.headSha)) return undefined;
   const marker = `checks-failing:${pr.number}:${pr.headSha}`;
   if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) return undefined;
   // A `cancelled` one is a stop of the launcher or a usage-limit pause: its claim carries on by itself, so it doesn't count.
@@ -2093,6 +2093,19 @@ function stuckChecks(event: Sweep, state: TicketState, runs: readonly RunRecord[
 
 // ---- The merge gate (ADR 0010) ----
 
+/** How many times a refusal that passes by itself ("base branch was modified") is tried again for one head (#114, ADR 0010). */
+export const MAX_MERGE_RETRIES = 3;
+
+/**
+ * Whether a merge of this head counts as tried (ADR 0010). A `merge` record that ended anything but `cancelled` does, so an
+ * outcome this code doesn't know fails closed. A `cancelled` one is a quiet retry (#114): it counts only once more than
+ * `MAX_MERGE_RETRIES` of them are on record, which is when the usual hand-back has been posted.
+ */
+function mergeTried(runs: readonly RunRecord[], headSha: string): boolean {
+  const merges = runs.filter((run) => run.command === "merge" && run.headSha === headSha);
+  return merges.some((run) => run.outcome !== "cancelled") || merges.length > MAX_MERGE_RETRIES;
+}
+
 /** `handback` is true for a failure a person has to settle; false for one that may pass by itself or needs nothing said. */
 export type MergeGate = { ok: true } | { ok: false; reason: string; handback: boolean };
 
@@ -2131,7 +2144,7 @@ function mergeGate(
   // 5. Not stopped, and the trigger label is still on.
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return wait(halted);
-  if (runs.some((run) => run.command === "merge" && run.headSha === pr.headSha)) return wait("a merge of this head was already tried");
+  if (mergeTried(runs, pr.headSha)) return wait("a merge of this head was already tried");
   if (runs.some((run) => run.command === "ready" && run.headSha === pr.headSha)) {
     return wait("this head was handed to the human for review before the launcher merged, so it stays with them");
   }

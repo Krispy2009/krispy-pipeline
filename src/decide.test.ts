@@ -810,6 +810,49 @@ const prHandback: Row["expected"] = { action: "handback", issue: ISSUE, pr: PR, 
 const mergeRows: Row[] = [
   { name: "every condition holds → merge", event: finished(), state: approvedPr(), history: reviewed(1), expected: mergeDecision },
   { name: "checks completed, every condition holds → merge", event: checksEvent(SHA_A), state: approvedPr(), history: reviewed(1), expected: mergeDecision },
+  // A refusal that passes by itself is recorded `cancelled` and tried again, at most 3 times per head (#114).
+  ...[1, 2, 3].map((count): Row => ({
+    name: `${count} quiet merge retr${count === 1 ? "y" : "ies"} of this head, every condition holds → merge again (#114)`,
+    event: checksEvent(SHA_A),
+    state: approvedPr(),
+    history: [...reviewed(1), ...Array.from({ length: count }, () => run("merge", { headSha: SHA_A, outcome: "cancelled" }))],
+    expected: mergeDecision,
+  })),
+  {
+    name: "4 quiet merge retries of this head → already tried, nothing more (#114)",
+    event: checksEvent(SHA_A),
+    state: approvedPr(),
+    history: [...reviewed(1), ...Array.from({ length: 4 }, () => run("merge", { headSha: SHA_A, outcome: "cancelled" }))],
+    expected: ignore,
+  },
+  {
+    name: "a quiet retry, then a refusal that ended `failed` → already tried (#114)",
+    event: checksEvent(SHA_A),
+    state: approvedPr(),
+    history: [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "cancelled" }), run("merge", { headSha: SHA_A, outcome: "failed" })],
+    expected: ignore,
+  },
+  {
+    name: "quiet retries of an older head don't count for a new one, which has no approval yet (#114)",
+    event: checksEvent(SHA_B),
+    state: withPr([review(1, "approve", SHA_A)], { headSha: SHA_B }),
+    history: [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "cancelled" })],
+    expected: ignore,
+  },
+  {
+    name: "a quiet retry, then a /stop → no merge (#114)",
+    event: checksEvent(SHA_A),
+    state: approvedPr({}, withComments(comment(502, "/stop"))),
+    history: [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "cancelled" })],
+    expected: ignore,
+  },
+  {
+    name: "a quiet retry, then the trigger label removed → no merge (#114)",
+    event: checksEvent(SHA_A),
+    state: approvedPr({}, { labels: [] }),
+    history: [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "cancelled" })],
+    expected: ignore,
+  },
   // 1. The latest trusted verdict for the head approves.
   {
     name: "1: the latest verdict asks for changes → no merge",
@@ -4532,6 +4575,10 @@ describe("the last silent dead ends (#81)", () => {
     });
     it("a head a merge was already tried for is with the human: nothing is said", () => {
       expect(decide(finished(), failing(), [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "failed" })], config).action).toBe("ignore");
+    });
+    it("a head with only quiet merge retries (#114) was told to nobody: the hand-back is still owed", () => {
+      const history = [...spent, run("merge", { headSha: SHA_A, outcome: "cancelled" })];
+      expect(decide(finished(), failing(), history, config)).toMatchObject({ action: "handback", failedRunId: mark.checks() });
     });
     it("a conflict comes first: a sync, not a handback", () => {
       const state = failing({ conflict: "conflicting", baseSha: SHA_B });

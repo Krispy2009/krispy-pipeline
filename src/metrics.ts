@@ -13,7 +13,8 @@ import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from
  * - A **Claude run** is a record whose command a `Runner` carries out (`RUNNER_COMMANDS`). The launcher's own records
  *   (`handback`, `merge`, and a legacy `ready`) are not Claude runs: they cost nothing and take no time worth counting.
  * - A **human-touch run** is one that put the ticket in a person's hands: a `question` outcome, any `handback`, or a
- *   `merge` that failed (a refused merge hands the PR back, ADR 0010).
+ *   `merge` that failed (a refused merge hands the PR back, ADR 0010). A `merge` recorded `cancelled` is a quiet retry of a
+ *   refusal that passes by itself (#114): nobody was told, so it is not a touch.
  *
  * - A ticket is **merged in the window** when it has a `merge` run that went through (`done`) and started in the window
  *   (#40). Only merges the launcher made are in the ledger; a PR merged by hand is invisible here. Everything about a

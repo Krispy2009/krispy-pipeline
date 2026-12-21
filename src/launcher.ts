@@ -9,6 +9,7 @@ import {
   blockersToRead,
   checkMerge,
   commentById,
+  MAX_MERGE_RETRIES,
   decide,
   previewOwed,
   runFinishedId,
@@ -957,7 +958,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   /**
    * The launcher's merge step (ADR 0010). Re-reads the ticket, runs the merge gate again on what it reads and the ledger
    * as it is now, and merges only the head the decision was for. A refusal is recorded first, so a redelivered event
-   * can't try again, then said in one comment. Never retries.
+   * can't try again, then said in one comment. The one refusal that passes by itself (#114) is recorded `cancelled` with
+   * no comment, up to `MAX_MERGE_RETRIES` times per head, and the gate then decides again; nothing is resent here.
    */
   async function merge(project: Project, decision: Decision): Promise<void> {
     const repo = project.repo.toLowerCase();
@@ -975,11 +977,15 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         log.info("not merging: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
       }
-      const gate = checkMerge(repo, state, await ledger.load(), project);
+      const history = await ledger.load();
+      const gate = checkMerge(repo, state, history, project);
       if (!gate.ok) {
         log.info(`not merging: ${gate.reason}`, { mark: "ignore", repo, issue, pr });
         return;
       }
+      const quietTries = history.filter(
+        (run) => run.repo === repo && run.issue === issue && run.command === "merge" && run.headSha === sha && run.outcome === "cancelled",
+      ).length;
       const startedAt = iso();
       let result: MergeResult;
       try {
@@ -989,11 +995,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         log.error("the merge step threw", { repo, issue, pr, error });
         result = { merged: false, reason: "the merge step failed unexpectedly" };
       }
+      // A refusal that passes by itself (#114) is a quiet retry while some are left: recorded `cancelled`, no comment. The
+      // gate decides `merge` again from a fresh read; nothing is scheduled here. The last try is a refusal like any other.
+      const quiet = !result.merged && result.retryable === true && quietTries < MAX_MERGE_RETRIES;
       const record: RunRecord = {
         repo,
         issue,
         command: "merge",
-        outcome: result.merged ? "done" : "failed",
+        outcome: result.merged ? "done" : quiet ? "cancelled" : "failed",
         commentIds: [],
         headSha: sha,
         startedAt,
@@ -1003,6 +1012,17 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       await ledger.append(record);
       if (result.merged) {
         log.info("merged", { mark: "merged", repo, issue, pr, commit: result.commitSha });
+        return;
+      }
+      if (quiet) {
+        log.info("the merge was refused for a moment; it will be tried again", {
+          mark: "merge",
+          repo,
+          issue,
+          pr,
+          attempt: quietTries + 1,
+          reason: result.reason,
+        });
         return;
       }
       log.warn("the merge was refused; handing the PR back", { mark: "handback", repo, issue, pr, reason: result.reason });

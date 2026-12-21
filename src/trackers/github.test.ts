@@ -721,6 +721,36 @@ describe("GitHubTracker.merge", () => {
     expect(github.writes.filter((w) => w.method === "PUT")).toHaveLength(1);
   });
 
+  describe("a refusal that passes by itself (#114)", () => {
+    const PHRASE = "Base branch was modified. Review and try the merge again";
+
+    it("a 405 saying the base branch was modified is retryable, with its reason, and is sent once", async () => {
+      const { github, tracker } = open();
+      github.repo(REPO).mergeRefusals[30] = { status: 405, message: PHRASE };
+      const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+      expect(result).toEqual({ merged: false, reason: expect.stringContaining(PHRASE), retryable: true });
+      expect(github.writes.filter((w) => w.method === "PUT")).toHaveLength(1);
+      expect(pull(github)).toMatchObject({ state: "open", merged: false });
+    });
+
+    it("any other 405 is final", async () => {
+      const { github, tracker } = open();
+      github.repo(REPO).mergeRefusals[30] = { status: 405, message: "Pull Request is not mergeable" };
+      const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+      expect(result).toEqual({ merged: false, reason: expect.stringContaining("not mergeable") });
+      expect(result).not.toHaveProperty("retryable");
+    });
+
+    it.each([403, 409, 422])("a %i with the same phrase is final", async (status) => {
+      const { github, tracker } = open();
+      github.repo(REPO).mergeRefusals[30] = { status, message: PHRASE };
+      const result = await tracker.merge(REPO, 30, { sha: SHA_A, method: "squash" });
+      expect(result).toMatchObject({ merged: false });
+      expect(result).not.toHaveProperty("retryable");
+      expect(github.writes.filter((w) => w.method === "PUT")).toHaveLength(1);
+    });
+  });
+
   it("an unclear answer is settled by reading the PR again: merged when GitHub says so", async () => {
     const { github, tracker } = open();
     const put = github.put.bind(github);
