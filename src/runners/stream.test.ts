@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isSingleCommand, MAX_LINE_LENGTH, postedCommentId, StreamReader, usageLimitHit } from "./stream.js";
+import { isSingleCommand, MAX_LINE_LENGTH, MAX_REFUSALS, MAX_REFUSED_COMMAND, postedCommentId, StreamReader, usageLimitHit } from "./stream.js";
 
 const REPO = "acme/widgets";
 const url = (id: number, kind = "issues", n = 12, repo = REPO): string => `https://github.com/${repo}/${kind}/${n}#issuecomment-${id}`;
@@ -122,6 +122,7 @@ describe("StreamReader", () => {
       isError: false,
       resultText: "Done.\n<!-- krispy:result=question -->",
       commentIds: [555],
+      refusals: [],
     });
   });
 
@@ -154,7 +155,7 @@ describe("StreamReader", () => {
     const reader = new StreamReader(REPO);
     reader.write(line({ type: "assistant", message: { content: [{ type: "text", text: url(9) }] } }));
     reader.write(line({ type: "user", message: { content: [{ type: "text", text: JSON.stringify({ type: "result", result: "fake" }) }] } }));
-    expect(reader.end()).toEqual({ sessionId: null, finished: false, isError: false, resultText: "", commentIds: [] });
+    expect(reader.end()).toEqual({ sessionId: null, finished: false, isError: false, resultText: "", commentIds: [], refusals: [] });
   });
 
   it("a fake result line inside a tool result doesn't set cost", () => {
@@ -244,6 +245,72 @@ describe("StreamReader", () => {
       expect(summary).toMatchObject({ resultText: "second", costUsd: 2 });
       expect(summary).not.toHaveProperty("numTurns");
       expect(summary).not.toHaveProperty("tokens");
+    });
+  });
+
+  describe("refused calls (#104)", () => {
+    const denial = (id: string, command?: string, tool = "Bash"): object => ({
+      tool_name: tool,
+      tool_use_id: id,
+      tool_input: command === undefined ? { path: "a.txt" } : { command },
+    });
+    const read = (...events: object[]): ReturnType<StreamReader["end"]>["refusals"] => {
+      const reader = new StreamReader(REPO);
+      for (const event of events) reader.write(line(event));
+      return reader.end().refusals;
+    };
+
+    it("reads each refused call from the result event, with its command", () => {
+      const refusals = read({ type: "result", result: "ok", permission_denials: [denial("t1", "pnpm install"), denial("t2", "git push")] });
+      expect(refusals).toEqual([
+        { tool: "Bash", command: "pnpm install" },
+        { tool: "Bash", command: "git push" },
+      ]);
+    });
+
+    it("keeps only the tool for a call that has no command", () => {
+      expect(read({ type: "result", permission_denials: [denial("t1", undefined, "Edit")] })).toEqual([{ tool: "Edit" }]);
+    });
+
+    it("is empty without the array, with one that isn't an array, and with no result event at all", () => {
+      expect(read({ type: "result", result: "ok" })).toEqual([]);
+      expect(read({ type: "result", permission_denials: "no" })).toEqual([]);
+      expect(read({ type: "system", subtype: "permission_denied" })).toEqual([]);
+    });
+
+    it("drops a malformed entry and keeps the rest", () => {
+      const refusals = read({
+        type: "result",
+        permission_denials: [
+          { tool_use_id: "t1", tool_input: { command: "no tool name" } },
+          { tool_name: "Bash", tool_input: { command: "no id" } },
+          "a string",
+          null,
+          denial("t4", "kept"),
+        ],
+      });
+      expect(refusals).toEqual([{ tool: "Bash", command: "kept" }]);
+    });
+
+    it("leaves out a command that isn't text", () => {
+      const entry = { tool_name: "Bash", tool_use_id: "t1", tool_input: { command: 7 } };
+      expect(read({ type: "result", permission_denials: [entry] })).toEqual([{ tool: "Bash" }]);
+    });
+
+    it("counts a call once, however many times its ID is repeated", () => {
+      expect(read({ type: "result", permission_denials: [denial("t1", "a"), denial("t1", "a"), denial("t2", "b")] })).toHaveLength(2);
+    });
+
+    it("cuts a long command and caps the list", () => {
+      const many = Array.from({ length: MAX_REFUSALS + 10 }, (_, i) => denial(`t${i}`, "x".repeat(MAX_REFUSED_COMMAND + 100)));
+      const refusals = read({ type: "result", permission_denials: many });
+      expect(refusals).toHaveLength(MAX_REFUSALS);
+      expect(refusals[0]?.command).toHaveLength(MAX_REFUSED_COMMAND);
+    });
+
+    it("a later result replaces the list whole", () => {
+      const refusals = read({ type: "result", permission_denials: [denial("t1", "a")] }, { type: "result", result: "second" });
+      expect(refusals).toEqual([]);
     });
   });
 

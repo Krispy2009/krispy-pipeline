@@ -602,6 +602,91 @@ describe("LocalRunner", () => {
       });
     });
 
+    describe("a refused command (#104)", () => {
+      const REFUSED = { permission_denials: [{ tool_name: "Bash", tool_use_id: "t9", tool_input: { command: "pnpm install --frozen-lockfile" } }] };
+      const refusedResult = (text: string, extra: object = {}): unknown => result(text, { ...REFUSED, ...extra });
+      const BUILT = "PR opened.\n<!-- krispy:result=pr pr=32 -->";
+
+      it.each([
+        ["a question", build, "Can I run it?\n<!-- krispy:result=question -->", {}],
+        ["a blocked ticket", pickup, "Not ready.\n<!-- krispy:result=blocked -->", {}],
+        ["a pickup with no plan marker", pickup, "I could not.", {}],
+        ["a build with no PR marker", build, planText, {}],
+        ["an error result", build, BUILT, { is_error: true }],
+      ] as const)("%s after a refusal is failed with tool-refused", async (_name, make, text, extra) => {
+        scenario({ events: [init, refusedResult(text, extra)] });
+        const outcome = await runner().run(make(), never);
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
+      });
+
+      it("a nonzero exit after a refusal is tool-refused too", async () => {
+        scenario({ events: [init, refusedResult(BUILT)], exitCode: 2 });
+        expect(await runner().run(build(), never)).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
+      });
+
+      it("the same endings without a refusal keep their own outcome and code", async () => {
+        scenario({ events: [init, result("Can I run it?\n<!-- krispy:result=question -->")] });
+        const asked = await runner().run(build(), never);
+        expect(asked.outcome).toBe("question");
+        expect(asked).not.toHaveProperty("failureCode");
+        scenario({ events: [init, result("I could not.")] });
+        expect(await runner().run(pickup(), never)).toMatchObject({ failureCode: "no-result" });
+      });
+
+      it("a usage limit and a program that can't start keep their own codes", async () => {
+        scenario({ events: [init, refusedResult("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1 });
+        expect(await runner().run(build(), never)).toMatchObject({ failureCode: "usage-limit" });
+        const missing = await runner({ claudeBin: join(repo.root, "no-such-claude") }).run(build(), never);
+        expect(missing).toMatchObject({ failureCode: "could-not-start" });
+      });
+
+      it.each([
+        ["a pickup that posted its plan", pickup, planText],
+        ["a build that opened its PR", build, BUILT],
+        ["a fix that finished", fix, "Fixed everything."],
+        ["a review that finished", review, "Reviewed."],
+      ] as const)("%s stays done", async (_name, make, text) => {
+        scenario({ events: [init, refusedResult(text)] });
+        const outcome = await runner().run(make(), never);
+        expect(outcome.outcome).toBe("done");
+        expect(outcome).not.toHaveProperty("failureCode");
+      });
+
+      it("logs each refused command once, and the token is removed from it", async () => {
+        const denials = [
+          { tool_name: "Bash", tool_use_id: "t1", tool_input: { command: `curl -H "Authorization: token ${TOKEN}" https://example.com` } },
+          { tool_name: "Bash", tool_use_id: "t1", tool_input: { command: "same call again" } },
+          { tool_name: "Write", tool_use_id: "t2", tool_input: { file_path: "/x" } },
+        ];
+        scenario({ events: [init, result(planText, { permission_denials: denials })] });
+        await runner().run(pickup(), never);
+        const said = logs.filter((line) => line.includes("was refused"));
+        expect(said).toHaveLength(2);
+        expect(said[0]).toBe("pickup #12 was refused Bash: curl -H \"Authorization: token [redacted]\" https://example.com");
+        expect(said[1]).toBe("pickup #12 was refused Write");
+        expect(logs.join("\n")).not.toContain(TOKEN);
+      });
+
+      it("logs nothing when nothing was refused", async () => {
+        scenario({ events: [init, result(planText)] });
+        await runner().run(pickup(), never);
+        expect(logs.join("\n")).not.toContain("was refused");
+      });
+
+      it("a result holds the code and nothing of the command", async () => {
+        scenario({ events: [init, refusedResult("PLANTED-FINAL")] });
+        const outcome = await runner().run(build(), never);
+        expect(outcome).toMatchObject({ failureCode: "tool-refused" });
+        expect(JSON.stringify(outcome)).not.toMatch(/PLANTED|pnpm install/);
+      });
+
+      it("a refused build saves no edits, since it didn't stop to ask", async () => {
+        scenario({ events: [init, refusedResult("Can I?\n<!-- krispy:result=question -->")], files: { "new.txt": "work\n" } });
+        expect((await runner().run(build(), never)).outcome).toBe("failed");
+        expect(existsSync(savedPath(repo.workdir, { ticket: 12, command: "build" }))).toBe(false);
+      });
+    });
+
     it("a review that posts no verdict (capped, unchanged) is done, with no marker", async () => {
       scenario({ events: [init, result("capped: 3 of 3 used")] });
       expect(await runner().run(review(), never)).toMatchObject({ outcome: "done", marker: null });

@@ -2732,6 +2732,22 @@ describe("why a run failed (#74)", () => {
         STARTED,
       ),
     ],
+    [
+      "tool-refused",
+      "build",
+      paragraphs(
+        "🙋 **The build stopped: a command it needed isn't allowed**",
+        `**Why:** the run was refused a command that this project's \`allowedTools\` doesn't allow, so it couldn't go on. A comment can't change that, so there is nothing to answer. ${LOOK}`,
+        [
+          "**What to do**",
+          "1. Find the refused command in the launcher's log",
+          "2. If it should be allowed, add a rule for it to the project's `allowedTools`",
+          "3. Restart the launcher: it reads the settings only when it starts",
+          `4. ${RETRY_ITEM}`,
+        ].join("\n"),
+        STARTED,
+      ),
+    ],
   ];
 
   it.each(full)("%s on a %s run has its own comment, in full", (code, command, expected) => {
@@ -2852,7 +2868,7 @@ describe("why a run failed (#74)", () => {
       expect(text(code)).toContain("no work was lost");
       expect(text(code)).not.toContain("thrown away");
     }
-    for (const code of ["usage-limit", "crashed", "no-result"] as const) {
+    for (const code of ["usage-limit", "crashed", "no-result", "tool-refused"] as const) {
       expect(text(code)).toContain("anything it hadn't pushed is thrown away");
       expect(text(code)).not.toContain("no work was lost");
     }

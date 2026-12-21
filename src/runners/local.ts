@@ -449,6 +449,12 @@ export class LocalRunner implements Runner {
       log,
     });
 
+    // Each call the run was refused (#104), once, for whoever has to add the rule. The command is the run's own text: it goes
+    // through `log`, which removes the token, and nowhere else.
+    for (const refusal of exit.summary.refusals) {
+      log(`${request.command} #${request.ticket} was refused ${refusal.tool}${refusal.command === undefined ? "" : `: ${refusal.command}`}`);
+    }
+
     let outcome: RunResult["outcome"];
     let marker: Marker | null = null;
     let failureCode: FailureCode | undefined;
@@ -591,11 +597,24 @@ function whyFailed(exit: Execution, clean: boolean): FailureCode {
   return clean ? "no-result" : "crashed";
 }
 
-/** Decides how a run that wasn't stopped ended, from its exit and what it printed. */
-function classify(
-  command: RunRequest["command"],
-  exit: Execution,
-): { outcome: RunResult["outcome"]; marker: Marker | null; failureCode?: FailureCode } {
+type Classified = { outcome: RunResult["outcome"]; marker: Marker | null; failureCode?: FailureCode };
+
+/**
+ * Decides how a run that wasn't stopped ended, from its exit and what it printed. A run that was refused a tool call and
+ * didn't end `done` is `failed` with `tool-refused` (#104), whatever marker it printed: a question about a refusal can't be
+ * answered by a comment, so it would only come back. The two reasons that are about the run as a whole come first: Claude
+ * Code couldn't be started, and a usage limit, where waiting is the fix. A run that was refused something and still ended
+ * `done` stays `done`.
+ */
+function classify(command: RunRequest["command"], exit: Execution): Classified {
+  const ended = classifyEnding(command, exit);
+  if (ended.outcome === "done" || exit.summary.refusals.length === 0) return ended;
+  if (ended.failureCode === "could-not-start" || ended.failureCode === "usage-limit") return ended;
+  return { outcome: "failed", marker: ended.marker, failureCode: "tool-refused" };
+}
+
+/** How a run that wasn't stopped ended, leaving refusals out of it. */
+function classifyEnding(command: RunRequest["command"], exit: Execution): Classified {
   const marker = parseMarkers(exit.summary.resultText).at(-1) ?? null;
   const clean = exit.code === 0 && exit.spawnError === undefined && exit.summary.finished && !exit.summary.isError;
   if (!clean) return { outcome: "failed", marker, failureCode: whyFailed(exit, false) };
