@@ -1,6 +1,6 @@
 # 0010 — The launcher merges an approved, green PR
 
-**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved. Amended 2026-12-16 (#81): failing checks on an approved head are told to a person once; see the amendment below. Amended 2026-12-21 (#106): the "issue body not edited" part of condition 6 is also checked when the plan is approved; see the amendment below. Amended 2026-12-21 (#113): the #81 hand-back for a `fix` that pushed nothing waits for one review of the fix's replies when it posted any ([0009](0009-review-budget.md)).
+**Status:** Accepted, 2026-12-07. Supersedes [0007](0007-supervised-merge.md). Amends [0003](0003-trust-by-identity.md) and [0008](0008-pluggable-sources-and-runners.md) rule 4. The review cap from [0009](0009-review-budget.md) stands (5 since #85). Condition 6 amended 2026-12-08 (#50): a 👍 on the plan is an approval too; see the amendment below. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): the merge gate also waits while the PR conflicts with its base branch or GitHub hasn't said yet; nothing merges until a `sync`'s new head is reviewed and approved. Amended 2026-12-16 (#81): failing checks on an approved head are told to a person once; see the amendment below. Amended 2026-12-21 (#106): the "issue body not edited" part of condition 6 is also checked when the plan is approved; see the amendment below. Amended 2026-12-21 (#113): the #81 hand-back for a `fix` that pushed nothing waits for one review of the fix's replies when it posted any ([0009](0009-review-budget.md)). Amended 2026-12-22 (#114): one refusal that passes by itself is tried again, quietly, up to 3 times; see the amendment below.
 
 ## Context
 
@@ -53,6 +53,19 @@ Condition 3 still means what it said, and a person's open thread still stops the
 - **If the ticket can't be created or a thread can't be resolved, the PR isn't merged** and one hand-back says so. `/stop` and a removed label stop the extra fix and the ticket.
 - **New writes by the launcher:** creating an issue, replying in a review thread, and resolving a thread. These are the launcher's, never a run's. The agent deny list is unchanged: a `pickup`, `build` or `fix` run still can't resolve a thread or open an issue.
 - Rolling back to a launcher from before #85 fails on a ledger with a `followup` record, because the ledger is strict.
+
+## Amendment, 2026-12-22 (#114): a refusal that passes by itself is tried again
+
+"A refused merge fails closed" still holds for every refusal but one. GitHub also refuses for a moment when another PR merged just before ("Base branch was modified"), and with several tickets finishing together that is likely. Each of those used to cost a hand-back and a manual merge.
+
+- **What counts.** Only a refusal with status **405** whose message says `Base branch was modified`. GitHub's REST docs for the merge endpoint list 405 as "merge cannot be performed" and don't give the message; it is reported with that status in GitHub community discussion 24462 (2019), where GitHub staff said it shows while the mergeability check hasn't finished and the caller should retry. It wasn't reproduced here, so status and phrase must both match. Any other 405, and every 403, 409 and 422, stays final, and so does an answer that can't be read.
+- **What the launcher does.** The tracker marks the refusal `retryable`. The launcher records a `merge` run with outcome `cancelled` and posts **no comment**. It is recorded before anything else, as a refusal is.
+- **At most 3 per head.** The gate treats a head as "already tried" once a `merge` record of it ended anything but `cancelled`, or more than 3 `cancelled` ones exist. The 4th refusal of a head is recorded `failed` and gets the usual hand-back comment, so a person sees one comment, after the last try.
+- **Nothing new schedules the retry.** The next sweep, or a `checks-completed` event, decides `merge` again. The sweep leaves a ticket alone for two minutes after its newest record, so the retry comes a few minutes later at the earliest from it.
+- **Every try is a whole merge.** The gate runs again on a fresh read, and the merge is pinned to the approved head. A new push, a `/stop`, a removed trigger label or a thread that opened stops it, as it stops a first try. The launcher never resends a merge by itself.
+- **Failing checks.** A head with only quiet tries still gets the failing-checks hand-back (#81): no person has been told anything about it.
+- **`pnpm stats`** counts only a `failed` merge as a human touch, so a quiet retry isn't one.
+- **Rolling back** to a launcher from before this change reads any `merge` record of a head as "already tried". A PR left with only a quiet record then waits with no comment: merge it by hand, or push a commit.
 
 ## Amendment, 2026-12-21 (#106): condition 6 is also checked at approval
 

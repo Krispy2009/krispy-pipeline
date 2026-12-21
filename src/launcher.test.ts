@@ -2100,6 +2100,90 @@ describe("launcher", () => {
       expect(recordedFirst).toBe(true);
     });
 
+    describe("a refusal that passes by itself (#114)", () => {
+      const SHA_B = "b".repeat(40);
+      const RETRYABLE = { merged: false, reason: "HTTP 405 (Base branch was modified. Review and try the merge again)", retryable: true } as const;
+      const approvedRig = async (): Promise<Rig> => {
+        const r = await rig();
+        r.tracker.states.set(7, approved());
+        r.ledger.runs.push(
+          { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+          { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+          { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+        );
+        return r;
+      };
+      const merges = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "merge");
+
+      // A later `checks-completed` doorbell decides again from the ledger and a fresh read, as a sweep round does.
+      const doorbell = async (r: Rig, suite: number): Promise<void> => {
+        await r.sources[0]?.emit(checksEvent(suite));
+        await settle(r.launcher);
+      };
+
+      it("posts no comment, is recorded cancelled, and a later event merges the head", async () => {
+        const r = await approvedRig();
+        r.tracker.mergeReplies.push(RETRYABLE);
+        await doorbell(r, 1);
+        expect(r.tracker.comments).toEqual([]);
+        expect(merges(r)).toEqual([expect.objectContaining({ outcome: "cancelled", headSha: SHA_A })]);
+        await doorbell(r, 2);
+        expect(r.tracker.merges).toHaveLength(2);
+        expect(r.tracker.merges.map((call) => call.options.sha)).toEqual([SHA_A, SHA_A]);
+        expect(merges(r).map((run) => run.outcome)).toEqual(["cancelled", "done"]);
+        expect(r.tracker.comments).toEqual([]);
+      });
+
+      it("after 3 quiet retries the next refusal is the usual hand-back, and nothing more is tried", async () => {
+        const r = await approvedRig();
+        r.tracker.mergeReplies.push(RETRYABLE, RETRYABLE, RETRYABLE, RETRYABLE);
+        for (let i = 1; i <= 3; i++) {
+          await doorbell(r, i);
+          expect(r.tracker.comments).toEqual([]);
+          expect(merges(r)).toHaveLength(i);
+        }
+        await doorbell(r, 4);
+        expect(merges(r).map((run) => run.outcome)).toEqual(["cancelled", "cancelled", "cancelled", "failed"]);
+        expect(r.tracker.comments).toEqual([
+          { number: 30, body: `⚠️ **Couldn't merge** \`aaaaaaa\`: ${RETRYABLE.reason}. Handing this back to you.` },
+        ]);
+        await doorbell(r, 9);
+        await doorbell(r, 10);
+        expect(r.tracker.merges).toHaveLength(4);
+        expect(r.tracker.comments).toHaveLength(1);
+      });
+
+      it("a refusal that isn't the passing one is final at once, as before", async () => {
+        const r = await approvedRig();
+        r.tracker.mergeReplies.push({ merged: false, reason: "HTTP 405 (Pull Request is not mergeable)" });
+        await doorbell(r, 1);
+        await doorbell(r, 2);
+        expect(r.tracker.merges).toHaveLength(1);
+        expect(merges(r).map((run) => run.outcome)).toEqual(["failed"]);
+        expect(r.tracker.comments).toHaveLength(1);
+      });
+
+      it("a head that moved after a quiet retry is not merged by the retry", async () => {
+        const r = await approvedRig();
+        r.tracker.mergeReplies.push(RETRYABLE);
+        await doorbell(r, 1);
+        r.tracker.states.set(7, approved({ headSha: SHA_B }));
+        await doorbell(r, 2);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("a /stop or a removed label after a quiet retry stops the retry", async () => {
+        for (const change of [{ comments: [planComment, approval, { id: 5003, authorId: HUMAN, body: "/stop" }] }, { labels: [] as string[] }]) {
+          const r = await approvedRig();
+          r.tracker.mergeReplies.push(RETRYABLE);
+          await doorbell(r, 1);
+          r.tracker.states.set(7, approved({}, change));
+          await doorbell(r, 2);
+          expect(r.tracker.merges).toHaveLength(1);
+        }
+      });
+    });
+
     it("a merge step that throws is recorded as failed and handed back, not retried", async () => {
       const r = await rig();
       r.tracker.states.set(7, approved());
@@ -4424,6 +4508,24 @@ describe("the sweep (#65)", () => {
       expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
       expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "done", headSha: SHA_A, mergeCommitSha: "e".repeat(40) }));
       expect(r.runner.requests).toEqual([]);
+    });
+
+    it("a merge refused for a moment (#114) is recorded quietly, and the next round merges the head", async () => {
+      const r = await swept();
+      r.tracker.states.set(7, approvedPr());
+      r.ledger.runs.push(...approvedLedger());
+      r.tracker.mergeReplies.push({ merged: false, reason: "HTTP 405 (Base branch was modified)", retryable: true });
+      await r.launcher.sweep();
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "cancelled", headSha: SHA_A }));
+      // The quiet record is the ticket's newest change, so a round right after it leaves the ticket to the normal path.
+      await r.launcher.sweep();
+      expect(r.tracker.merges).toHaveLength(1);
+      r.clock.ms += 3 * 60_000;
+      await r.launcher.sweep();
+      expect(r.tracker.merges).toHaveLength(2);
+      expect(r.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "merge", outcome: "done", headSha: SHA_A }));
+      expect(r.tracker.comments).toEqual([]);
     });
 
     it("the merge step reads the PR again, so a head that moved after the sweep decided isn't merged", async () => {

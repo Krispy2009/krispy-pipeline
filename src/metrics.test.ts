@@ -228,6 +228,13 @@ describe("human touch rate", () => {
     expect(overall(ledger).humanTouch).toEqual({ touched: 1, tickets: 1, rate: 1 });
   });
 
+  it("a quiet merge retry (cancelled, #114) is not a touch, and a ticket with only that isn't touched", () => {
+    expect(isHumanTouch(run("merge", 1, 0, 1, { outcome: "cancelled" }))).toBe(false);
+    expect(isHumanTouch(run("merge", 1, 0, 1, { outcome: "failed" }))).toBe(true);
+    const ledger = [run("merge", 1, 0, 1, { outcome: "cancelled" }), run("merge", 1, 5, 6)];
+    expect(overall(ledger).humanTouch).toEqual({ touched: 0, tickets: 1, rate: 0 });
+  });
+
   it("a merge that went through, a failed run and a legacy ready are not touches", () => {
     expect(isHumanTouch(run("merge", 1, 0, 1))).toBe(false);
     expect(isHumanTouch(run("build", 1, 0, 1, { outcome: "failed" }))).toBe(false);
