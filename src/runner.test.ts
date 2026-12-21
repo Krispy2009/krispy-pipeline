@@ -285,6 +285,18 @@ describe("promptFor", () => {
     );
   });
 
+  describe("a review of a fix's replies (#113)", () => {
+    it("gets replies=only right after the PR number, before the model", () => {
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, repliesOnly: true })).toBe("/review-pr 32 replies=only");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, repliesOnly: true, reviewModel: "opus" })).toBe("/review-pr 32 replies=only model=opus");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, repliesOnly: false })).toBe("/review-pr 32");
+    });
+
+    it.each(["pickup", "build", "fix", "sync"] as const)("refuses to give %s the word", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, repliesOnly: true })).toThrow(/replies-only/);
+    });
+  });
+
   describe("the reviewer's model (#119)", () => {
     it("a review gets model=<value> right after the PR number, and nothing without one", () => {
       expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: "opus" })).toBe("/review-pr 32 model=opus");

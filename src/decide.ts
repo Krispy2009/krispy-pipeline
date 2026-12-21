@@ -603,7 +603,9 @@ function restartReview(
   if (halted !== undefined) return ignore(halted);
   const pr = state.pr;
   if (pr === undefined || !pr.open) return say("there is no open PR to review");
-  if (runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
+  // A review of a push-back (#113) that didn't finish is the one second review of a head a `/retry` may start again.
+  const retryReplies = repliesReview(runs, config, pr) === "unfinished" && latestVerdict(pr, runs, config)?.value === "changes";
+  if (!retryReplies && runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
     return say("the current head was already reviewed");
   }
   const rounds = trustedVerdicts(pr, runs, config).length;
@@ -1366,8 +1368,29 @@ function handbackKind(runs: readonly RunRecord[], record: RunRecord): HandbackKi
 }
 
 /**
+ * Where the review of a push-back stands (#113), for a head whose latest `fix` ended `done` and whose verdict is `changes`:
+ * - `owed`: the fix posted at least one comment (a reply), no review of the head came after it, and an agent review is left;
+ * - `unfinished`: a review came after the fix and none of them ended `done` (a `/retry` starts it again);
+ * - `judged`: a review came after the fix and one ended `done`, and the verdict is still `changes`;
+ * - `none`: the fix posted nothing, or no review is left. The person is told as before.
+ * One review per head: once any review of the head follows the fix, `owed` is never answered again.
+ */
+type RepliesReview = "owed" | "unfinished" | "judged" | "none";
+
+function repliesReview(runs: readonly RunRecord[], config: DecideConfig, pr: PrState): RepliesReview {
+  const fix = runs.filter((run) => run.command === "fix" && run.headSha === pr.headSha).at(-1);
+  if (fix === undefined) return "none";
+  const at = runs.indexOf(fix);
+  const after = runs.slice(at + 1).filter((run) => run.command === "review" && run.headSha === pr.headSha);
+  if (after.length > 0) return after.some((run) => run.outcome === "done") ? "judged" : "unfinished";
+  if (fix.commentIds.length === 0) return "none";
+  return trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds ? "owed" : "none";
+}
+
+/**
  * A `fix` that ended `done` on a head with a `changes` verdict, with the head still the same (#81): the findings still
- * stand, and it may only have argued against them. A person is told once per head. `undefined` when this isn't that case.
+ * stand, and it may only have argued against them. If it posted a reply, the reviewer reads the replies once first (#113);
+ * then, or with no reply or no review left, a person is told once per head. `undefined` when this isn't that case.
  */
 function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   if (latestVerdict(pr, runs, config)?.value !== "changes") return undefined;
@@ -1378,10 +1401,24 @@ function fixWithoutPush(state: TicketState, runs: readonly RunRecord[], config: 
   if (runs.some((run) => run.command === "handback" && run.failedRunId === marker)) {
     return ignore("the fix of this head pushed nothing; this head was already handed back");
   }
+  // A fix that replied to the findings gets one review of the replies before a person is told (#113).
+  const replies = repliesReview(runs, config, pr);
+  if (replies === "owed") {
+    return {
+      action: "review",
+      reason: "the fix of this head pushed nothing but replied to the findings, so the reviewer reads the replies once",
+      issue: state.issue,
+      pr: pr.number,
+      sha: pr.headSha,
+    };
+  }
+  if (replies === "unfinished") return ignore("the review of the fix's replies didn't finish; it waits for a /retry");
   return {
     action: "handback",
     reason:
-      "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
+      replies === "judged"
+        ? "the reviewer read the fix's replies on this head and still asks for changes. Read the review and the replies, then push a commit or settle the PR yourself"
+        : "the fix run for this head finished without pushing anything, so the review's findings still stand. It may have argued against them in its replies on the PR. Read those, then push a commit that fixes them or settle the PR yourself",
     issue: state.issue,
     pr: pr.number,
     failedRunId: marker,

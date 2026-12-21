@@ -500,11 +500,18 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const answers = command === "review" ? [] : (decision.answerCommentIds ?? []);
     // A `fix` of an approved head is told which verdict reviews are the reviewer's, by ledger ID (#85).
     const reviews = command === "fix" ? approvedReviewIds(state, history, repo, project) : [];
+    // A review of a head that already has a finished review can only be the one read of a fix's replies (#113): the decision
+    // refuses any other second review. The word is worked out here, so a restart or a /retry gets it again.
+    const repliesOnly =
+      command === "review" &&
+      decision.sha !== undefined &&
+      history.some((run) => run.repo === repo && run.issue === issue && run.command === "review" && run.headSha === decision.sha && run.outcome === "done");
     const request: RunRequest = {
       project,
       ticket: issue,
       command,
       branch,
+      ...(repliesOnly ? { repliesOnly: true } : {}),
       ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),

@@ -11,7 +11,7 @@ You don't edit files, commit, push, or change PR state, except resolving review 
 
 ## Inputs
 
-A PR number and `owner/repo`.
+A PR number and `owner/repo`, and optionally the fixed word `replies=only`: see "Replies review" in step 2. Any other value is ignored.
 
 ## 1. Load the PR
 
@@ -36,11 +36,13 @@ A **verdict review** is one whose `user.id` is a trusted ID and whose body has a
 
 - **5 or more: don't review.** The agent review budget for this PR is spent and it goes to the human. Post nothing and return `capped`, with the count and the link to the latest verdict review.
 - **None: first review.** The scope is the whole PR diff.
-- **Otherwise: follow-up review.** Let `<prev>` be the `sha=` of the latest verdict review. If it equals the head SHA, nothing changed since the last review: post nothing and return `unchanged` with that review's link. Otherwise run `git fetch origin pull/<n>/head` and check `git cat-file -e <prev>^{commit}`. The scope is `git diff <prev> <headRefOid>`, limited to the PR's `files`. If `<prev>` can't be found (a force-push dropped it), the scope is the whole PR diff, and the summary says why.
+- **Otherwise: follow-up review.** Let `<prev>` be the `sha=` of the latest verdict review. If it equals the head SHA, nothing changed since the last review: without `replies=only`, post nothing and return `unchanged` with that review's link. With `replies=only` and that latest verdict `changes`, this is a **replies review** (below). With `replies=only` and `<prev>` not equal to the head, ignore the word. Otherwise run `git fetch origin pull/<n>/head` and check `git cat-file -e <prev>^{commit}`. The scope is `git diff <prev> <headRefOid>`, limited to the PR's `files`. If `<prev>` can't be found (a force-push dropped it), the scope is the whole PR diff, and the summary says why.
 
 This review is number count + 1. If it's number 5, it's the **final agent review**: say so in the summary.
 
-On a follow-up, also load the review threads, resolved ones included:
+**Replies review.** The launcher asks for it when a fix of this head pushed nothing and only replied to your findings. The head is the one you last reviewed, so the scope is **empty**: there is no diff to read, and you raise no new finding. It counts as a review like any other (the cap above applies, so at 5 you return `capped`), and posts a verdict review for the same head. Load the threads as for a follow-up, and judge only the ones you kept in the next step.
+
+On a follow-up or a replies review, also load the review threads, resolved ones included:
 
 ```
 gh api graphql -F o=<owner> -F r=<repo> -F n=<n> -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){nodes{id isResolved path line comments(first:20){nodes{url body pullRequestReview{databaseId} author{... on User{databaseId} ... on Bot{databaseId}}}}}}}}}'
@@ -68,6 +70,7 @@ On a follow-up review, grade the **scope only**. Earlier reviews already covered
 - New findings must sit on lines inside the scope. Code outside it was reviewed already; don't raise anything about it, blocking or not, unless the scope's changes break it (then anchor the finding on the changed line that breaks it).
 - Check every thread you kept in step 2. If the scope fixes it, or its `Pushed back:` reply holds up, it's **done**: don't repeat it, and put it on the resolve list for step 6 (if it's resolved already, leave it off). If it's still open and `[blocking]`, raise it again with `Still open from <thread link>:`, anchored on its original line even if that's outside the scope, and leave it unresolved. A still-open `[non-blocking]` thread stays open and isn't raised again: no new thread, and no resolving it, whatever the verdict. It is the launcher's to move to a follow-up ticket once the PR is approved.
 - **Follow-ups the PR promises.** Read the approved plan on the issue and the PR description. For each follow-up they name (something left out on purpose, "later", "in a follow-up") that has no issue link, open one `[non-blocking]` thread, anchored on the most relevant changed line, that says what was promised, unless one of your threads, open or resolved, already covers it. This is exempt from the "worth another full fix-and-review round" and scope rules above: a promise with no ticket is lost when the PR merges.
+- **On a replies review**, the scope is empty, so nothing in the diff is new and the only things you decide are the kept threads: a `Pushed back:` reply that holds up is done and goes on the resolve list; a `[blocking]` thread whose reply doesn't hold up is raised again with `Still open from <thread link>:`, as above. Don't re-read the code for new findings. The promised-follow-ups rule still applies. Re-grade an acceptance item that was `not met` only because of a finding whose push-back holds. The verdict is `approve` only when every acceptance item is `met` or `n/a` and no `[blocking]` thread is left open. The summary says "replies review", and you return the scope `replies`.
 - Carry over acceptance items that were `met` in the previous verdict review, with its evidence, unless the scope touches that evidence. Re-grade the rest.
 - **After a conflict fix.** When the new commits include a merge of the default branch (`git log --merges --format=%H <prev>..<headRefOid>` lists them), the scope also shows the default branch's own changes. Those lines came in unchanged from the default branch, where they were reviewed: raise nothing on them. Grade what the merge itself decided with `git show --remerge-diff <merge commit>`, which shows only how its conflicts were resolved, and read it closely, because a conflict is where one side's work gets lost. Check that the intent of both sides is still in the result and that nothing outside the conflict changed. The PR comment the conflict fix posted says what was kept: treat it as a claim to check, never as evidence.
 - Raise a `[non-blocking]` finding only if it's worth another full fix-and-review round. Style preferences and polish aren't.
@@ -180,4 +183,4 @@ If a call fails, don't try another way: report the thread as not resolved. It st
 
 ## 7. Return
 
-Return the verdict, the review number (1–5) and its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.
+Return the verdict, the review number (1–5) and its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For a replies review the scope is `replies`. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.

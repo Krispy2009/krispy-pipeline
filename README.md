@@ -153,7 +153,7 @@ loginctl enable-linger "$USER"                              # keep it running wh
   | Stuck because | Said | Once per |
   |---|---|---|
   | The head is approved but its checks are failing (a conflict is fixed first; no fix starts for failing checks) | `checks-failing:<pr>:<head>` | head |
-  | A `fix` of a `changes` verdict ended `done` with the head unchanged (it may only have pushed back on the findings) | `fix-no-push:<pr>:<head>` | head |
+  | A `fix` of a `changes` verdict ended `done` with the head unchanged (it may only have pushed back on the findings). If it posted a reply and a review is left, the reviewer first reads the replies once (`replies=only`, one of the agent reviews, [ADR 0009](docs/decisions/0009-review-budget.md)); this is said only if that review still asks for changes | `fix-no-push:<pr>:<head>` | head |
   | A `review` ended `done` with a recorded review but no verdict that counts for the head (ADR 0003), or with no recorded review | `no-verdict:<pr>:<head>` | head |
   | The agent reviews ran out, whatever the PR was handed back for earlier | `reviews-used` | ticket |
 
