@@ -54,7 +54,7 @@ export default tseslint.config(
         {
           patterns: [
             {
-              group: ["**/sources/polling.js", "**/runners/local.js", "**/trackers/github.js", "**/github/client.js", "**/github/token.js"],
+              group: ["**/sources/polling.js", "**/runners/local.js", "**/runners/notify.js", "**/trackers/github.js", "**/github/client.js", "**/github/token.js"],
               allowTypeImports: true,
               message: "Only src/main.ts imports a concrete implementation; use the interface.",
             },

@@ -8,7 +8,7 @@ import { createLedger } from "./ledger.js";
 import { createLogger } from "./log.js";
 import { buildConcrete, main, SHUTDOWN_MS, warnAboutChecksRule, warnAboutSyncRule, type BuildContext, type MainDeps, type Parts } from "./main.js";
 import type { RunRecord } from "./state.js";
-import { FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
+import { FakeNotifier, FakeRunner, FakeSource, FakeTracker, gate, MemoryLedger } from "./testing/launcher-fakes.js";
 
 const PROJECT_YAML = `id: widgets
 repo: acme/widgets
@@ -250,6 +250,73 @@ describe("main", () => {
     await launcher.stop();
   });
 
+  const concrete = async (notify?: string): Promise<Parts> =>
+    buildConcrete({
+      projects: [(await import("./config.js")).projectSchema.parse({ id: "widgets", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1001], workdir: "/tmp/widgets" })],
+      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, ...(notify === undefined ? {} : { notify }) },
+      env,
+      log: createLogger({ write: () => undefined }),
+      onSourceError: () => undefined,
+      ledger: createLedger(join(dir, "state", "unused-runs.json")),
+    });
+
+  it("no notify setting builds no notifier, and a setting builds one (#115)", async () => {
+    expect(await concrete()).not.toHaveProperty("notifier");
+    expect((await concrete("true")).notifier).toBeDefined();
+  });
+
+  it.each([
+    [true, ["merged"]],
+    [false, []],
+  ])("the notifier and notifyOnMerge: %s reach the launcher (#115)", async (notifyOnMerge, kinds) => {
+    await writeFile(join(dir, "launcher.yaml"), `notify: "true"\nnotifyOnMerge: ${notifyOnMerge}\nsweepMinutes: 0\n`);
+    const plan = "p7-202612041906";
+    const sha = "a".repeat(40);
+    const ledger = new MemoryLedger([]);
+    ledger.runs.push(
+      { repo: "acme/widgets", issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: plan, bodyHash: "0123456789ab" },
+      { repo: "acme/widgets", issue: 7, command: "build", outcome: "done", commentIds: [], planId: plan, triggerCommentId: 5002 },
+      { repo: "acme/widgets", issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: sha },
+    );
+    const h = harness({ ledger });
+    h.parts.tracker.states.set(7, {
+      issue: 7,
+      open: true,
+      bodyHash: "0123456789ab",
+      labels: ["agent:build"],
+      comments: [
+        { id: 5001, authorId: 1001, body: `<!-- krispy:plan id=${plan} -->` },
+        { id: 5002, authorId: 1001, body: `/approve ${plan}` },
+      ],
+      pr: {
+        number: 30,
+        open: true,
+        headSha: sha,
+        headRef: "krispy/7-widgets",
+        checks: "green",
+        conflict: "none",
+        unresolvedThreads: 0,
+        reviews: [{ id: 6001, authorId: 1001, commitId: sha, body: `<!-- krispy:verdict=approve sha=${sha} -->` }],
+      },
+    });
+    const notifier = new FakeNotifier();
+    const build = (context: BuildContext): Parts => ({ ...h.deps.build?.(context), notifier }) as Parts;
+    const launcher = await main({ ...h.deps, build });
+    await h.parts.source.emit({
+      type: "checks-completed",
+      repo: "acme/widgets",
+      id: `checks-completed:${sha}:1:${AT}`,
+      sha,
+      checkSuiteId: 1,
+      appId: 15368,
+      conclusion: "success",
+      updatedAt: AT,
+    });
+    await vi.waitFor(() => expect(h.parts.tracker.merges).toHaveLength(1));
+    await launcher.stop();
+    expect(notifier.kinds()).toEqual(kinds);
+  });
+
   it("sweepMinutes: 0 turns the sweep off", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     await writeFile(join(dir, "launcher.yaml"), "sweepMinutes: 0\n");
@@ -272,7 +339,7 @@ describe("main", () => {
 
 const SRC = new URL(".", import.meta.url).pathname;
 /** Modules that hold a concrete source, runner, tracker or client, as they appear in an import path. */
-const CONCRETE = [/\/sources\/polling\.js$/, /\/runners\/local\.js$/, /\/trackers\/github\.js$/, /\/github\/client\.js$/, /\/github\/token\.js$/];
+const CONCRETE = [/\/sources\/polling\.js$/, /\/runners\/local\.js$/, /\/runners\/notify\.js$/,/\/trackers\/github\.js$/, /\/github\/client\.js$/, /\/github\/token\.js$/];
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {

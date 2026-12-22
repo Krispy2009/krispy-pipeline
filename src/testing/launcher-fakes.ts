@@ -2,6 +2,7 @@ import { checkClaim, type ActiveStore, type UnknownClaim } from "../active.js";
 import type { EventSource, LauncherEvent } from "../events.js";
 import type { Ledger, UnknownRun } from "../ledger.js";
 import type { LeftoverResult, Runner, RunHooks, RunRequest, RunResult } from "../runner.js";
+import type { Notification, Notifier, NotifyKind } from "../notify.js";
 import type { Claim, ProcessRef, RunRecord, TicketState } from "../state.js";
 import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
@@ -278,7 +279,20 @@ export class FakeRunner implements Runner {
   }
 }
 
-export function gate(): { promise: Promise<void>; open: () => void } {
+export class FakeNotifier implements Notifier {
+  readonly sent: Notification[] = [];
+  /** What each notification answers after it is noted. */
+  reply: () => Promise<void> = () => Promise.resolve();
+  notify(notification: Notification): Promise<void> {
+    this.sent.push(notification);
+    return this.reply();
+  }
+  kinds(): NotifyKind[] {
+    return this.sent.map((notification) => notification.kind);
+  }
+}
+
+export function gate():{ promise: Promise<void>; open: () => void } {
   let open!: () => void;
   const promise = new Promise<void>((resolve) => {
     open = resolve;

@@ -11,7 +11,7 @@ import type { PreviewRequest, PreviewResult, Previewer } from "./preview/preview
 import { promptFor, type RunnerCommand, type RunRequest, type RunResult } from "./runner.js";
 import { RunnerConfigError } from "./runners/local.js";
 import type { Claim, PrState, RunRecord, TicketState } from "./state.js";
-import { FakeRunner, FakeSource, FakeTracker, gate, MemoryActiveStore, MemoryLedger } from "./testing/launcher-fakes.js";
+import { FakeNotifier, FakeRunner, FakeSource, FakeTracker, gate, MemoryActiveStore, MemoryLedger } from "./testing/launcher-fakes.js";
 
 const REPO = "acme/widgets";
 const HUMAN = 1001;
@@ -5503,5 +5503,219 @@ describe("the sweep (#65)", () => {
       off.launcher.reportSourceError(REPO, new DeliveryAbandonedError("labelled:7", 5, { cause: new Error("x") }));
       expect(off.logs.find((line) => line.includes("LOST DOORBELL"))).toMatch(/^<3>error: LOST DOORBELL: .*the sweep is off/);
     });
+  });
+});
+
+describe("telling a person a ticket waits for them (#115)", () => {
+  const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+  const ISSUE_URL = `https://github.com/${REPO}/issues/7`;
+  const PR_URL = `https://github.com/${REPO}/pull/30`;
+  const ask = { outcome: "question", marker: { kind: "result", value: "question" } } as const;
+  const asked = (id: number) => ({ id, authorId: HUMAN, body: "Which one?\n\n<!-- krispy:result=question -->" });
+  const built: RunRecord[] = [
+    { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+    { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+  ];
+  const reviewedOk: RunRecord = { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A };
+  const approved = (): TicketState => ticket({ comments: [planComment, approve], pr: prState({ reviews: [verdictReview(6001, "approve")] }) });
+  const checksEvent = (suite: number): LauncherEvent => ({
+    type: "checks-completed",
+    repo: REPO,
+    id: `checks-completed:${SHA_A}:${suite}:${AT}`,
+    sha: SHA_A,
+    checkSuiteId: suite,
+    appId: 15368,
+    conclusion: "success",
+    updatedAt: AT,
+  });
+
+  async function told(deps: Partial<LauncherDeps> = {}): Promise<Rig & { notifier: FakeNotifier }> {
+    const notifier = new FakeNotifier();
+    return { ...(await rig({ deps: { notifier, ...deps } })), notifier };
+  }
+  const deliver = async (r: Rig, event: LauncherEvent): Promise<void> => {
+    await r.sources[0]?.emit(event);
+    await settle(r.launcher);
+  };
+
+  it("notifies once for a plan that is waiting, with the ticket's link, also when the event is repeated", async () => {
+    const r = await told();
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await deliver(r, labelled());
+    await deliver(r, labelled());
+    expect(r.notifier.sent).toEqual([{ kind: "plan", repo: REPO, number: 7, url: ISSUE_URL }]);
+  });
+
+  it("notifies once for a pickup that stopped to ask", async () => {
+    const r = await told();
+    r.tracker.states.set(7, ticket({ comments: [asked(5001)] }));
+    r.runner.replies.set("pickup", { ...ask, commentIds: [5001] });
+    await deliver(r, labelled());
+    expect(r.notifier.sent).toEqual([{ kind: "question", repo: REPO, number: 7, url: ISSUE_URL }]);
+  });
+
+  it("notifies once for a build that stopped to ask", async () => {
+    const r = await told();
+    r.ledger.runs.push(built[0] as RunRecord);
+    r.tracker.states.set(7, ticket({ comments: [planComment, approve, asked(5004)] }));
+    r.runner.replies.set("build", { ...ask, commentIds: [5004] });
+    await deliver(r, commentEvent(5002, approve.body));
+    expect(r.runner.requests.map((q) => q.command)).toEqual(["build"]);
+    expect(r.notifier.kinds()).toEqual(["question"]);
+  });
+
+  it("notifies once for a fix that stopped to ask", async () => {
+    const r = await told();
+    r.ledger.runs.push(...built);
+    r.tracker.states.set(7, ticket({ comments: [planComment, approve, asked(5004)], pr: prState({ reviews: [verdictReview(6001, "changes")] }) }));
+    r.runner.replies.set("review", { commentIds: [6001] });
+    r.runner.replies.set("fix", { ...ask, commentIds: [5004] });
+    await deliver(r, headEvent());
+    expect(r.runner.requests.map((q) => q.command)).toEqual(["review", "fix"]);
+    expect(r.notifier.sent).toEqual([{ kind: "question", repo: REPO, number: 7, url: ISSUE_URL }]);
+  });
+
+  it("notifies once for a sync that stopped to ask", async () => {
+    const r = await told();
+    r.tracker.states.set(7, ticket({ comments: [asked(5004)], pr: prState({ conflict: "conflicting", baseSha: "c".repeat(40) }) }));
+    r.tracker.open.set(REPO, [7]);
+    r.runner.replies.set("sync", { ...ask, commentIds: [5004] });
+    await r.launcher.sweep();
+    await settle(r.launcher);
+    expect(r.runner.requests.map((q) => q.command)).toEqual(["sync"]);
+    expect(r.notifier.kinds()).toEqual(["question"]);
+  });
+
+  it("sends one notification, the hand-back, when the question never reached the ticket", async () => {
+    const r = await told();
+    r.runner.replies.set("pickup", ask);
+    await deliver(r, labelled());
+    expect(r.tracker.comments).toHaveLength(1);
+    expect(r.notifier.sent).toEqual([{ kind: "handback", repo: REPO, number: 7, url: ISSUE_URL }]);
+  });
+
+  it("still notifies of the question when that hand-back can't be posted", async () => {
+    const r = await told();
+    r.tracker.comment = async () => Promise.reject(new Error("GitHub is down"));
+    r.runner.replies.set("pickup", ask);
+    await deliver(r, labelled());
+    expect(r.notifier.kinds()).toEqual(["question"]);
+  });
+
+  it("still notifies of the question when the next step can't be decided", async () => {
+    const r = await told();
+    r.runner.replies.set("pickup", async () => {
+      r.tracker.failNextRead = true;
+      return { outcome: "question", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+    });
+    await deliver(r, labelled());
+    expect(r.notifier.kinds()).toEqual(["question"]);
+  });
+
+  it("notifies of a hand-back on the issue", async () => {
+    const r = await told();
+    r.runner.replies.set("pickup", { outcome: "failed", failureCode: "setup" });
+    await deliver(r, labelled());
+    expect(r.notifier.sent).toEqual([{ kind: "handback", repo: REPO, number: 7, url: ISSUE_URL }]);
+  });
+
+  it("notifies of a hand-back on the PR with the ticket's number and the PR's link", async () => {
+    const r = await told();
+    r.ledger.runs.push(...built);
+    r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState() }));
+    r.runner.replies.set("review", { outcome: "failed", failureCode: "setup" });
+    await deliver(r, headEvent());
+    expect(r.notifier.sent).toEqual([{ kind: "handback", repo: REPO, number: 7, url: PR_URL }]);
+  });
+
+  it("notifies of a refused merge once", async () => {
+    const r = await told();
+    r.ledger.runs.push(...built, reviewedOk);
+    r.tracker.states.set(7, approved());
+    r.tracker.mergeReplies.push({ merged: false, reason: "conflict" });
+    await deliver(r, checksEvent(1));
+    await deliver(r, checksEvent(2));
+    expect(r.notifier.sent).toEqual([{ kind: "merge-refused", repo: REPO, number: 7, url: PR_URL }]);
+  });
+
+  it("notifies of a refused merge whose comment couldn't be posted", async () => {
+    const r = await told();
+    r.ledger.runs.push(...built, reviewedOk);
+    r.tracker.states.set(7, approved());
+    r.tracker.mergeReplies.push({ merged: false, reason: "conflict" });
+    r.tracker.comment = async () => Promise.reject(new Error("GitHub is down"));
+    await deliver(r, checksEvent(1));
+    expect(r.notifier.kinds()).toEqual(["merge-refused"]);
+  });
+
+  it.each([
+    [true, [{ kind: "merged", repo: REPO, number: 7, url: PR_URL }]],
+    [false, []],
+  ])("with notifyOnMerge: %s a merge sends what it should", async (notifyOnMerge, sent) => {
+    const r = await told({ notifyOnMerge });
+    r.ledger.runs.push(...built, reviewedOk);
+    r.tracker.states.set(7, approved());
+    await deliver(r, checksEvent(1));
+    expect(r.tracker.merges).toHaveLength(1);
+    expect(r.notifier.sent).toEqual(sent);
+  });
+
+  it("sends nothing for a merge that is retried quietly", async () => {
+    const r = await told({ notifyOnMerge: true });
+    r.ledger.runs.push(...built, reviewedOk);
+    r.tracker.states.set(7, approved());
+    r.tracker.mergeReplies.push({ merged: false, reason: "Base branch was modified", retryable: true });
+    await deliver(r, checksEvent(1));
+    expect(r.notifier.sent).toEqual([]);
+  });
+
+  it.each(["usage-limit", "crashed"] as const)("sends nothing for a run that is started again by itself (%s)", async (failureCode) => {
+    const r = await told();
+    r.runner.replies.set("pickup", { outcome: "failed", failureCode });
+    await deliver(r, labelled());
+    expect(r.notifier.sent).toEqual([]);
+    await r.launcher.stop();
+  });
+
+  it.each([
+    ["never settles", () => new Promise<void>(() => undefined)],
+    ["rejects", () => Promise.reject(new Error(UNLIKELY))],
+    [
+      "throws",
+      (): Promise<void> => {
+        throw new Error(UNLIKELY);
+      },
+    ],
+  ])("a notifier that %s doesn't hold up the next step, and its error isn't logged", async (name, reply) => {
+    const r = await told();
+    r.notifier.reply = reply;
+    r.tracker.states.set(8, ticket({ issue: 8 }));
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await deliver(r, labelled(7));
+    await deliver(r, labelled(8));
+    expect(r.ledger.runs.map((run) => [run.issue, run.command, run.outcome])).toEqual([
+      [7, "pickup", "done"],
+      [8, "pickup", "done"],
+    ]);
+    expect(r.notifier.kinds()).toEqual(["plan", "plan"]);
+    expect(r.logs.some((line) => line.includes("a notification failed"))).toBe(name !== "never settles");
+    expect(r.logs.join("\n")).not.toContain(UNLIKELY);
+  });
+
+  it("stop() waits for a notification that is on its way", async () => {
+    const r = await told();
+    const sending = gate();
+    r.notifier.reply = () => sending.promise;
+    r.runner.replies.set("pickup", { marker: { kind: "plan", id: PLAN }, commentIds: [5001] });
+    await deliver(r, labelled());
+    let stopped = false;
+    const stopping = r.launcher.stop().then(() => {
+      stopped = true;
+    });
+    for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(stopped).toBe(false);
+    sending.open();
+    await stopping;
+    expect(stopped).toBe(true);
   });
 });

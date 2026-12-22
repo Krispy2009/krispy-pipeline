@@ -26,6 +26,7 @@ import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
 import { handbackFields } from "./handback.js";
 import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
+import { pageUrl, type Notifier, type NotifyKind } from "./notify.js";
 import type { Previewer } from "./preview/previewer.js";
 import { createQueue } from "./queue.js";
 import { recoverClaims } from "./recover.js";
@@ -82,6 +83,10 @@ export interface LauncherDeps {
    * does the step it is owed. `0` or absent turns the timer off (`sweep()` still runs a round when asked).
    */
   sweepMs?: number;
+  /** Told when a ticket starts waiting for a person (#115). Absent: nothing is told. */
+  notifier?: Notifier;
+  /** Also tell the notifier when a ticket merges (#115). */
+  notifyOnMerge?: boolean;
 }
 
 export interface Launcher {
@@ -98,7 +103,9 @@ export interface Launcher {
 }
 
 export function createLauncher(deps: LauncherDeps): Launcher {
-  const { sources, tracker, runner, previewer, ledger, active, log } = deps;
+  const { sources, tracker, runner, previewer, ledger, active, log, notifier } = deps;
+  // Notifications on their way (#115). Nothing waits for one before going on; `stop()` waits for them all.
+  const notifying = new Set<Promise<void>>();
   const now = deps.now ?? Date.now;
   const machine = deps.machine ?? hostname();
   const newId = deps.newId ?? randomUUID;
@@ -229,12 +236,32 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     });
   }
 
-  async function act(project: Project, decision: Decision, state: TicketState, event?: DecideEvent): Promise<void> {
+  /**
+   * Tells a person that ticket `issue` is waiting for them (#115), linking its PR when `pr` is given. It is started and
+   * not awaited, so a slow or broken notifier holds up no step. Its error isn't logged: it can quote the command.
+   */
+  function notify(kind: NotifyKind, repo: string, issue: number, pr?: number): void {
+    if (notifier === undefined) return;
+    const url = pr === undefined ? pageUrl(repo, "issues", issue) : pageUrl(repo, "pull", pr);
+    const failed = (): void => log.warn("a notification failed", { kind, repo, number: issue });
+    try {
+      const sent: Promise<void> = notifier
+        .notify({ kind, repo, number: issue, url })
+        .catch(failed)
+        .finally(() => notifying.delete(sent));
+      notifying.add(sent);
+    } catch {
+      failed();
+    }
+  }
+
+  /** `posted` is called once a hand-back's comment is on the ticket, so the caller knows the person was told. */
+  async function act(project: Project, decision: Decision, state: TicketState, event?: DecideEvent, posted?: () => void): Promise<void> {
     switch (decision.action) {
       case "ignore":
         return;
       case "handback":
-        return handback(project, decision, state);
+        return handback(project, decision, state, posted);
       case "remind":
         return remind(project, decision, state, event);
       case "reply":
@@ -663,7 +690,19 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ms: durationMs,
       failureCode,
     });
-    if (stopping !== undefined) return;
+    if (command === "pickup" && outcome === "done") notify("plan", repo, issue);
+    // A run that asked something is waiting for an answer. If its question never reached the ticket, the hand-back below
+    // says so and is the one notification for that wait.
+    let asked = outcome === "question" && command !== "review";
+    const notifyQuestion = (): void => {
+      if (!asked) return;
+      asked = false;
+      notify("question", repo, issue);
+    };
+    if (stopping !== undefined) {
+      notifyQuestion();
+      return;
+    }
     if (nextTry !== undefined) {
       // The step isn't over, so there is nothing to decide after it: it runs again when the wait ends.
       await tellUsagePause(repo, issue, command, nextTry);
@@ -694,7 +733,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         return;
       }
       if (mayRetry) await release(claim, "a failed step");
-      await act(project, next, after);
+      if (next.action !== "handback") notifyQuestion();
+      await act(project, next, after, undefined, () => {
+        asked = false;
+      });
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
       // The network may still be down. The claim is on file, so it is looked at again after the wait, as a retry is.
@@ -703,6 +745,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         waiting = true;
       }
     } finally {
+      // Still owed when the next step couldn't be decided, or its hand-back couldn't be posted.
+      notifyQuestion();
       if (mayRetry && !waiting) unmark(project, issue);
     }
   }
@@ -911,13 +955,15 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
-  async function handback(project: Project, decision: Decision, state: TicketState): Promise<void> {
+  async function handback(project: Project, decision: Decision, state: TicketState, posted?: () => void): Promise<void> {
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
     const startedAt = iso();
     // A failed run brings its own comment (#74), written in fixed words; every other hand-back is one sentence in a wrapper.
     const body = decision.comment ?? `🙋 **Handing this back to you:** ${decision.reason}.`;
     const id = await tracker.comment(repo, decision.pr ?? issue, body);
+    posted?.();
+    notify("handback", repo, issue, decision.pr);
     await recordPosted({
       repo,
       issue,
@@ -1100,6 +1146,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       await ledger.append(record);
       if (result.merged) {
         log.info("merged", { mark: "merged", repo, issue, pr, commit: result.commitSha });
+        if (deps.notifyOnMerge === true) notify("merged", repo, issue, pr);
         return;
       }
       if (quiet) {
@@ -1119,6 +1166,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       } catch (error) {
         log.error("couldn't post the refused-merge comment; the refusal is in the ledger", { repo, issue, pr, error });
       }
+      notify("merge-refused", repo, issue, pr);
     } finally {
       merging.delete(key);
     }
@@ -1545,6 +1593,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // A round in flight stops at its next ticket; it is waited for so nothing it started is left running.
     await sweeping;
     await chain;
+    // Each one settles within the notifier's own time limit.
+    await Promise.all(notifying);
   }
 
   const launcher: Launcher = {
