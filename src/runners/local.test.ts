@@ -790,6 +790,16 @@ describe("LocalRunner", () => {
         ]);
       });
 
+      it("doesn't call a joined command always denied, since it was matched as one text (#145)", async () => {
+        // Neither part matches `git push *+*` alone: the `+` belongs to the second command.
+        const command = "git push origin x && some-tool a+b";
+        scenario({ events: [init, result(planText, refused(command))] });
+        await runner().run(pickup(), never);
+        expect(saidRefused()).toEqual([
+          `pickup #12 was refused Bash (matches the deny rule Bash(git push *+*) only as one text of several parts; check each part): ${command}`,
+        ]);
+      });
+
       it("leaves the line of a command that an allow rule could let through as it was (#145)", async () => {
         scenario({ events: [init, result(planText, refused("pnpm install --frozen-lockfile"))] });
         await runner().run(pickup(), never);
