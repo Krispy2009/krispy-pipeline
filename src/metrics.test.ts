@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UnknownRun } from "./ledger.js";
-import { computeStats, isHumanTouch, percentile, type Metrics, type Window } from "./metrics.js";
+import { computeStats, isHumanTouch, MODEL_NOT_RECORDED, percentile, type Metrics, type Window } from "./metrics.js";
 import type { RunRecord } from "./state.js";
 
 const BASE = Date.UTC(2026, 11, 10, 0, 0, 0);
@@ -818,5 +818,71 @@ describe("computeStats", () => {
   it("gives the same answer for the same input, whatever order the ledger is in", () => {
     const ledger = [run("pickup", 1, 0, 5), run("review", 1, 10, 15), run("fix", 1, 20, 25), run("pickup", 2, 0, 5, { repo: "acme/gadgets" })];
     expect(computeStats([...ledger].reverse(), WINDOW)).toEqual(computeStats(ledger, WINDOW));
+  });
+});
+
+describe("by model (#137)", () => {
+  const built = (issue: number, start: number, model?: string, over: Partial<RunRecord> = {}): RunRecord =>
+    run("build", issue, start, start + 5, { ...(model === undefined ? {} : { model }), ...over });
+  const review = (issue: number, start: number): RunRecord => run("review", issue, start, start + 5);
+  const fix = (issue: number, start: number): RunRecord => run("fix", issue, start, start + 5);
+
+  it("gives each build model its own yield and mean rounds, and the rows add up to first-pass yield", () => {
+    const m = overall([
+      built(1, 0, "opus"), review(1, 10),
+      built(2, 0, "sonnet"), review(2, 10), fix(2, 20), review(2, 30),
+      built(3, 0, "sonnet"), review(3, 10),
+    ]);
+    expect(m.byModel.builds).toEqual({
+      opus: { reviewed: 1, clean: 1, rate: 1, meanRounds: 1 },
+      sonnet: { reviewed: 2, clean: 1, rate: 0.5, meanRounds: 1.5 },
+    });
+    expect(m.firstPassYield).toMatchObject({ reviewed: 3, clean: 2 });
+  });
+
+  it("takes the latest build before the first review, not an earlier one or one after it", () => {
+    const m = overall([built(1, 0, "sonnet"), built(1, 10, "opus"), review(1, 20), built(1, 30, "haiku"), review(1, 40)]);
+    expect(Object.keys(m.byModel.builds)).toEqual(["opus"]);
+  });
+
+  it("names the model of a build from before the window", () => {
+    const window = { from: new Date(at(100)), to: WINDOW.to };
+    expect(Object.keys(overall([built(1, 0, "opus"), review(1, 200)], window).byModel.builds)).toEqual(["opus"]);
+  });
+
+  it("puts a build with no model, and a ticket with no build, under not recorded, sorted last", () => {
+    const m = overall([built(1, 0), review(1, 10), review(2, 10), built(3, 0, "sonnet"), review(3, 10), built(4, 0, "Opus"), review(4, 10)]);
+    expect(Object.keys(m.byModel.builds)).toEqual(["Opus", "sonnet", MODEL_NOT_RECORDED]);
+    expect(m.byModel.builds[MODEL_NOT_RECORDED]?.reviewed).toBe(2);
+  });
+
+  it("counts runs per command and model with the corrected cost, and never an unknown cost as $0", () => {
+    const m = overall([
+      run("pickup", 1, 0, 5, { model: "opus", sessionId: "s1", costUsd: 1 }),
+      built(1, 10, "opus", { sessionId: "s1", costUsd: 3 }),
+      built(2, 10, "opus"),
+      built(3, 10, "sonnet"),
+      run("handback", 3, 20, 21),
+    ]);
+    expect(m.byModel.runs).toEqual({
+      pickup: { opus: { runs: 1, knownCostRuns: 1, totalUsd: 1, meanUsd: 1 } },
+      build: {
+        opus: { runs: 2, knownCostRuns: 1, totalUsd: 2, meanUsd: 2 },
+        sonnet: { runs: 1, knownCostRuns: 0, totalUsd: 0, meanUsd: null },
+      },
+    });
+  });
+
+  it("gives a model named like an Object member an ordinary row", () => {
+    const m = overall([built(1, 0, "constructor"), review(1, 10)]);
+    expect(Object.entries(m.byModel.builds)).toEqual([["constructor", { reviewed: 1, clean: 1, rate: 1, meanRounds: 1 }]]);
+    expect(Object.entries(m.byModel.runs.build ?? {}).map(([name, row]) => [name, row.runs])).toEqual([["constructor", 1]]);
+  });
+
+  it("is split per repo, and empty for an empty ledger", () => {
+    const stats = computeStats([built(1, 0, "opus"), built(2, 0, "sonnet", { repo: "acme/gadgets" })], WINDOW);
+    expect(Object.keys(stats.perRepo["acme/widgets"]?.byModel.runs.build ?? {})).toEqual(["opus"]);
+    expect(Object.keys(stats.perRepo["acme/gadgets"]?.byModel.runs.build ?? {})).toEqual(["sonnet"]);
+    expect(overall([]).byModel).toEqual({ builds: {}, runs: {} });
   });
 });

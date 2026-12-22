@@ -20,6 +20,9 @@ import { FAILURE_CODES, HANDBACK_KINDS, type FailureCode, type HandbackKind, typ
  *   a `build` is charged its reported cost less that of the latest earlier run on the ticket with the same `sessionId` and
  *   a known cost (its `pickup`, or an earlier `build`), never below zero. With no such run it is charged as reported. The
  *   `raw` fields are what was reported.
+ * - **By model** (#137), a reviewed ticket belongs to the model of its latest `build` started before its first `review` in
+ *   the window; that build may be from before the window. Model names are taken as recorded, so an alias and a full ID
+ *   are two rows. A run with no model, and a ticket with no such build, go under `MODEL_NOT_RECORDED`.
  *
  * - A ticket is **merged in the window** when it has a `merge` run that went through (`done`) and started in the window
  *   (#40). Only merges the launcher made are in the ledger; a PR merged by hand is invisible here. Everything about a
@@ -91,6 +94,11 @@ export interface Metrics {
     unknownCostRuns: number;
     perTicket: { ticket: string; usd: number; rawUsd: number }[];
   };
+  /**
+   * Split by the model recorded on a run (#137). `builds` covers the tickets of `firstPassYield`, per build model.
+   * `runs` is per command, then per model, over the Claude runs in the window, cost corrected as in `cost`.
+   */
+  byModel: { builds: Record<string, BuildModel>; runs: Record<string, Record<string, ModelRuns>> };
   /** Tickets whose merge went through in the window (#40), judged over each ticket's history up to that merge. */
   merged: {
     /** Throughput: tickets merged in the window. A ticket merged twice counts once. */
@@ -109,6 +117,25 @@ export interface Metrics {
 
 /** The `handbacks` key for a hand-back recorded before kinds were (#122). */
 export const KIND_NOT_RECORDED = "kind-not-recorded";
+
+/** The `byModel` key for a run with no model on record. Its space and brackets can't match `MODEL_PATTERN`. */
+export const MODEL_NOT_RECORDED = "(not recorded)";
+
+export interface BuildModel {
+  reviewed: number;
+  clean: number;
+  rate: number | null;
+  /** `review` runs per ticket, every outcome counted, as in `reviewRounds`. */
+  meanRounds: number;
+}
+
+export interface ModelRuns {
+  runs: number;
+  knownCostRuns: number;
+  /** Over the runs with a known cost. */
+  totalUsd: number;
+  meanUsd: number | null;
+}
 
 /** The corrected cost of each build that resumed a session with a known cost so far; other runs aren't in it. */
 type CorrectedCosts = ReadonlyMap<RunRecord, number>;
@@ -244,6 +271,7 @@ function metricsFor(
     outcomes: outcomes(runs, unknownRuns),
     failures: failures(runs),
     cost: cost(runs, corrected),
+    byModel: { builds: buildModels(byTicket, ledger), runs: modelRuns(runs, corrected) },
     merged: merged(runs, ledger, corrected),
   };
 }
@@ -281,6 +309,52 @@ function firstPassYield(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Me
     if (result) clean++;
   }
   return { reviewed, clean, rate: ratio(clean, reviewed) };
+}
+
+/** Alphabetical, with the runs that have no model last. */
+function byModelName<T>(groups: ReadonlyMap<string, T>): [string, T][] {
+  const rank = (name: string): number => (name === MODEL_NOT_RECORDED ? 1 : 0);
+  return [...groups].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b));
+}
+
+// Built with `Map` and `Object.fromEntries`: `constructor` is a valid model name, and `table[name] ??=` would find it
+// on the prototype.
+function buildModels(byTicket: ReadonlyMap<string, readonly RunRecord[]>, ledger: readonly RunRecord[]): Record<string, BuildModel> {
+  const history = groupBy(ledger, ticketOf);
+  const tickets: { model: string; clean: boolean; rounds: number }[] = [];
+  for (const [ticket, runs] of byTicket) {
+    const clean = cleanAfterFirstReview(runs);
+    if (clean === undefined) continue;
+    const reviews = runs.filter((run) => run.command === "review");
+    const firstReview = Math.min(...reviews.map((run) => startOf(run) ?? Number.POSITIVE_INFINITY));
+    const build = (history.get(ticket) ?? [])
+      .filter((run) => run.command === "build" && (startOf(run) ?? Number.POSITIVE_INFINITY) < firstReview)
+      .sort((a, b) => (startOf(b) ?? 0) - (startOf(a) ?? 0))[0];
+    tickets.push({ model: build?.model ?? MODEL_NOT_RECORDED, clean, rounds: reviews.length });
+  }
+  return Object.fromEntries(
+    byModelName(groupBy(tickets, (t) => t.model)).map(([model, list]) => {
+      const clean = list.filter((t) => t.clean).length;
+      const meanRounds = sum(list.map((t) => t.rounds)) / list.length;
+      return [model, { reviewed: list.length, clean, rate: ratio(clean, list.length), meanRounds }];
+    }),
+  );
+}
+
+function modelRuns(runs: readonly RunRecord[], corrected: CorrectedCosts): Record<string, Record<string, ModelRuns>> {
+  const byCommand = groupBy(runs.filter(isClaudeRun), (run) => run.command);
+  return Object.fromEntries(
+    RUNNER_COMMANDS.filter((command) => byCommand.has(command)).map((command) => {
+      const models = byModelName(groupBy(byCommand.get(command) ?? [], (run) => run.model ?? MODEL_NOT_RECORDED));
+      const rows = models.map(([model, list]) => {
+        const known = list.filter((run) => run.costUsd !== undefined);
+        const totalUsd = sum(known.map((run) => chargedUsd(run, corrected)));
+        const meanUsd = known.length === 0 ? null : totalUsd / known.length;
+        return [model, { runs: list.length, knownCostRuns: known.length, totalUsd, meanUsd }] as const;
+      });
+      return [command, Object.fromEntries(rows)];
+    }),
+  );
 }
 
 /** The time a run took, from both timestamps, or undefined when it has only one. */
