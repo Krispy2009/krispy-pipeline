@@ -38,6 +38,7 @@ describe("postedCommentId", () => {
     ["gh api repos/acme/widgets/pulls/32/reviews --input review.json", json(700, REPO, "pull/32"), 700],
     ["gh api repos/acme/widgets/issues/32/comments -f body=hi", json(701), 701],
     ["gh api repos/acme/widgets/pulls/32/comments/9/replies -f body='Fixed in abc'", json(702, REPO, "pull/32"), 702],
+    ["gh api repos/acme/widgets/pulls/32/comments/9/replies -F body=@.krispy/reply-9.md", json(706, REPO, "pull/32"), 706],
     ["gh api -X POST repos/acme/widgets/issues/12/comments --input c.json", json(703), 703],
     ["gh api --method POST repos/acme/widgets/issues/12/comments --input c.json", json(704), 704],
     ["gh api repos/acme/widgets/pulls/32/comments -F body=@c.md", json(705, REPO, "pull/32"), 705],

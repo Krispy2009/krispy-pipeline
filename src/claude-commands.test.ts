@@ -162,6 +162,68 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("thread replies are posted from a file (#138)", () => {
+    const REPLY = "gh api repos/acme/acme/pulls/x/comments/x/replies -F body=@.krispy/reply-x.md";
+    const INLINE = "gh api repos/acme/acme/pulls/x/comments/x/replies -f body='Left open: falls through to the merge gate hand-back'";
+    const fix = files.find((f) => f.file === "commands/fix-review.md");
+    const fixText = readFileSync(join(root, "claude/commands/fix-review.md"), "utf8");
+    /** A `body` field of a `gh api` command, as `[flag, value]` pairs. Quoted values keep their quotes. */
+    const bodyFields = (command: string): string[] =>
+      [...command.matchAll(/\s(?:-f|-F|--field|--raw-field)(?:\s+|=)body=(\S*)/g)].map((m) => m[1] ?? "");
+
+    it("posts every thread reply from a .krispy file with -F body=@…, and has no inline -f body= reply", () => {
+      const replies = (fix?.commands ?? []).filter((command) => /\/comments\/x\/replies(?:\s|$)/.test(command));
+      expect(replies).toEqual([REPLY]);
+      expect(fixText).not.toMatch(/replies -f body=/);
+      expect(fixText).toContain("`.krispy/reply-<databaseId>.md`");
+    });
+
+    it("says to write the reply with Write, to read it with -F @, and never to put the text in the command", () => {
+      expect(fixText).toMatch(/Write each reply with `Write` to `\.krispy\/reply-<databaseId>\.md`/);
+      expect(fixText).toMatch(/`-F` with `@` reads the value from the file\. `-f` would post the path as text/);
+      expect(fixText).toMatch(/\*\*Never put reply text in the command\.\*\*/);
+      expect(fixText).toMatch(/exactly as shown and add nothing/);
+    });
+
+    it("the documented reply command is allowed by the example config and matches no deny rule for a fix run", () => {
+      expect(bashRuleMatches(exampleTools, REPLY)).toBe(true);
+      expect(bashRuleMatches(deniedToolsFor("fix"), REPLY)).toBe(false);
+      expect(isPosting(REPLY)).toBe(true);
+      expect(reshaped(REPLY)).toBe(false);
+    });
+
+    it("the same command with an inline reply that says merge is denied, which is why the reply comes from a file", () => {
+      expect(bashRuleMatches(deniedToolsFor("fix"), INLINE)).toBe(true);
+      expect(bashRuleMatches(deniedToolsFor("fix"), INLINE.replace("merge", "gate"))).toBe(false);
+    });
+
+    it("has no gh api command in claude/ that carries comment, reply or review text inline", () => {
+      const api = files.flatMap((f) => f.commands.filter((command) => /^gh\s+api\s/.test(command)).map((command) => ({ file: f.file, command })));
+      // A broken collector can't pass by finding nothing.
+      expect(api.length).toBeGreaterThan(8);
+      let withBody = 0;
+      for (const { file, command } of api) {
+        for (const value of bodyFields(command)) {
+          withBody += 1;
+          expect(value, `${file}: ${command}`).toMatch(/^@\S+$/);
+        }
+        // A posting command other than graphql sends no field but a file's content.
+        if (isPosting(command) && !/^gh\s+api\s+graphql\s/.test(command)) {
+          expect(command, `${file}: ${command}`).toMatch(/\s--input\s+\S+$|\s-F\s+body=@\S+$/);
+        }
+        // A GraphQL mutation never takes free text either. (`body` as a field a query reads is fine.)
+        if (/^gh\s+api\s+graphql\s/.test(command)) expect(command, `${file}: ${command}`).not.toMatch(/mutation[^']*\b(?:body|text|message)\s*:/i);
+      }
+      expect(withBody).toBeGreaterThan(0);
+    });
+
+    it("catches an inline body in a command, so the check above can fail", () => {
+      expect(bodyFields(INLINE)).toEqual(["'Left"]);
+      expect(bodyFields(REPLY)).toEqual(["@.krispy/reply-x.md"]);
+      expect(bodyFields("gh api repos/acme/acme/issues/x/comments --raw-field body=hi")).toEqual(["hi"]);
+    });
+  });
+
   it("says to run one command per call in every file", () => {
     for (const { file } of files) {
       expect(readFileSync(join(root, "claude", file), "utf8"), file).toMatch(/one command per Bash call/);

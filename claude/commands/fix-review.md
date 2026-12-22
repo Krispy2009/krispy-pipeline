@@ -143,9 +143,13 @@ Reply to the first comment in each thread, with one of these bodies:
 - `⏭️ Deferred with your agreement: <reason>. Follow-up: <issue link or proposed title>`
 - `⏭️ Left open: <reason>` (an out-of-scope `[non-blocking]` finding on an approved PR, see "Reviews to work")
 
+Write each reply with `Write` to `.krispy/reply-<databaseId>.md` in the working directory, then post it:
+
 ```
-gh api repos/OWNER/REPO/pulls/<pr>/comments/<databaseId>/replies -f body='<reply>'
+gh api repos/OWNER/REPO/pulls/<pr>/comments/<databaseId>/replies -F body=@.krispy/reply-<databaseId>.md
 ```
+
+`-F` with `@` reads the value from the file. `-f` would post the path as text. **Never put reply text in the command.** The run's deny rules match the whole command text, so a reply that says "merge" would match the rule against merging and be refused, even though the reply is harmless.
 
 Body findings have no thread to reply to. Answer all of them in one PR comment. One line per finding, starting with the finding's tag and path (or, for an Acceptance row, the item), followed by the same reply wording as the thread replies (fixed, pushed back, or deferred with your agreement). The last line is the marker `<!-- krispy:answers review=<review id> -->`, which a later run uses to skip a verdict it already answered:
 
