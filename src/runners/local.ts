@@ -222,7 +222,7 @@ export interface LocalRunnerOptions {
   env?: NodeJS.ProcessEnv;
   /** Overrides the project's `runMinutes`, in milliseconds. For tests. */
   timeoutMs?: number;
-  /** Overrides `SAVE_LIMIT_MS`, the time a save after a timeout or a crash gets. For tests. */
+  /** Overrides `SAVE_LIMIT_MS`, the time a save after a run that was cut short gets. For tests. */
   saveLimitMs?: number;
   /** How long a stopped run gets to exit after SIGTERM before the whole group is killed. Default 5000. */
   killGraceMs?: number;
@@ -235,10 +235,16 @@ export interface LocalRunnerOptions {
 }
 
 /**
- * How long saving the edits of a run that timed out or crashed may take (#124), so a huge tree can't hang the launcher.
- * Below the service's `TimeoutStopSec`. A question's save has no limit.
+ * How long saving the edits of a run that was cut short may take (#124): a timeout, or a failure in `SAVES_EDITS`. It keeps
+ * a huge tree from hanging the launcher. Below the service's `TimeoutStopSec`. A question's save has no limit.
  */
 export const SAVE_LIMIT_MS = 30_000;
+
+/**
+ * The failures after which a run that started keeps its unpushed edits (#124, #153). `could-not-start` isn't here, nor is a
+ * failure with no code: such a run has done nothing worth keeping, or nothing says what it did.
+ */
+const SAVES_EDITS: ReadonlySet<FailureCode> = new Set(["crashed", "no-result", "usage-limit", "tool-refused"]);
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 const STDERR_TAIL = 4096;
@@ -287,7 +293,7 @@ export class LocalRunner implements Runner {
         model: modelFor(project, request.command),
         // Why a run failed (#74), a code from a closed list, set only for a failed run. No text goes with it.
         ...(outcome === "failed" && failureCode !== undefined ? { failureCode } : {}),
-        // Set when the edits of a run that timed out or crashed were saved (#124): a fact about this machine, not run text.
+        // Set when the edits of a run that was cut short were saved (#124, #153): a fact about this machine, not run text.
         ...(editsKept && (outcome === "failed" || outcome === "timeout") ? { editsKept: true as const } : {}),
         // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
         ...(summary?.costUsd === undefined ? {} : { costUsd: summary.costUsd }),
@@ -351,7 +357,7 @@ export class LocalRunner implements Runner {
     // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
     // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
     // person can look at it. The next run of the same ticket replaces it. Edits are saved first when a run asked a question
-    // (#77), or when Claude ran and then timed out, crashed or ended without a result (#124), because that next run starts
+    // (#77), or when Claude ran and then timed out (#124) or failed with a code in `SAVES_EDITS`, because that next run starts
     // from a fresh copy; a finished `build` or `fix` has no more use for an earlier patch, and any other ending keeps it, so
     // a `/retry` or a restarted launcher still finds it. `ran` is given only once Claude was started. Resolves `true` when
     // edits were saved.
@@ -363,7 +369,7 @@ export class LocalRunner implements Runner {
       const cutShort =
         ran !== undefined &&
         !signal.aborted &&
-        (outcome === "timeout" || (outcome === "failed" && (ran.failureCode === "crashed" || ran.failureCode === "no-result")));
+        (outcome === "timeout" || (outcome === "failed" && ran.failureCode !== undefined && SAVES_EDITS.has(ran.failureCode)));
       if (savedKey !== undefined && (outcome === "question" || cutShort)) {
         // After a conflict the clean-up has already dropped what setup changed, so there is nothing to subtract (#93).
         const options = {
