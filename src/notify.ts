@@ -8,9 +8,10 @@
 
 /**
  * What happened: a plan waiting for approval, a run that stopped to ask, a hand-back, a merge GitHub refused, and, only
- * with `notifyOnMerge`, a merge that went through.
+ * with `notifyOnMerge`, a merge that went through. `not-started` (#151) is a command, a 👍 or a plan posted by hand that
+ * starts nothing, where the launcher's comment says why and what to do.
  */
-export const NOTIFY_KINDS = ["plan", "question", "handback", "merge-refused", "merged"] as const;
+export const NOTIFY_KINDS = ["plan", "question", "handback", "not-started", "merge-refused", "merged"] as const;
 export type NotifyKind = (typeof NOTIFY_KINDS)[number];
 
 export interface Notification {

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { parse } from "yaml";
 import { launcherConfigSchema } from "./launcher-config.js";
+import { NOTIFY_KINDS } from "./notify.js";
 
 const root = new URL("../", import.meta.url);
 const read = (path: string): string => readFileSync(new URL(path, root), "utf8");
@@ -90,5 +91,12 @@ describe("config/launcher.example.yaml", () => {
 describe("README on notify (#115)", () => {
   it.each(["`notify`", "notifyOnMerge", "KRISPY_KIND", "KRISPY_REPO", "KRISPY_NUMBER", "KRISPY_URL", "What leaves the machine"])("documents %s", (text) => {
     expect(read("README.md")).toContain(text);
+  });
+
+  it.each(NOTIFY_KINDS)("documents the kind %s in the README and the example config (#151)", (kind) => {
+    const row = read("README.md").split("\n").find((line) => line.trim().startsWith("| `KRISPY_KIND` |"));
+    expect(row).toContain(`\`${kind}\``);
+    const list = /KRISPY_KIND \(([^)]*)\)/.exec(read("config/launcher.example.yaml"))?.[1]?.split(/, | or /);
+    expect(list).toContain(kind);
   });
 });

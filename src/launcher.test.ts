@@ -5654,6 +5654,85 @@ describe("telling a person a ticket waits for them (#115)", () => {
     expect(r.notifier.sent).toEqual([{ kind: "handback", repo: REPO, number: 7, url: PR_URL }]);
   });
 
+  const EDITED = "fedcba987654";
+  const posted: RunRecord = built[0] as RunRecord;
+  const notStarted = (url = ISSUE_URL) => [{ kind: "not-started", repo: REPO, number: 7, url }];
+
+  it("notifies not-started once for a /approve on an edited issue, also when the event is repeated", async () => {
+    const r = await told();
+    r.ledger.runs.push(posted);
+    r.tracker.states.set(7, ticket({ bodyHash: EDITED, comments: [planComment, approve] }));
+    await deliver(r, commentEvent(5002, approve.body));
+    await deliver(r, commentEvent(5002, approve.body, "2026-12-04T11:00:00Z"));
+    expect(r.runner.requests).toEqual([]);
+    expect(r.notifier.sent).toEqual(notStarted());
+  });
+
+  it("notifies not-started once for a 👍 on an edited issue, also when the event is repeated", async () => {
+    const r = await told();
+    r.ledger.runs.push(posted);
+    r.tracker.states.set(7, ticket({ bodyHash: EDITED, comments: [{ ...planComment, reactions: [{ id: 4001, userId: HUMAN, content: "+1" }] }] }));
+    const thumb: LauncherEvent = {
+      type: "reaction",
+      repo: REPO,
+      id: "reaction:5001:4001",
+      issue: 7,
+      commentId: 5001,
+      reactionId: 4001,
+      userId: HUMAN,
+      content: "+1",
+      createdAt: AT,
+    };
+    await deliver(r, thumb);
+    await deliver(r, thumb);
+    expect(r.runner.requests).toEqual([]);
+    expect(r.notifier.sent).toEqual(notStarted());
+  });
+
+  it.each([
+    ["a /retry with nothing to retry", "/retry"],
+    ["a mistyped command", "/aprove"],
+  ])("notifies not-started for %s", async (_name, body) => {
+    const r = await told();
+    r.ledger.runs.push(posted);
+    r.tracker.states.set(7, ticket({ comments: [planComment, { id: 6100, authorId: HUMAN, body }] }));
+    await deliver(r, commentEvent(6100, body));
+    expect(r.runner.requests).toEqual([]);
+    expect(r.notifier.sent).toEqual(notStarted());
+  });
+
+  it("notifies not-started with the PR's link for a command typed on the PR", async () => {
+    const r = await told();
+    r.ledger.runs.push(...built, reviewedOk, { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A });
+    r.tracker.prIssues.set(30, 7);
+    r.tracker.states.set(
+      7,
+      ticket({ comments: [planComment, approve], pr: prState({ comments: [{ id: 6100, authorId: HUMAN, body: "/retry" }] }) }),
+    );
+    await deliver(r, commentEvent(6100, "/retry", AT, 30));
+    expect(r.tracker.comments.map((c) => c.number)).toEqual([30]);
+    expect(r.notifier.sent).toEqual(notStarted(PR_URL));
+  });
+
+  it("notifies not-started once for a plan posted by hand", async () => {
+    const r = await told();
+    const body = "## Plan\n\n<!-- krispy:plan id=p7-202612121000 -->";
+    r.tracker.states.set(7, ticket({ comments: [{ id: 5101, authorId: HUMAN, body }] }));
+    await deliver(r, commentEvent(5101, body));
+    await deliver(r, commentEvent(5101, body, "2026-12-04T11:00:00Z"));
+    expect(r.tracker.comments).toHaveLength(1);
+    expect(r.notifier.sent).toEqual(notStarted());
+  });
+
+  it("sends nothing when the reply can't be posted", async () => {
+    const r = await told();
+    r.ledger.runs.push(posted);
+    r.tracker.states.set(7, ticket({ comments: [planComment, { id: 6100, authorId: HUMAN, body: "/retry" }] }));
+    r.tracker.comment = async () => Promise.reject(new Error("GitHub is down"));
+    await expect(deliver(r, commentEvent(6100, "/retry"))).rejects.toThrow("GitHub is down");
+    expect(r.notifier.sent).toEqual([]);
+  });
+
   it("notifies of a refused merge once", async () => {
     const r = await told();
     r.ledger.runs.push(...built, reviewedOk);
