@@ -1249,8 +1249,15 @@ function explainFailure(code: FailureCode, step: string, command: RunCommand, re
   }
 }
 
+/** The last line of the hand-back for a run that had started: what became of what it hadn't pushed. Fixed words. */
+function retryNote(editsKept: boolean): string {
+  return editsKept
+    ? "`/retry` starts this step again. The edits this run hadn't pushed were kept, and the next run picks them up."
+    : "`/retry` starts this step again; anything it hadn't pushed is thrown away.";
+}
+
 /** Lays an explanation out: what happened, why, what to do, and whether any work was lost. */
-function failureComment(explained: Explained, startedAt: string | undefined, twice: boolean): string {
+function failureComment(explained: Explained, startedAt: string | undefined, twice: boolean, editsKept: boolean): string {
   const { head, why, todo, started, log, noWorkLost } = explained;
   const parts = [`🙋 **${head}**`, `**Why:** ${why}${log ? ` ${logPointer(startedAt)}` : ""}`];
   parts.push(
@@ -1261,7 +1268,7 @@ function failureComment(explained: Explained, startedAt: string | undefined, twi
   if (twice) parts.push(`${TRIED_TWICE}.`);
   parts.push(
     started
-      ? "`/retry` starts this step again; anything it hadn't pushed is thrown away."
+      ? retryNote(editsKept)
       : (noWorkLost ?? "Nothing was started, so no work was lost. `/retry` won't help until that is done."),
   );
   return parts.join("\n\n");
@@ -1286,13 +1293,13 @@ export function usagePauseComment(command: RunCommand, nextTry: string): string 
 const TRIED_TWICE = "This step was tried twice: the launcher had already started it a second time by itself";
 
 /** The comment for a run that hit `limits.runMinutes`. */
-function timeoutComment(step: string, runMinutes: number, retry: string, twice: boolean): string {
+function timeoutComment(step: string, runMinutes: number, retry: string, twice: boolean, editsKept: boolean): string {
   return [
     `🙋 **The ${step} ran out of time**`,
     `**Why:** it was still working after ${runMinutes} minutes, the limit set by \`limits.runMinutes\` for this project.`,
     `**What to do:** ${sentence(retry)}. A ticket that times out twice probably needs splitting into smaller tickets.`,
     ...(twice ? [`${TRIED_TWICE}.`] : []),
-    "`/retry` starts this step again; anything it hadn't pushed is thrown away.",
+    retryNote(editsKept),
   ].join("\n\n");
 }
 
@@ -1315,6 +1322,7 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   }
   // The run that just failed was the launcher's own second try (#110), so the person is told it was tried twice.
   const twice = record?.autoRetry === true;
+  const editsKept = record?.editsKept === true;
   const hint = restartHint(event.command);
   const step = STEP_NAME[event.command];
   if (hint === undefined || step === undefined) return ignore("this run doesn't lead to a next step");
@@ -1331,7 +1339,7 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
     return {
       action: "handback",
       reason: `the ${step} run timed out. To start it again, ${hint}`,
-      comment: timeoutComment(step, config.limits.runMinutes, hint, twice),
+      comment: timeoutComment(step, config.limits.runMinutes, hint, twice, editsKept),
       ...where,
     };
   }
@@ -1350,7 +1358,7 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   return {
     action: "handback",
     reason: `the ${step} run failed (${code}). To start it again, ${hint}`,
-    comment: failureComment(explainFailure(code, step, event.command, hint, branch), event.startedAt, twice),
+    comment: failureComment(explainFailure(code, step, event.command, hint, branch), event.startedAt, twice, editsKept),
     ...where,
   };
 }

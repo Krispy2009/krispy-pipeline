@@ -2964,6 +2964,32 @@ describe("why a run failed (#74)", () => {
     expect(failed("build", { outcome: "timeout" }).comment).toContain("anything it hadn't pushed is thrown away");
   });
 
+  describe("edits that were kept (#124)", () => {
+    const KEPT = "`/retry` starts this step again. The edits this run hadn't pushed were kept, and the next run picks them up.";
+
+    it.each([
+      ["a timeout", { outcome: "timeout" }],
+      ["a crash", { outcome: "failed", failureCode: "crashed" }],
+      ["a run without a result", { outcome: "failed", failureCode: "no-result" }],
+    ] as const)("after %s the comment says they were kept only when the run's record says so", (_name, ending) => {
+      const comment = (over: Partial<RunRecord>): string => {
+        const record = run("build", { ...ending, startedAt: STARTED_AT, finishedAt: STARTED_AT, ...over });
+        const event = finished({ command: "build", ...ending, id: runFinishedId(record), startedAt: STARTED_AT });
+        return decide(event, withPr([]), [record], config).comment ?? "";
+      };
+      expect(comment({ editsKept: true })).toContain(KEPT);
+      expect(comment({ editsKept: true })).not.toContain("thrown away");
+      expect(comment({})).toContain(STARTED);
+      expect(comment({})).not.toContain("were kept");
+    });
+
+    it("a step that never started never says so", () => {
+      const record = run("build", { outcome: "failed", failureCode: "workspace", finishedAt: STARTED_AT, editsKept: true, autoRetry: true });
+      const event = finished({ command: "build", outcome: "failed", failureCode: "workspace", id: runFinishedId(record) });
+      expect(decide(event, withPr([]), [record], config).comment).not.toContain("were kept");
+    });
+  });
+
   it("a usage-limit wait is said in fixed words with only the step and the launcher's own time (#109)", () => {
     const body = usagePauseComment("fix", "2026-12-21T12:30:00.000Z");
     expect(body).toContain("⏳ **Waiting: Claude Code hit its usage limit**");

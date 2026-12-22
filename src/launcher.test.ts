@@ -3885,6 +3885,32 @@ describe("interrupted work (#64)", () => {
       expect(r.active.claims).toEqual([]);
     });
 
+    it.each([
+      ["kept", { editsKept: true as const }, "were kept, and the next run picks them up"],
+      ["not kept", {}, "anything it hadn't pushed is thrown away"],
+    ])("records that a run's edits were %s and says so in its hand-back (#124)", async (_name, over, words) => {
+      const r = await timed();
+      inTurn(r, "pickup", { outcome: "timeout", marker: null, sessionId: null, commentIds: [], durationMs: 1, ...over });
+      await start(r);
+      expect(r.ledger.runs[0]?.editsKept).toBe("editsKept" in over ? true : undefined);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.body).toContain(words);
+    });
+
+    it("doesn't record kept edits for a run the launcher's stop cut off (#124)", async () => {
+      const r = await timed();
+      r.runner.replies.set(
+        "pickup",
+        (_request: RunRequest, signal: AbortSignal): Promise<RunResult> =>
+          new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ...failed(), editsKept: true }))),
+      );
+      await r.sources[0]?.emit(labelled());
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(1));
+      await r.launcher.stop();
+      expect(r.ledger.runs.map((run) => run.outcome)).toEqual(["cancelled"]);
+      expect(r.ledger.runs[0]).not.toHaveProperty("editsKept");
+    });
+
     it("a second failure posts one hand-back that says it was tried twice", async () => {
       const r = await timed();
       inTurn(r, "pickup", failed("crashed"));

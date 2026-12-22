@@ -1359,13 +1359,11 @@ describe("edits kept when a run stops to ask something (#77)", () => {
       expect(existsSync(patch(key))).toBe(true);
     });
 
-    it("keeps an earlier patch through a failed, timed out or cancelled run, and replaces the worktree as before", async () => {
+    it("keeps an earlier patch through a usage limit or a cancelled run, and replaces the worktree as before", async () => {
       await ask(make);
       const earlier = readFileSync(patch(key), "utf8");
-      scenario({ events: [init], exitCode: 1, files: { "other.txt": "never saved\n" } });
-      expect((await runner().run(make(), never)).outcome).toBe("failed");
-      scenario({ events: [init], hang: true, files: { "other.txt": "never saved\n" } });
-      expect((await runner({ timeoutMs: 1500 }).run(make(), never)).outcome).toBe("timeout");
+      scenario({ events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1, files: { "other.txt": "never saved\n" } });
+      expect((await runner().run(make(), never)).failureCode).toBe("usage-limit");
       scenario({ events: [init], hang: true, files: { "other.txt": "never saved\n" } });
       const stop = new AbortController();
       const running = runner().run(make(), stop.signal);
@@ -1376,14 +1374,15 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     });
   });
 
-  it("saves nothing for a run that ends done, failed, timeout or cancelled", async () => {
+  it("saves nothing for a run that ends done, cancelled, at a usage limit or refused a command", async () => {
     const edits = { events: [init], files: EDITS };
     scenario({ ...edits, events: [init, BUILT] });
     expect((await runner().run(build(), never)).outcome).toBe("done");
-    scenario({ ...edits, exitCode: 1 });
-    expect((await runner().run(build(), never)).outcome).toBe("failed");
-    scenario({ ...edits, hang: true });
-    expect((await runner({ timeoutMs: 1500 }).run(build(), never)).outcome).toBe("timeout");
+    scenario({ ...edits, events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1 });
+    expect(await runner().run(build(), never)).not.toHaveProperty("editsKept");
+    const denials = [{ tool_name: "Bash", tool_use_id: "t9", tool_input: { command: "pnpm x" } }];
+    scenario({ ...edits, events: [init, result(planText, { permission_denials: denials })] });
+    expect((await runner().run(build(), never)).failureCode).toBe("tool-refused");
     scenario({ ...edits, hang: true });
     const stop = new AbortController();
     const running = runner().run(build(), stop.signal);
@@ -1492,6 +1491,87 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     expect(git(repo.workdir, "stash", "list")).toBe("");
     expect(git(repo.workdir, "status", "--porcelain")).toBe("");
     expect(refs()).toBe(before);
+  });
+
+  describe("a run cut short (#124)", () => {
+    const crash = { events: [init], exitCode: 1, files: EDITS };
+    const hang = { events: [init], hang: true, files: EDITS };
+
+    /** The next run of the step, which finishes: it must find the edits. */
+    async function handedOver(make: () => RunRequest, finished: unknown, prompt: string): Promise<void> {
+      scenario({ events: [init, finished], read: READ });
+      expect((await runner().run(make(), never)).outcome).toBe("done");
+      expect(seen().argv[1]).toBe(`${prompt} saved=restored`);
+      expect(seen().contents["new.txt"]).toBe(EDITS["new.txt"]);
+      expect(seen().contents["README.md"]).toBe(EDITS["README.md"]);
+    }
+
+    it("a build that timed out hands its edits to the next run", async () => {
+      scenario(hang);
+      const outcome = await runner({ timeoutMs: 1500 }).run(build(), never);
+      expect(outcome).toMatchObject({ outcome: "timeout", editsKept: true });
+      expect(existsSync(patch())).toBe(true);
+      expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+      await handedOver(build, BUILT, "/build 12");
+    });
+
+    it("a fix that crashed hands its edits to the next run", async () => {
+      scenario(crash);
+      const outcome = await runner().run(fix(), never);
+      expect(outcome).toMatchObject({ outcome: "failed", failureCode: "crashed", editsKept: true });
+      expect(existsSync(patch(FIX_KEY))).toBe(true);
+      await handedOver(fix, FIXED, "/fix-review 32");
+    });
+
+    it("a build that ended without a result hands its edits to the next run", async () => {
+      scenario({ events: [init, result("I did stuff.")], files: EDITS });
+      expect(await runner().run(build(), never)).toMatchObject({ failureCode: "no-result", editsKept: true });
+      await handedOver(build, BUILT, "/build 12");
+    });
+
+    it("says nothing was kept when there was nothing to save", async () => {
+      scenario({ events: [init], exitCode: 1 });
+      expect(await runner().run(build(), never)).not.toHaveProperty("editsKept");
+    });
+
+    it("doesn't mark a question as kept: its comment is the run's own", async () => {
+      scenario({ events: [init, QUESTION], files: EDITS });
+      expect(await runner().run(build(), never)).not.toHaveProperty("editsKept");
+    });
+
+    it.each([
+      ["a setup command failed", { setup: ["echo x > made.txt; exit 1"] }, {}, "failed"],
+      ["setup ran out of time", { setup: ["echo x > made.txt; sleep 5"] }, { timeoutMs: 500 }, "timeout"],
+      ["Claude Code couldn't be started", {}, { claudeBin: "/no/such/claude" }, "failed"],
+    ] as const)("saves nothing when %s, before Claude ran", async (_name, settings, options, ending) => {
+      scenario(hang);
+      const outcome = await runner(options).run(build({ project: project(settings) }), never);
+      expect(outcome.outcome).toBe(ending);
+      expect(outcome).not.toHaveProperty("editsKept");
+      expect(existsSync(patch())).toBe(false);
+    });
+
+    it.each([
+      ["timeout", { events: [init], hang: true, files: { "more.txt": "x\n" } }, { timeoutMs: 1500 }, { outcome: "timeout" }],
+      ["crash", { events: [init], exitCode: 1, files: { "more.txt": "x\n" } }, {}, { outcome: "failed", failureCode: "crashed" }],
+    ] as const)("a save over its time limit after a %s is logged, ends the run as it did and keeps the earlier patch", async (_name, shape, options, ending) => {
+      await ask();
+      const earlier = readFileSync(patch(), "utf8");
+      scenario(shape);
+      const outcome = await runner({ ...options, saveLimitMs: 1 }).run(build(), never);
+      expect(outcome).toMatchObject(ending);
+      expect(outcome).not.toHaveProperty("editsKept");
+      expect(said()).toContain("could not save the edits of build #12");
+      expect(said()).toContain("the time limit passed");
+      expect(readFileSync(patch(), "utf8")).toBe(earlier);
+      expect(readdirSync(join(repo.workdir, SAVED_DIR))).toEqual([basename(patch())]);
+    });
+
+    it("gives a question's save no time limit", async () => {
+      scenario({ events: [init, QUESTION], files: EDITS });
+      await runner({ saveLimitMs: 1 }).run(build(), never);
+      expect(existsSync(patch())).toBe(true);
+    });
   });
 
   describe("removes stale patches", () => {
@@ -1650,6 +1730,16 @@ describe("a second question after edits that didn't apply (#83)", () => {
       expect(ran.contents[SAVED_OLDER_COPY]).toContain("# my title");
       expect(ran.contents[SAVED_OLDER_COPY]).toContain("mine.txt");
       expect(said()).toContain(`${key.command} #12 has older saved edits that never applied`);
+    });
+
+    it("keeps both when the run told of the conflict crashes with edits of its own (#124)", async () => {
+      scenario({ events: [init, QUESTION], files: { "README.md": "# my title\n", "mine.txt": "mine\n" } });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      moveBranch();
+      scenario({ events: [init], exitCode: 1, files: { "second.txt": "redone\n" } });
+      expect(await runner().run(make(), never)).toMatchObject({ outcome: "failed", editsKept: true });
+      expect(readFileSync(newest(), "utf8")).toContain("second.txt");
+      expect(readFileSync(older(), "utf8")).toContain("# my title");
     });
 
     it("removes both patches when a run of that step ends done", async () => {

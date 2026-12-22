@@ -47,6 +47,11 @@ describe("RunResult", () => {
     expect(RunResult.parse({ ...valid, marker: { kind: "verdict", value: "approve", sha: SHA } }).marker).toMatchObject({ value: "approve" });
   });
 
+  it("may say edits were kept (#124), and only with true", () => {
+    expect(RunResult.parse({ ...valid, outcome: "timeout", editsKept: true }).editsKept).toBe(true);
+    expect(RunResult.safeParse({ ...valid, outcome: "timeout", editsKept: false }).success).toBe(false);
+  });
+
   it.each([
     ["an unknown marker", { marker: { kind: "merge" } }],
     ["a string pr number", { marker: { kind: "result", value: "pr", pr: "31" } }],

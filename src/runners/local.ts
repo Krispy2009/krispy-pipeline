@@ -222,6 +222,8 @@ export interface LocalRunnerOptions {
   env?: NodeJS.ProcessEnv;
   /** Overrides the project's `runMinutes`, in milliseconds. For tests. */
   timeoutMs?: number;
+  /** Overrides `SAVE_LIMIT_MS`, the time a save after a timeout or a crash gets. For tests. */
+  saveLimitMs?: number;
   /** How long a stopped run gets to exit after SIGTERM before the whole group is killed. Default 5000. */
   killGraceMs?: number;
   /** Whether `origin` of the workdir is the project's repo. Defaults to a GitHub URL check. */
@@ -231,6 +233,12 @@ export interface LocalRunnerOptions {
   /** Milliseconds since the epoch; injectable for tests. */
   now?: () => number;
 }
+
+/**
+ * How long saving the edits of a run that timed out or crashed may take (#124), so a huge tree can't hang the launcher.
+ * Below the service's `TimeoutStopSec`. A question's save has no limit.
+ */
+export const SAVE_LIMIT_MS = 30_000;
 
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,127}$/;
 const STDERR_TAIL = 4096;
@@ -267,6 +275,7 @@ export class LocalRunner implements Runner {
       summary?: StreamSummary,
       marker: Marker | null = null,
       failureCode?: FailureCode,
+      editsKept = false,
     ): RunResult =>
       RunResult.parse({
         outcome,
@@ -278,6 +287,8 @@ export class LocalRunner implements Runner {
         model: modelFor(project, request.command),
         // Why a run failed (#74), a code from a closed list, set only for a failed run. No text goes with it.
         ...(outcome === "failed" && failureCode !== undefined ? { failureCode } : {}),
+        // Set when the edits of a run that timed out or crashed were saved (#124): a fact about this machine, not run text.
+        ...(editsKept && (outcome === "failed" || outcome === "timeout") ? { editsKept: true as const } : {}),
         // Only what the run reported. A stopped run printed no final result, so it has no cost: unknown, not zero.
         ...(summary?.costUsd === undefined ? {} : { costUsd: summary.costUsd }),
         ...(summary?.numTurns === undefined ? {} : { numTurns: summary.numTurns }),
@@ -339,23 +350,34 @@ export class LocalRunner implements Runner {
     let afterSetup: SetupSnapshot | undefined;
     // What is left once the run has ended before Claude started or after it did: the branch it made is recorded, and the
     // worktree goes unless a person should look at it. A run that asked a question or failed keeps its worktree so a
-    // person can look at it. The next run of the same ticket replaces it. Edits a question leaves are saved first (#77),
-    // because that next run starts from a fresh copy; a finished `build` or `fix` has no more use for an earlier patch,
-    // and any other ending keeps it, so a `/retry` or a restarted launcher still finds it.
-    const cleanUp = async (outcome: RunResult["outcome"]): Promise<void> => {
+    // person can look at it. The next run of the same ticket replaces it. Edits are saved first when a run asked a question
+    // (#77), or when Claude ran and then timed out, crashed or ended without a result (#124), because that next run starts
+    // from a fresh copy; a finished `build` or `fix` has no more use for an earlier patch, and any other ending keeps it, so
+    // a `/retry` or a restarted launcher still finds it. `ran` is given only once Claude was started. Resolves `true` when
+    // edits were saved.
+    const cleanUp = async (outcome: RunResult["outcome"], ran?: { failureCode: FailureCode | undefined }): Promise<boolean> => {
+      let kept = false;
       await recordRunBranch(project.workdir, request.ticket, branchesBefore, baseEnv).catch((err: unknown) => {
         log(`could not record the branch the run created: ${err instanceof Error ? err.message : "unexpected error"}`);
       });
-      if (savedKey !== undefined && outcome === "question") {
+      const cutShort =
+        ran !== undefined &&
+        !signal.aborted &&
+        (outcome === "timeout" || (outcome === "failed" && (ran.failureCode === "crashed" || ran.failureCode === "no-result")));
+      if (savedKey !== undefined && (outcome === "question" || cutShort)) {
         // After a conflict the clean-up has already dropped what setup changed, so there is nothing to subtract (#93).
         const options = {
           unapplied: restored === "conflict",
           ...(afterSetup === undefined || restored === "conflict" ? {} : { afterSetup }),
+          ...(cutShort ? { signal: AbortSignal.timeout(this.#options.saveLimitMs ?? SAVE_LIMIT_MS) } : {}),
           onSetupNoteFailed: (err: unknown) =>
             log(`could not leave setup's changes out of the saved edits of ${request.command} #${request.ticket}, so they are included: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
         };
         await saveWork(project.workdir, worktree, savedKey, baseEnv, options).then(
-          (saved) => log(saved === "saved" ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`),
+          (saved) => {
+            kept = saved === "saved";
+            log(kept ? `saved the edits of ${request.command} #${request.ticket} for its next run` : `${request.command} #${request.ticket} left no edits to save`);
+          },
           (err: unknown) => log(`could not save the edits of ${request.command} #${request.ticket}: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`),
         );
       }
@@ -369,6 +391,7 @@ export class LocalRunner implements Runner {
           log(`could not remove the worktree: ${err instanceof Error ? err.message : "unexpected error"}`);
         });
       }
+      return kept;
     };
 
     // The project's `setup` commands (#76), for the steps that write code. They and Claude share the run's time.
@@ -503,8 +526,8 @@ export class LocalRunner implements Runner {
       log(`${request.command} #${request.ticket} failed${exit.code === null ? "" : ` (exit ${exit.code})`}${detail === undefined ? "" : `: ${detail}`}`);
     }
 
-    await cleanUp(outcome);
-    return finish(outcome, exit.summary, marker, failureCode);
+    const editsKept = await cleanUp(outcome, { failureCode });
+    return finish(outcome, exit.summary, marker, failureCode, editsKept);
   }
 
   #checkRequest(request: RunRequest): void {

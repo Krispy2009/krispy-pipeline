@@ -260,6 +260,14 @@ describe("ledger", () => {
     await expect(createLedger(file).append(record({ autoRetry: false as unknown as true }))).rejects.toBeInstanceOf(LedgerError);
   });
 
+  it("round-trips the mark of kept edits (#124), and refuses any other value", async () => {
+    const ledger = createLedger(file);
+    const marked = record({ outcome: "timeout", editsKept: true });
+    await ledger.append(marked);
+    expect(await createLedger(file).load()).toEqual([marked]);
+    await expect(createLedger(file).append(record({ editsKept: false as unknown as true }))).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it("round-trips the run ID a record ends (#64), and loads records written without one", async () => {
     const ledger = createLedger(file);
     const named = record({ runId: "6f1c2d9e-5a77-4b0e-9d1b-0a1f2c3d4e5f" });

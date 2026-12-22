@@ -631,6 +631,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(checksFix ? { reason: "checks" as const } : {}),
       // Kept however the run ended, so a step never gets a second automatic try (#110).
       ...(claim.autoRetry === true ? { autoRetry: true as const } : {}),
+      // Only for a run recorded as failed or timed out: a stop recorded as `cancelled` gets no hand-back (#124).
+      ...(result?.editsKept === true && (outcome === "failed" || outcome === "timeout") ? { editsKept: true as const } : {}),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),

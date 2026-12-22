@@ -2,10 +2,11 @@ import { appendFile, chmod, copyFile, mkdir, mkdtemp, readdir, readFile, rename,
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import type { SavedWork } from "../runner.js";
-import { git, WorktreeError, type Log, type Worktree } from "./worktree.js";
+import { git, TIME_LIMIT_PASSED, WorktreeError, type Log, type Worktree } from "./worktree.js";
 
 /**
- * Edits a run left when it stopped to ask a question (#77), kept as a patch so the next run of that step can pick them up.
+ * Edits a run left when it stopped to ask a question (#77), ran out of time or crashed (#124), kept as a patch so the next
+ * run of that step can pick them up.
  *
  * A patch is a file, not a commit or a stash: no ref is made, so nothing can be pushed by accident, and the next
  * `createWorktree` (which resets the run's branch) can't touch it. The files live in the project's clone under
@@ -81,6 +82,11 @@ export interface SaveOptions {
    * dropped what setup changed, so there is nothing to subtract.
    */
   afterSetup?: SetupSnapshot;
+  /**
+   * The save's time limit (#124). Once it is aborted the save rejects and an earlier patch is left as it was. It is checked
+   * last just before that patch is moved or replaced, never after.
+   */
+  signal?: AbortSignal;
   /** Called when `afterSetup` couldn't be used and the patch was measured from the merge base, so it includes setup's changes. */
   onSetupNoteFailed?: (error: unknown) => void;
 }
@@ -135,27 +141,29 @@ async function treeBeforeRun(
   mergeBase: string,
   env: NodeJS.ProcessEnv,
   scratch: string,
+  signal: AbortSignal | undefined,
 ): Promise<string> {
-  const changed = rawRecords(await git(tree.path, ["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", snapshot.head, snapshot.tree], env));
+  const run = (args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}): Promise<string> => git(tree.path, args, env, extraEnv, signal);
+  const changed = rawRecords(await run(["diff-tree", "-r", "-z", "--raw", "--no-renames", "--no-abbrev", snapshot.head, snapshot.tree]));
   if (changed.length === 0) return mergeBase;
   // Paths the merge base has moved from where the run started: nothing to subtract there.
   const moved =
     mergeBase === snapshot.head
       ? new Set<string>()
-      : new Set((await git(tree.path, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", snapshot.head, mergeBase], env)).split("\0"));
+      : new Set((await run(["diff-tree", "-r", "-z", "--name-only", "--no-renames", snapshot.head, mergeBase])).split("\0"));
   const index = { GIT_INDEX_FILE: join(scratch, "before-index") };
-  await git(tree.path, ["read-tree", mergeBase], env, index);
+  await run(["read-tree", mergeBase], index);
   const left = changed.filter((record) => !moved.has(record.path));
   const removed = left.filter((record) => NO_OBJECT.test(record.id)).map((record) => record.path);
   const set = left.filter((record) => !NO_OBJECT.test(record.id));
   for (let i = 0; i < removed.length; i += PATHS_PER_COMMAND) {
-    await git(tree.path, ["update-index", "--force-remove", "--", ...removed.slice(i, i + PATHS_PER_COMMAND)], env, index);
+    await run(["update-index", "--force-remove", "--", ...removed.slice(i, i + PATHS_PER_COMMAND)], index);
   }
   for (let i = 0; i < set.length; i += PATHS_PER_COMMAND) {
     const args = set.slice(i, i + PATHS_PER_COMMAND).flatMap((record) => ["--cacheinfo", record.mode, record.id, record.path]);
-    await git(tree.path, ["update-index", "--add", "--replace", ...args], env, index);
+    await run(["update-index", "--add", "--replace", ...args], index);
   }
-  return git(tree.path, ["write-tree"], env, index);
+  return run(["write-tree"], index);
 }
 
 /**
@@ -183,20 +191,26 @@ export async function saveWork(
   const olderPartial = join(dir, `${basename(olderPath(workdir, key))}.${process.pid}.tmp`);
   try {
     const index = { GIT_INDEX_FILE: join(scratch, "index") };
-    await git(tree.path, ["read-tree", "HEAD"], env, index);
-    await git(tree.path, ["add", "-A"], env, index);
-    const mergeBase = await git(tree.path, ["merge-base", "HEAD", tree.base], env);
+    const { signal } = options;
+    const run = (args: readonly string[], extraEnv: NodeJS.ProcessEnv = {}): Promise<string> => git(tree.path, args, env, extraEnv, signal);
+    const inTime = (): void => {
+      if (signal?.aborted === true) throw new WorktreeError(`saving the edits: ${TIME_LIMIT_PASSED}`);
+    };
+    await run(["read-tree", "HEAD"], index);
+    await run(["add", "-A"], index);
+    const mergeBase = await run(["merge-base", "HEAD", tree.base]);
     let before = mergeBase;
     if (options.afterSetup !== undefined) {
       // A failure here (say, a listing over git()'s output cap) must not lose the run's work: measure from the merge base, as
       // before #93, so the patch also holds setup's changes, and tell the caller.
-      before = await treeBeforeRun(tree, options.afterSetup, mergeBase, env, scratch).catch((err: unknown) => {
+      before = await treeBeforeRun(tree, options.afterSetup, mergeBase, env, scratch, signal).catch((err: unknown) => {
+        // Out of time is not a note that can't be used: the save is given up.
+        if (signal?.aborted === true) throw err;
         options.onSetupNoteFailed?.(err);
         return mergeBase;
       });
     }
-    await git(
-      tree.path,
+    await run(
       [
         "diff",
         "--cached",
@@ -212,14 +226,15 @@ export async function saveWork(
         before,
         "--",
       ],
-      env,
       index,
     );
     if ((await stat(partial)).size === 0) {
+      inTime();
       if (options.unapplied !== true) await rm(target, { force: true });
       return "empty";
     }
     await chmod(partial, 0o600);
+    inTime();
     // The patch that didn't apply moves to the older file before the new one replaces it. The older file is written first,
     // so an error or a crash between the two steps leaves the patch in both places, never in neither.
     if (options.unapplied === true) await moveToOlder(workdir, key, olderPartial);
