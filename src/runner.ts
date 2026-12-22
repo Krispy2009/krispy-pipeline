@@ -57,8 +57,8 @@ export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
 
 /**
  * Which steps keep their uncommitted edits when they stop to ask a question (#77), run out of time or crash (#124). The
- * steps that write code do: a restarted `build` or `fix` finds them again. `pickup` writes only its plan, and a `review` must start fresh. A `sync` keeps none (#66):
- * a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it
+ * steps that write code do: a restarted `build` or `fix` finds them again. `pickup` writes only its plan, and a `review`
+ * must start fresh. A `sync` keeps none (#66): a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it
  * would push that work as the PR's own. A restarted `sync` merges again from the start. A `Record`, so a step added later
  * doesn't compile until someone decides.
  */
