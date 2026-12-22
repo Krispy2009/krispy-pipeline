@@ -410,6 +410,12 @@ describe("the commands in claude/", () => {
       expect(section).toMatch(/checks? in step 4 still ha(?:s|ve) to pass/);
     });
 
+    it.each(SAVING)("%s says the edits may come from a run that was cut short, and be half-written (#124)", (file) => {
+      const section = saved(file);
+      expect(section).toMatch(/stopped to ask me something, ran out of time or crashed/);
+      expect(section).toMatch(/may be half-written, so read each changed file whole/);
+    });
+
     it.each(SAVING)("%s names older=kept after the saved= word and before answers (#83)", (file) => {
       expect(read(file)).toMatch(/Just before it, a word `saved=restored` or `saved=conflict` may come, and after that one a word `older=kept`/);
     });

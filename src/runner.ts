@@ -56,9 +56,9 @@ export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
 };
 
 /**
- * Which steps keep their uncommitted edits when they stop to ask a question (#77). The steps that write code do: a restarted
- * `build` or `fix` finds them again. `pickup` writes only its plan, and a `review` must start fresh. A `sync` keeps none (#66):
- * a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it
+ * Which steps keep their uncommitted edits when they stop to ask a question (#77), run out of time or crash (#124). The
+ * steps that write code do: a restarted `build` or `fix` finds them again. `pickup` writes only its plan, and a `review`
+ * must start fresh. A `sync` keeps none (#66): a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it
  * would push that work as the PR's own. A restarted `sync` merges again from the start. A `Record`, so a step added later
  * doesn't compile until someone decides.
  */
@@ -163,6 +163,11 @@ export const RunResult = z.strictObject({
    * fixed wording for the handback comment.
    */
   failureCode: FailureCodeSchema.optional(),
+  /**
+   * Set only on a `failed` or `timeout` run whose unpushed edits the runner saved for the step's next run (#124). The
+   * launcher uses it to pick fixed wording for the handback comment. Optional, so a runner that keeps none stays valid.
+   */
+  editsKept: z.literal(true).optional(),
   /**
    * What the run reported about its own cost (#39). Each is present only when the run reported a valid value; absent
    * means unknown, never zero. A run that was stopped or crashed before its final result has none.

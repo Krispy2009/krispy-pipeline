@@ -322,6 +322,11 @@ export interface RunRecord {
    * record never gets another. Kept on a `cancelled` one too, so a second try that was cut off is still the second try.
    */
   autoRetry?: true;
+  /**
+   * On a `build` or `fix` that ended `failed` or `timeout`: its unpushed edits were saved for the next run (#124), so the
+   * hand-back says they were kept. Absent otherwise.
+   */
+  editsKept?: true;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */

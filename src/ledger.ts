@@ -79,6 +79,8 @@ const common = {
   reason: z.literal("checks").optional(),
   // The launcher's one try by itself after a failure that may pass (#110).
   autoRetry: z.literal(true).optional(),
+  // The edits of a run that timed out or crashed were saved for the next one (#124).
+  editsKept: z.literal(true).optional(),
   mergeCommitSha: sha.optional(),
   // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
   followUp: followUpSchema.optional(),

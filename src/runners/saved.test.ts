@@ -131,6 +131,17 @@ describe("saveWork and restoreWork", () => {
     expect(existsSync(join(fresh.path, "kept.txt"))).toBe(true);
   });
 
+  it("rejects when its time is up (#124), keeps the earlier patch and leaves no partial file", async () => {
+    const tree = await start();
+    write(tree, "new.txt", "x\n");
+    await saveWork(repo.workdir, tree, BUILD, env);
+    const earlier = readFileSync(savedPath(repo.workdir, BUILD), "utf8");
+    write(tree, "more.txt", "y\n");
+    await expect(saveWork(repo.workdir, tree, BUILD, env, { signal: AbortSignal.abort() })).rejects.toThrow("the time limit passed");
+    expect(readFileSync(savedPath(repo.workdir, BUILD), "utf8")).toBe(earlier);
+    expect(readdirSync(join(repo.workdir, SAVED_DIR))).toEqual(["issue-12-build.patch"]);
+  });
+
   it("makes no commit, ref, stash or change to the clone", async () => {
     const tree = await start();
     write(tree, "new.txt", "x\n");

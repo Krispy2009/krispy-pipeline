@@ -31,13 +31,14 @@ export interface Worktree {
 /**
  * Runs `git` with no shell, in `cwd`, without any token-bearing variable. Resolves with stdout, trimmed and capped at
  * 8 MB: a command with more output than that, a patch say, has to write it to a file with git's own `--output`.
- * `extraEnv` is added last, for variables such as `GIT_INDEX_FILE`.
+ * `extraEnv` is added last, for variables such as `GIT_INDEX_FILE`. Aborting `signal` kills git (#124).
  */
 export async function git(
   cwd: string,
   args: readonly string[],
   env: NodeJS.ProcessEnv,
   extraEnv: NodeJS.ProcessEnv = {},
+  signal?: AbortSignal,
 ): Promise<string> {
   try {
     const { stdout } = await execFileAsync("git", [...args], {
@@ -45,15 +46,20 @@ export async function git(
       env: { ...scrubbedEnv(env), GIT_TERMINAL_PROMPT: "0", ...extraEnv },
       encoding: "utf8",
       maxBuffer: 8 * 1024 * 1024,
+      ...(signal === undefined ? {} : { signal, killSignal: "SIGKILL" as const }),
     });
     return stdout.trim();
   } catch (err) {
+    if (signal?.aborted === true) throw new WorktreeError(`git ${args[0] ?? ""}: ${TIME_LIMIT_PASSED}`);
     // The child error carries stdout, stderr and the command line, so only git's first stderr line is kept.
     const stderr = typeof (err as { stderr?: unknown }).stderr === "string" ? (err as { stderr: string }).stderr : "";
     const reason = stderr.split("\n").find((line) => line.trim() !== "")?.trim() ?? "git failed";
     throw new WorktreeError(`git ${args[0] ?? ""}: ${reason}`);
   }
 }
+
+/** What a `WorktreeError` says when an aborted signal cut work short (#124). */
+export const TIME_LIMIT_PASSED = "the time limit passed";
 
 /** Receives a line about a branch the cleanup kept, and why. */
 export type Log = (message: string) => void;
