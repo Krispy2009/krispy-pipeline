@@ -1,6 +1,6 @@
 # 0014 — A step that fails in a way that may pass is tried once more by itself
 
-**Status:** Accepted, 2026-12-22 (#110). Amends [0008](0008-pluggable-sources-and-runners.md) ("a failed step is never started again by itself"), [0011](0011-sync-conflicting-prs.md) (a failed `sync` is started again only by `/retry`) and [0013](0013-fix-failing-checks.md) (a checks fix that fails waits for a `/retry`).
+**Status:** Accepted, 2026-12-22 (#110). Amends [0008](0008-pluggable-sources-and-runners.md) ("a failed step is never started again by itself"), [0011](0011-sync-conflicting-prs.md) (a failed `sync` is started again only by `/retry`) and [0013](0013-fix-failing-checks.md) (a checks fix that fails waits for a `/retry`). Amended 2026-12-22 (#124): a crashed run's edits are now kept (see Consequences).
 
 ## Context
 
@@ -20,6 +20,6 @@ Every failed run waited for a person to comment `/retry`. A dropped connection w
 
 ## Consequences
 
-A passing fault costs one extra run instead of a wait for a person. A real fault is reported later, by the wait and the second run, and until then only the log shows the first failure. A review that crashed after posting its verdict is run again, as `/retry` does, and uses one more of the five reviews. A crashed run's unpushed edits are lost, as with `/retry`.
+A passing fault costs one extra run instead of a wait for a person. A real fault is reported later, by the wait and the second run, and until then only the log shows the first failure. A review that crashed after posting its verdict is run again, as `/retry` does, and uses one more of the five reviews. A `build` or `fix` that crashed or ended without a result has its edits saved, and the second try starts with them, as a `/retry` does (amended 2026-12-22, #124; before that they were lost).
 
 `pnpm status` shows the ticket as owed a second try during the wait. A launcher from before this change but with #116 ignores `autoRetry` and drops a waiting claim, and its sweep then posts the usual hand-back. One from before #116 refuses a ledger or an active store that holds the field (README, "Rolling back").
