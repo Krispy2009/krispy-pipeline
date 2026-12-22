@@ -77,6 +77,8 @@ const common = {
   unblocked: z.literal(true).optional(),
   // A `fix` the launcher started because an approved head's checks were failing (#112).
   reason: z.literal("checks").optional(),
+  // The launcher's one try by itself after a failure that may pass (#110).
+  autoRetry: z.literal(true).optional(),
   mergeCommitSha: sha.optional(),
   // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
   followUp: followUpSchema.optional(),

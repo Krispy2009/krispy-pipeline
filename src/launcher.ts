@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
 import { requeue, type ActiveStore, type UnknownClaim } from "./active.js";
+import { AUTO_RETRY_WAIT_MS, mayPassOnRetry } from "./auto-retry.js";
 import { nearMiss, parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import {
@@ -145,6 +146,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // is in no decision, so what it used up (an approval, a retry) can't be seen: nothing is decided or run for the ticket
   // until a launcher that knows the record is back. Set once, at start.
   const paused = new Set<string>();
+  // The waits before a second try (#110), by the run ID of the claim that is waiting. In memory only: the claim is on
+  // file, and a launcher that restarts makes the try without waiting.
+  const retryWaits = new Map<string, ReturnType<typeof setTimeout>>();
   // The usage-limit pause (#109), in memory only: after a restart the requeued claims run, and the first to hit the limit
   // pauses again. `hits` is how many pauses in a row (it sets the next wait), `waiting` the requeued claims of the steps
   // that hit the limit, `told` the tickets already commented on in this run of pauses.
@@ -598,6 +602,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(command === "pickup" && claim.unblocked === true ? { unblocked: true as const } : {}),
       // Kept for a run cut short too, so a restarted one is still the head's fix for its checks (#112).
       ...(checksFix ? { reason: "checks" as const } : {}),
+      // Kept however the run ended, so a step never gets a second automatic try (#110).
+      ...(claim.autoRetry === true ? { autoRetry: true as const } : {}),
       ...(result?.sessionId == null ? {} : { sessionId: result.sessionId }),
       ...(planId === undefined ? {} : { planId }),
       ...(decision.sha === undefined ? {} : { headSha: decision.sha }),
@@ -636,7 +642,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     limited: boolean,
   ): Promise<void> {
     const { repo, issue, startedAt } = record;
-    const again = await settleClaim(claim, outcome, limited);
+    // A failure that may pass (#110) keeps its claim until the follow-up has decided whether it is tried again, so a
+    // launcher that dies here still owes the try. The ticket stays busy meanwhile.
+    const mayRetry = outcome === "failed" && mayPassOnRetry(failureCode);
+    const again = mayRetry ? undefined : await settleClaim(claim, outcome, limited);
+    if (mayRetry) mark(`${repo}:${issue}`);
     // Before `recorded()`, so the ticket stays busy while its step waits: a `/retry` typed meanwhile is dropped and an
     // `/answer` held, instead of starting a second copy of the step beside the one that is waiting (#109).
     const nextTry = limited && stopping === undefined ? holdForUsageLimit(project, claim, again) : undefined;
@@ -670,15 +680,84 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       commentIds: record.commentIds,
       ...(startedAt === undefined ? {} : { startedAt }),
       ...(failureCode === undefined ? {} : { failureCode }),
+      ...(mayRetry ? { mayRetry: true as const } : {}),
     };
+    // True once the claim is waiting for its second try; the wait then owns the busy mark.
+    let waiting = false;
     try {
       const after = await tracker.read(repo, issue);
       const next = decide(finished, after, await ledger.load(), project);
       log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
+      if (mayRetry && next.action !== "handback" && next.action !== "ignore") {
+        waitToRetry(project, claim);
+        waiting = true;
+        return;
+      }
+      if (mayRetry) await release(claim, "a failed step");
       await act(project, next, after);
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
+      // The network may still be down. The claim is on file, so it is looked at again after the wait, as a retry is.
+      if (mayRetry && (await holds(claim))) {
+        waitToRetry(project, claim);
+        waiting = true;
+      }
+    } finally {
+      if (mayRetry && !waiting) unmark(project, issue);
     }
+  }
+
+  /** Whether the claim is still on file. A store that can't be read counts as yes: recovery then settles it. */
+  async function holds(claim: Claim): Promise<boolean> {
+    try {
+      return (await active.list()).some((held) => held.runId === claim.runId);
+    } catch {
+      return true;
+    }
+  }
+
+  /** Marks a ticket as busy while one of its steps waits to run again, as a queued step does. */
+  function mark(ticket: string): void {
+    busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
+  }
+
+  /** Takes one such mark off; the last one lets the held `/answer` comments be decided. */
+  function unmark(project: Project, issue: number): void {
+    const ticket = `${project.repo.toLowerCase()}:${issue}`;
+    const left = (busy.get(ticket) ?? 1) - 1;
+    if (left > 0) {
+      busy.set(ticket, left);
+    } else {
+      busy.delete(ticket);
+      releaseAnswers(project, issue);
+    }
+  }
+
+  /**
+   * The wait before a second try (#110). When it ends, the claim goes through recovery, the same path a restart takes, so
+   * the ticket is read again and there is one try whichever comes first. The queue isn't paused: other tickets go on.
+   */
+  function waitToRetry(project: Project, claim: Claim): void {
+    const timer = setTimeout(() => {
+      retryWaits.delete(claim.runId);
+      const work = chain.then(async () => {
+        if (stopping !== undefined) return;
+        try {
+          await recover([claim]);
+        } finally {
+          unmark(project, claim.issue);
+        }
+      });
+      chain = work.catch((error: unknown) => log.error("couldn't try a failed step again; its claim stays on file", { error }));
+    }, AUTO_RETRY_WAIT_MS);
+    timer.unref();
+    retryWaits.set(claim.runId, timer);
+    log.info("the step failed in a way that may pass; it is looked at again after a short wait", {
+      repo: claim.repo,
+      issue: claim.issue,
+      command: claim.command,
+      waitMinutes: AUTO_RETRY_WAIT_MS / 60_000,
+    });
   }
 
   /**
@@ -1449,6 +1528,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     retryTimer = undefined;
     clearTimeout(sweepTimer);
     sweepTimer = undefined;
+    // A step waiting for its second try keeps its claim too, and is tried at the next start.
+    for (const timer of retryWaits.values()) clearTimeout(timer);
+    retryWaits.clear();
     // A step waiting out a usage limit keeps its claim, and runs at the next start.
     clearTimeout(usage.timer);
     usage.timer = undefined;
