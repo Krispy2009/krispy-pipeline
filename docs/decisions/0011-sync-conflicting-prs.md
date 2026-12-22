@@ -1,6 +1,6 @@
 # 0011 — A PR that conflicts with its base branch gets one automatic `sync`
 
-**Status:** Accepted, 2026-12-16. Amends [0008](0008-pluggable-sources-and-runners.md) (a fifth runner command), [0009](0009-review-budget.md) (a conflict fix counts against the review cap) and [0010](0010-launcher-merges.md) (the gate also waits for a clean merge).
+**Status:** Accepted, 2026-12-16. Amends [0008](0008-pluggable-sources-and-runners.md) (a fifth runner command), [0009](0009-review-budget.md) (a conflict fix counts against the review cap) and [0010](0010-launcher-merges.md) (the gate also waits for a clean merge). Amended 2026-12-22 by [0014](0014-one-automatic-retry.md) (#110): a `sync` that failed with `workspace`, `crashed` or `no-result` is tried once more by itself before a person is told.
 
 ## Context
 
