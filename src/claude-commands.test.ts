@@ -629,6 +629,14 @@ describe("the commands in claude/", () => {
       expect(section()).toMatch(/Never re-run, cancel or edit a check/);
     });
 
+    it("has an ordinary fix read the log for a finding that names a failing check (#111)", () => {
+      const step = text().split("\n## ").find((part) => part.startsWith("3. Work the findings")) ?? "";
+      expect(step).toMatch(/A finding that names a failing check/);
+      expect(step).toMatch(/Do steps 2 and 3 of "Failing checks"/);
+      expect(step).toMatch(/Never re-run, cancel or edit a check/);
+      expect(step).toMatch(/If it isn't, push back/);
+    });
+
     it("skips the thread and verdict work of the steps it doesn't use", () => {
       expect(section()).toMatch(/Skip steps 2, 3 and 5/);
     });
