@@ -50,6 +50,32 @@ describe("loadLauncherConfig", () => {
     await expect(load(`sweepMinutes: ${value}\n`)).rejects.toThrow(/sweepMinutes/);
   });
 
+  it("reads notify and notifyOnMerge (#115)", async () => {
+    expect(await load('notify: \'notify-send "$KRISPY_KIND"\'\n')).toEqual({
+      sources: ["polling"],
+      runner: "local",
+      sweepMinutes: 5,
+      notify: 'notify-send "$KRISPY_KIND"',
+    });
+    expect(await load("notify: tell-me\nnotifyOnMerge: true\n")).toMatchObject({ notify: "tell-me", notifyOnMerge: true });
+    expect((await load("notifyOnMerge: false\n")).notifyOnMerge).toBe(false);
+  });
+
+  it.each(["7", "true", "null", "[tell-me]", "{ command: tell-me }", '""', '"   "', '"tell\\0me"'])("rejects notify: %s (#115)", async (value) => {
+    await expect(load(`notify: ${value}\n`)).rejects.toThrow(/notify:/);
+  });
+
+  it("rejects a notifyOnMerge that isn't true or false, or has no command (#115)", async () => {
+    await expect(load("notify: tell-me\nnotifyOnMerge: sometimes\n")).rejects.toThrow(/notifyOnMerge/);
+    await expect(load("notifyOnMerge: true\n")).rejects.toThrow(/notifyOnMerge: needs notify/);
+  });
+
+  it("never echoes the command in an error (#115)", async () => {
+    const error = await load('notify: "planted-secret\\0"\n').catch((caught: unknown) => caught);
+    expect(String(error)).toMatch(/NUL/);
+    expect(String(error)).not.toContain("planted-secret");
+  });
+
   it("rejects an unknown source", async () => {
     await expect(load("sources: [carrier-pigeon]\n")).rejects.toThrow(/sources\.0/);
   });

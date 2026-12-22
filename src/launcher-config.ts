@@ -21,6 +21,20 @@ export const launcherConfigSchema = z.strictObject({
    * the step it is owed, so a missed event doesn't leave a ticket forgotten. `0` turns it off. At most a day.
    */
   sweepMinutes: z.number().int().min(0).max(1440).default(5),
+  /**
+   * A command the launcher runs when a ticket starts waiting for a person (#115), with `/bin/sh -c`. It is told what
+   * happened through four `KRISPY_*` variables. Absent means nothing is run. It may hold a secret, so it is never logged.
+   */
+  notify: z
+    .string()
+    .refine((command) => command.trim() !== "", "must not be empty")
+    .refine((command) => !command.includes("\0"), "must not hold a NUL character")
+    .optional(),
+  /** Also run `notify` when a ticket merges (#115). No default, so a config without it parses as it always did. */
+  notifyOnMerge: z.boolean().optional(),
+}).refine((config) => config.notifyOnMerge !== true || config.notify !== undefined, {
+  path: ["notifyOnMerge"],
+  message: "needs notify: without a command there is nothing to run",
 });
 
 export type LauncherConfig = z.output<typeof launcherConfigSchema>;

@@ -78,4 +78,17 @@ describe("config/launcher.example.yaml", () => {
       sweepMinutes: 5,
     });
   });
+
+  it("shows a notify example that is valid once uncommented (#115)", () => {
+    const uncommented = read("config/launcher.example.yaml").replace(/^# (notify|notifyOnMerge):/gm, "$1:");
+    const config = launcherConfigSchema.parse(parse(uncommented));
+    expect(config.notify).toContain("$KRISPY_URL");
+    expect(config.notifyOnMerge).toBe(true);
+  });
+});
+
+describe("README on notify (#115)", () => {
+  it.each(["`notify`", "notifyOnMerge", "KRISPY_KIND", "KRISPY_REPO", "KRISPY_NUMBER", "KRISPY_URL", "What leaves the machine"])("documents %s", (text) => {
+    expect(read("README.md")).toContain(text);
+  });
 });

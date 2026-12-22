@@ -11,11 +11,13 @@ import { createLauncher, type Launcher } from "./launcher.js";
 import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type LauncherConfig } from "./launcher-config.js";
 import { createLedger, ledgerPath, type Ledger } from "./ledger.js";
 import { createLogger, type Logger } from "./log.js";
+import type { Notifier } from "./notify.js";
 import { KeyringExpoTokenProvider } from "./preview/expo-token.js";
 import { LocalPreviewer } from "./preview/local.js";
 import type { Previewer } from "./preview/previewer.js";
 import type { Runner } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
+import { CommandNotifier } from "./runners/notify.js";
 import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
 import type { Tracker } from "./tracker.js";
@@ -36,6 +38,8 @@ export interface Parts {
   sources: EventSource[];
   /** Builds screenshots and phone updates for projects with a `preview` block (#96). */
   previewer?: Previewer;
+  /** Runs the `notify` command (#115). Absent without one. */
+  notifier?: Notifier;
 }
 
 export interface BuildContext {
@@ -97,7 +101,14 @@ export function buildConcrete(context: BuildContext): Parts {
         log: (message) => log.warn(`preview: ${message}`),
       })
     : undefined;
-  return { tracker: new GitHubTracker(client), runner, sources, ...(previewer === undefined ? {} : { previewer }) };
+  const notifier = config.notify === undefined ? undefined : new CommandNotifier({ command: config.notify, env, log });
+  return {
+    tracker: new GitHubTracker(client),
+    runner,
+    sources,
+    ...(previewer === undefined ? {} : { previewer }),
+    ...(notifier === undefined ? {} : { notifier }),
+  };
 }
 
 /**
@@ -150,7 +161,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   // The sources need a callback into the launcher they feed, and the launcher needs the sources.
   const late: { launcher?: Launcher } = {};
   const ledger = deps.ledger ?? createLedger(ledgerPath(env));
-  const { tracker, runner, sources, previewer } = (deps.build ?? buildConcrete)({
+  const { tracker, runner, sources, previewer, notifier } = (deps.build ?? buildConcrete)({
     projects,
     config,
     env,
@@ -159,7 +170,19 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
     ledger,
   });
   const active = deps.active ?? createActiveStore(activePath(env));
-  const launcher = createLauncher({ sources, tracker, runner, ...(previewer === undefined ? {} : { previewer }), ledger, active, projects, log, sweepMs: config.sweepMinutes * 60_000 });
+  const launcher = createLauncher({
+    sources,
+    tracker,
+    runner,
+    ...(previewer === undefined ? {} : { previewer }),
+    ...(notifier === undefined ? {} : { notifier }),
+    ...(config.notifyOnMerge === undefined ? {} : { notifyOnMerge: config.notifyOnMerge }),
+    ledger,
+    active,
+    projects,
+    log,
+    sweepMs: config.sweepMinutes * 60_000,
+  });
   late.launcher = launcher;
 
   // Registered before `start()`: it waits for recovery and the first full poll, and runs can begin during it. A signal in
