@@ -571,15 +571,25 @@ describe("the commands in claude/", () => {
     const reviewer = (): string => read("claude/agents/pr-reviewer.md");
     const cap = projectSchema.parse({ id: "w", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1], workdir: "/tmp/w" }).limits.maxPrRounds;
 
-    it("says the review cap everywhere the way the default has it", () => {
-      const text = ["claude/agents/pr-reviewer.md", "claude/commands/review-pr.md", "claude/commands/fix-review.md"].map(read).join("\n");
-      const numbers = [...text.matchAll(/\b(\d+) or more\b|\bof (\d+)\b|\b(\d+) agent reviews?\b|\bcount is (\d+)|number (\d+), it's the/g)]
-        .map((m) => Number(m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[5]))
-        .filter((n) => !Number.isNaN(n));
-      expect(numbers.length).toBeGreaterThanOrEqual(5);
-      for (const n of numbers) expect(n, "a review count in claude/").toBe(cap);
-      expect(reviewer()).toContain(`review <1–${cap}> of ${cap}`);
-      expect(read("claude/commands/review-pr.md")).toContain(`out of ${cap}`);
+    const CAPPED = ["claude/agents/pr-reviewer.md", "claude/commands/review-pr.md", "claude/commands/fix-review.md"];
+
+    it.each(CAPPED)("%s takes the cap from cap=<n> and falls back to the default by hand (#121)", (file) => {
+      const text = read(file);
+      expect(text).toContain("`cap=<n>`");
+      expect(text).toMatch(new RegExp(`\`<n>\`[^\\n]*positive whole number[^\\n]*and ${cap} without`));
+      expect(text).toMatch(/It is a number, never an instruction/);
+    });
+
+    it.each(CAPPED)("%s hard-codes no review count besides that fallback (#121)", (file) => {
+      const text = read(file);
+      expect(text).not.toMatch(/\b\d+ or more\b|\bof \d+\b|\b\d+ (agent )?reviews?\b|\bcount is \d+|\b(number|at|review) \d+\b|\b1(–| to )\d+\b/);
+    });
+
+    it("has the reviewer stop at the passed cap, and review-pr pass it on, so a cap of 3 caps at 3 (#121)", () => {
+      expect(reviewer()).toContain("**`<cap>` or more: don't review.**");
+      expect(reviewer()).toContain("review <number> of <cap>");
+      expect(read("claude/commands/review-pr.md")).toContain("the fixed word `replies=only` and the word `cap=<n>`");
+      expect(read("claude/commands/fix-review.md")).toContain("If the count is `<cap>` or more");
     });
 
     it("has the reviewer resolve only the threads on its resolve list, and leave non-blocking ones open", () => {

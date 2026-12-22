@@ -233,18 +233,21 @@ void failureCodesMatch;
  * nothing else: no file name and no patch text. With `older` (#83) the word `older=kept` follows it: earlier edits that never
  * applied are in a second file for the run to read. It can come with either `saved=` word or alone. A `review` whose project
  * sets `models.review` gets `model=<value>` after the PR number (#119): the outer run can't choose its reviewer helper's model.
- * A `review` of a fix's replies gets `replies=only` before it (#113).
+ * A `review` of a fix's replies gets `replies=only` before it (#113). A `review` or a `fix` given a `reviewCap` gets
+ * `cap=<n>` (#121): before `model=` on a review, and after the reviews or checks word on a fix.
  */
 export function promptFor(
   request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly" | "checks"> & {
     reviewModel?: string | undefined;
+    reviewCap?: number | undefined;
   },
   saved?: SavedWork,
   older = false,
 ): string {
   if (request.command !== "fix") reviewsOf(request);
   const checks = checksOf(request);
-  const reviewModel = `${repliesOf(request)}${reviewModelOf(request)}`;
+  const cap = capOf(request);
+  const reviewWords = `${repliesOf(request)}${cap}${reviewModelOf(request)}`;
   const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
@@ -252,9 +255,9 @@ export function promptFor(
     case "build":
       return `/build ${request.ticket}${tail()}`;
     case "review":
-      return `/review-pr ${requirePr(request)}${reviewModel}`;
+      return `/review-pr ${requirePr(request)}${reviewWords}`;
     case "fix":
-      return `/fix-review ${requirePr(request)}${reviewsOf(request)}${checks}${tail()}`;
+      return `/fix-review ${requirePr(request)}${reviewsOf(request)}${checks}${cap}${tail()}`;
     case "sync":
       return `/sync-pr ${requirePr(request)}${tail()}`;
   }
@@ -265,6 +268,15 @@ function repliesOf(request: Pick<RunRequest, "command" | "repliesOnly">): string
   if (request.repliesOnly !== true) return "";
   if (request.command !== "review") throw new Error(`${request.command} was given a replies-only review`);
   return " replies=only";
+}
+
+/** ` cap=<n>`, the project's `maxPrRounds` (#121), for a `review` or a `fix` alone; only a positive whole number is written. */
+function capOf(request: Pick<RunRequest, "command"> & { reviewCap?: number | undefined }): string {
+  const cap = request.reviewCap;
+  if (cap === undefined) return "";
+  if (request.command !== "review" && request.command !== "fix") throw new Error(`${request.command} was given a review cap`);
+  if (!Number.isSafeInteger(cap) || cap <= 0) throw new Error(`${request.command} was given a review cap that isn't a positive whole number`);
+  return ` cap=${cap}`;
 }
 
 /** ` model=<value>` for a `review` that was given one (#119), and only for a `review`; a value outside the pattern is refused. */

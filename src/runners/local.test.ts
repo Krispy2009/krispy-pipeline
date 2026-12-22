@@ -273,13 +273,35 @@ describe("LocalRunner", () => {
 
   it.each([
     ["build", build, "/build 12", `PR opened.\n<!-- krispy:result=pr pr=32 -->`],
-    ["review", review, "/review-pr 32", `Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`],
-    ["fix", fix, "/fix-review 32", "Fixed everything."],
+    ["review", review, "/review-pr 32 cap=5", `Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`],
+    ["fix", fix, "/fix-review 32 cap=5", "Fixed everything."],
   ])("runs /%s with the right prompt and finishes", async (_name, make, prompt, text) => {
     scenario({ events: [init, result(text)] });
     const outcome = await runner().run(make(), never);
     expect(outcome.outcome).toBe("done");
     expect(seen().argv[1]).toBe(prompt);
+  });
+
+  describe("the review cap in the prompt (#121)", () => {
+    const prompt = async (request: RunRequest): Promise<string | undefined> => {
+      scenario({ events: [init, result("Done.")] });
+      await runner().run(request, never);
+      const sent = seen().argv[1];
+      await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
+      return sent;
+    };
+
+    it("gives a review and a fix the project's maxPrRounds: 3 as cap=3", async () => {
+      const three = project({ limits: { maxPrRounds: 3 } });
+      expect(await prompt(review({ project: three }))).toBe("/review-pr 32 cap=3");
+      expect(await prompt(fix({ project: three }))).toBe("/fix-review 32 cap=3");
+    });
+
+    it("gives no cap to a pickup or a build", async () => {
+      const three = project({ limits: { maxPrRounds: 3 } });
+      expect(await prompt(pickup({ project: three }))).toBe("/pickup 12");
+      expect(await prompt(build({ project: three }))).toBe("/build 12");
+    });
   });
 
   describe("the model each step is started on (#119)", () => {
@@ -339,7 +361,7 @@ describe("LocalRunner", () => {
       const outcome = await runner().run(review(), never);
       const { argv } = seen();
       expect(modelArg(argv)).toBe("sonnet");
-      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32");
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32 cap=5");
       // The reviewer helper runs on its own default, opus, and that is what the run record says.
       expect(outcome.model).toBe("opus");
     });
@@ -348,13 +370,13 @@ describe("LocalRunner", () => {
       scenario({ events: [init, result(`Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`)] });
       const outcome = await runner().run(review({ project: project({ models: { review: "sonnet" } }) }), never);
       const { argv } = seen();
-      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32 model=sonnet");
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/review-pr 32 cap=5 model=sonnet");
       expect(modelArg(argv)).toBe("sonnet");
       expect(outcome.model).toBe("sonnet");
       await removeWorktree(repo.workdir, 12, { PATH: process.env.PATH ?? "" });
       scenario({ events: [init, result(`Verdict.\n<!-- krispy:verdict=approve sha=${SHA} -->`)] });
       await runner().run(review({ project: project({ models: { build: "opus" } }) }), never);
-      expect(seen().argv[seen().argv.indexOf("-p") + 1]).toBe("/review-pr 32");
+      expect(seen().argv[seen().argv.indexOf("-p") + 1]).toBe("/review-pr 32 cap=5");
     });
 
     it("never puts model= in the prompt of any other step", async () => {
@@ -959,7 +981,7 @@ describe("LocalRunner", () => {
       scenario({ events: [init, result("Fixed.")] });
       await runner().run(fix({ checks: "failing", project: withLog() }), never);
       const { argv } = seen();
-      expect(argv[argv.indexOf("-p") + 1]).toBe("/fix-review 32 checks=failing");
+      expect(argv[argv.indexOf("-p") + 1]).toBe("/fix-review 32 checks=failing cap=5");
     });
 
     it("refuses without the rule, before anything is started, and says which line to add", async () => {
@@ -1294,7 +1316,7 @@ describe("edits kept when a run stops to ask something (#77)", () => {
 
   describe.each([
     ["build", build, BUILD_KEY, BUILT, "/build 12"],
-    ["fix", fix, FIX_KEY, FIXED, "/fix-review 32"],
+    ["fix", fix, FIX_KEY, FIXED, "/fix-review 32 cap=5"],
   ] as const)("a %s that asked a question", (_name, make, key, finished, prompt) => {
     it("hands its edits, new, deleted, binary and locally committed files too, to the next run of that step", async () => {
       await ask(make);
@@ -1411,7 +1433,7 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     expect(seen().status).toEqual([]);
     scenario({ events: [init, result("Verdict.\n<!-- krispy:verdict=approve sha=" + SHA + " -->")], read: READ });
     await runner().run(review(), never);
-    expect(seen().argv[1]).toBe("/review-pr 32");
+    expect(seen().argv[1]).toBe("/review-pr 32 cap=5");
     expect(seen().status).toEqual([]);
   });
 
@@ -1431,7 +1453,7 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     await ask(fix);
     scenario({ events: [init, FIXED], read: READ });
     await runner().run(fix({ pr: 33 }), never);
-    expect(seen().argv[1]).toBe("/fix-review 33");
+    expect(seen().argv[1]).toBe("/fix-review 33 cap=5");
     expect(seen().status).toEqual([]);
     scenario({ events: [init, BUILT], read: READ });
     await runner().run(build(), never);
@@ -1520,7 +1542,7 @@ describe("edits kept when a run stops to ask something (#77)", () => {
       const outcome = await runner().run(fix(), never);
       expect(outcome).toMatchObject({ outcome: "failed", failureCode: "crashed", editsKept: true });
       expect(existsSync(patch(FIX_KEY))).toBe(true);
-      await handedOver(fix, FIXED, "/fix-review 32");
+      await handedOver(fix, FIXED, "/fix-review 32 cap=5");
     });
 
     it("a build that ended without a result hands its edits to the next run", async () => {
@@ -1679,7 +1701,7 @@ describe("a second question after edits that didn't apply (#83)", () => {
 
   describe.each([
     ["build", build, { ticket: 12, command: "build" }, BUILT, "/build 12", "trunk"],
-    ["fix", fix, { ticket: 12, command: "fix", pr: 32 }, FIXED, "/fix-review 32", "krispy/12-widgets"],
+    ["fix", fix, { ticket: 12, command: "fix", pr: 32 }, FIXED, "/fix-review 32 cap=5", "krispy/12-widgets"],
   ] as const)("a %s", (_name, base, key, finished, prompt, branch) => {
     const make = (over: Partial<RunRequest> = {}): RunRequest => base({ project: project({ workdir: own.workdir }), ...over });
     const newest = (): string => savedPath(own.workdir, key);

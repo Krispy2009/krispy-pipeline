@@ -44,11 +44,9 @@ describe("projectSchema", () => {
       ...base,
       tracker: "github",
       auth: "app",
-      decisions: "docs/decisions/",
       allowedTools: [],
       setup: [],
       checks: [],
-      planApproval: "human",
       mergeMethod: "merge",
       triggerLabel: "agent:build",
       limits: { maxPlanRounds: 3, maxPrRounds: 5, runMinutes: 60 },
@@ -120,7 +118,7 @@ describe("projectSchema", () => {
     },
   );
 
-  it.each(["jira", "GitHub", ""])("rejects unknown tracker %j", (tracker) => {
+  it.each(["linear", "jira", "GitHub", ""])("rejects the tracker %j", (tracker) => {
     expect(projectSchema.safeParse({ ...base, tracker }).success).toBe(false);
   });
 
@@ -129,8 +127,8 @@ describe("projectSchema", () => {
   });
 
   it("accepts the other allowed enum values", () => {
-    const parsed = projectSchema.parse({ ...base, tracker: "linear", auth: "byo-token" });
-    expect([parsed.tracker, parsed.auth]).toEqual(["linear", "byo-token"]);
+    const parsed = projectSchema.parse({ ...base, tracker: "github", auth: "byo-token" });
+    expect([parsed.tracker, parsed.auth]).toEqual(["github", "byo-token"]);
   });
 
   it("expands ~ in workdir", () => {
@@ -160,8 +158,6 @@ describe("projectSchema", () => {
       reviewerBotUserId: 2002,
       triggerLabel: "agent:build",
       workdir: join(homedir(), "krispy/widgets"),
-      decisions: "docs/decisions/",
-      planApproval: "human",
       mergeMethod: "merge",
       checks: ["pnpm typecheck", "pnpm lint", "pnpm test"],
       limits: { maxPlanRounds: 3, maxPrRounds: 5, runMinutes: 60 },
@@ -352,6 +348,31 @@ describe("loadProjects", () => {
 
   it("throws when the directory is missing", () => {
     expect(() => loadProjects(join(dir, "nope"))).toThrow();
+  });
+
+  it.each([
+    ["planApproval", "planApproval: human", "planApproval was removed because nothing read it, delete the line"],
+    ["decisions", "decisions: docs/decisions/", "decisions was removed because nothing read it, delete the line"],
+    ["tracker", "tracker: linear", "tracker: only github is supported"],
+  ])("refuses a config that still sets %s, naming the file and the key (#121)", (_key, line, message) => {
+    write("widgets.yaml", `${widgets}${line}\n`);
+    const error = thrown(() => loadProjects(dir));
+    expect(error).toContain("widgets.yaml: ");
+    expect(error).toContain(message);
+  });
+
+  it("names a removed key and an unknown one together, without their values (#121)", () => {
+    write("widgets.yaml", `${widgets}decisions: secret-folder\nplanApproval: human\nextra: secret-value\n`);
+    const error = thrown(() => loadProjects(dir));
+    expect(error).toContain("decisions was removed");
+    expect(error).toContain("planApproval was removed");
+    expect(error).toContain("unrecognized: extra");
+    expect(error).not.toContain("secret-");
+  });
+
+  it("still names an unknown key when no removed one is set", () => {
+    write("widgets.yaml", `${widgets}extra: 1\n`);
+    expect(thrown(() => loadProjects(dir))).toContain('Unrecognized key: "extra"');
   });
 
   it("reports every bad file and field in one error", () => {
