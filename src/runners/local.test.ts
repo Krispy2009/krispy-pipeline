@@ -844,10 +844,10 @@ describe("LocalRunner", () => {
         expect(JSON.stringify(outcome)).not.toMatch(/PLANTED|pnpm install/);
       });
 
-      it("a refused build saves no edits, since it didn't stop to ask", async () => {
+      it("a refused build keeps its edits for the next run, though it asked no question it could be given (#153)", async () => {
         scenario({ events: [init, refusedResult("Can I?\n<!-- krispy:result=question -->")], files: { "new.txt": "work\n" } });
-        expect((await runner().run(build(), never)).outcome).toBe("failed");
-        expect(existsSync(savedPath(repo.workdir, { ticket: 12, command: "build" }))).toBe(false);
+        expect(await runner().run(build(), never)).toMatchObject({ outcome: "failed", editsKept: true });
+        expect(existsSync(savedPath(repo.workdir, { ticket: 12, command: "build" }))).toBe(true);
       });
     });
 
@@ -1434,11 +1434,9 @@ describe("edits kept when a run stops to ask something (#77)", () => {
       expect(existsSync(patch(key))).toBe(true);
     });
 
-    it("keeps an earlier patch through a usage limit or a cancelled run, and replaces the worktree as before", async () => {
+    it("keeps an earlier patch through a cancelled run, and replaces the worktree as before", async () => {
       await ask(make);
       const earlier = readFileSync(patch(key), "utf8");
-      scenario({ events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1, files: { "other.txt": "never saved\n" } });
-      expect((await runner().run(make(), never)).failureCode).toBe("usage-limit");
       scenario({ events: [init], hang: true, files: { "other.txt": "never saved\n" } });
       const stop = new AbortController();
       const running = runner().run(make(), stop.signal);
@@ -1449,15 +1447,10 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     });
   });
 
-  it("saves nothing for a run that ends done, cancelled, at a usage limit or refused a command", async () => {
+  it("saves nothing for a run that ends done or cancelled", async () => {
     const edits = { events: [init], files: EDITS };
     scenario({ ...edits, events: [init, BUILT] });
     expect((await runner().run(build(), never)).outcome).toBe("done");
-    scenario({ ...edits, events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1 });
-    expect(await runner().run(build(), never)).not.toHaveProperty("editsKept");
-    const denials = [{ tool_name: "Bash", tool_use_id: "t9", tool_input: { command: "pnpm x" } }];
-    scenario({ ...edits, events: [init, result(planText, { permission_denials: denials })] });
-    expect((await runner().run(build(), never)).failureCode).toBe("tool-refused");
     scenario({ ...edits, hang: true });
     const stop = new AbortController();
     const running = runner().run(build(), stop.signal);
@@ -1601,6 +1594,39 @@ describe("edits kept when a run stops to ask something (#77)", () => {
     it("a build that ended without a result hands its edits to the next run", async () => {
       scenario({ events: [init, result("I did stuff.")], files: EDITS });
       expect(await runner().run(build(), never)).toMatchObject({ failureCode: "no-result", editsKept: true });
+      await handedOver(build, BUILT, "/build 12");
+    });
+
+    const limitHit = {
+      events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })],
+      exitCode: 1,
+    };
+    // Not a clean ending: a `fix` that ends cleanly is `done`, whatever it was refused.
+    const refused = {
+      events: [init, result("I stopped.", { permission_denials: [{ tool_name: "Bash", tool_use_id: "t9", tool_input: { command: "pnpm x" } }] })],
+      exitCode: 1,
+    };
+
+    describe.each([
+      ["build", build, BUILD_KEY, BUILT, "/build 12"],
+      ["fix", fix, FIX_KEY, FIXED, "/fix-review 32 cap=5"],
+    ] as const)("a %s", (_command, make, key, finished, prompt) => {
+      it.each([
+        ["hit the usage limit", limitHit, "usage-limit"],
+        ["was refused a command", refused, "tool-refused"],
+      ] as const)("that %s hands its edits to the next run (#153)", async (_name, shape, code) => {
+        scenario({ ...shape, files: EDITS });
+        expect(await runner().run(make(), never)).toMatchObject({ outcome: "failed", failureCode: code, editsKept: true });
+        expect(existsSync(patch(key))).toBe(true);
+        await handedOver(make, finished, prompt);
+      });
+    });
+
+    it("keeps the first run's edits through a second usage limit that adds nothing (#153)", async () => {
+      scenario({ ...limitHit, files: EDITS });
+      await runner().run(build(), never);
+      scenario(limitHit);
+      expect((await runner().run(build(), never)).failureCode).toBe("usage-limit");
       await handedOver(build, BUILT, "/build 12");
     });
 
@@ -1815,6 +1841,18 @@ describe("a second question after edits that didn't apply (#83)", () => {
       expect(await runner().run(make(), never)).toMatchObject({ outcome: "failed", editsKept: true });
       expect(readFileSync(newest(), "utf8")).toContain("second.txt");
       expect(readFileSync(older(), "utf8")).toContain("# my title");
+    });
+
+    it("leaves the patch that didn't apply when the run told of the conflict hits the usage limit with no edits (#153)", async () => {
+      scenario({ events: [init, QUESTION], files: { "README.md": "# my title\n", "mine.txt": "mine\n" } });
+      expect((await runner().run(make(), never)).outcome).toBe("question");
+      moveBranch();
+      const before = readFileSync(newest(), "utf8");
+      scenario({ events: [init, result("You've hit your weekly limit · resets 10pm", { is_error: true })], exitCode: 1 });
+      const outcome = await runner().run(make(), never);
+      expect(outcome).toMatchObject({ outcome: "failed", failureCode: "usage-limit" });
+      expect(outcome).not.toHaveProperty("editsKept");
+      expect(readFileSync(newest(), "utf8")).toBe(before);
     });
 
     it("removes both patches when a run of that step ends done", async () => {
