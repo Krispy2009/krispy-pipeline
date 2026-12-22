@@ -473,7 +473,16 @@ export class LocalRunner implements Runner {
     const args = [
       "-p",
       // A review's helper can't be reached by `--model`, so a project's `models.review` goes in the prompt (#119). Only a review's.
-      promptFor({ ...request, reviewModel: request.command === "review" ? project.models?.review : undefined }, restored === "none" ? undefined : restored, older),
+      // The review cap goes in the prompt of the two steps whose instructions use it, the default included (#121).
+      promptFor(
+        {
+          ...request,
+          reviewModel: request.command === "review" ? project.models?.review : undefined,
+          reviewCap: request.command === "review" || request.command === "fix" ? project.limits.maxPrRounds : undefined,
+        },
+        restored === "none" ? undefined : restored,
+        older,
+      ),
       "--output-format",
       "stream-json",
       "--verbose",

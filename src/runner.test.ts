@@ -343,6 +343,40 @@ describe("promptFor", () => {
       expect(() => promptFor({ command: "review", ticket: 12, pr: 32, reviewModel: model })).toThrow(/isn't a model name/);
     });
   });
+
+  describe("the review cap (#121)", () => {
+    it("goes on a review after replies=only and before the model", () => {
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewCap: 3 })).toBe("/review-pr 32 cap=3");
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewCap: 3, repliesOnly: true, reviewModel: "opus" })).toBe(
+        "/review-pr 32 replies=only cap=3 model=opus",
+      );
+    });
+
+    it("goes on a fix after the reviews or checks word and before the saved-work and answer words", () => {
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewCap: 3 })).toBe("/fix-review 32 cap=3");
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewCap: 7, reviewIds: [6001], answerCommentIds: [501] }, "conflict", true)).toBe(
+        "/fix-review 32 reviews=6001 cap=7 saved=conflict older=kept answers=501",
+      );
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32, reviewCap: 5, checks: "failing" }, "restored")).toBe(
+        "/fix-review 32 checks=failing cap=5 saved=restored",
+      );
+    });
+
+    it("is left out without a cap, so the command takes its hand-run default", () => {
+      expect(promptFor({ command: "review", ticket: 12, pr: 32, reviewCap: undefined })).toBe("/review-pr 32");
+      expect(promptFor({ command: "fix", ticket: 12, pr: 32 })).toBe("/fix-review 32");
+    });
+
+    it.each(["pickup", "build", "sync"] as const)("refuses to give %s a cap", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, reviewCap: 5 })).toThrow(/review cap/);
+    });
+
+    it.each([0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "3; rm -rf" as unknown as number])("refuses the cap %j", (reviewCap) => {
+      for (const command of ["review", "fix"] as const) {
+        expect(() => promptFor({ command, ticket: 12, pr: 32, reviewCap })).toThrow(/positive whole number/);
+      }
+    });
+  });
 });
 
 describe("which model a step runs on (#119)", () => {

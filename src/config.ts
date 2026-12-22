@@ -46,10 +46,24 @@ const modelsSchema = z.strictObject({
   sync: modelSchema.optional(),
 });
 
-export const projectSchema = z.strictObject({
+/** Settings that were accepted and read by nothing (#121). Named, so an old config file says why it no longer loads. */
+const REMOVED_KEYS: ReadonlySet<string> = new Set(["planApproval", "decisions"]);
+
+/** The message for unknown top-level keys, or `undefined` (zod's own) when none of them is a removed one. */
+function removedKeysMessage(keys: readonly string[]): string | undefined {
+  const removed = keys.filter((key) => REMOVED_KEYS.has(key));
+  if (removed.length === 0) return undefined;
+  const unknown = keys.filter((key) => !REMOVED_KEYS.has(key));
+  const parts = removed.map((key) => `${key} was removed because nothing read it, delete the line`);
+  if (unknown.length > 0) parts.push(`unrecognized: ${unknown.join(", ")}`);
+  return parts.join("; ");
+}
+
+const projectShape = {
   id: idSchema,
   repo: repoSchema,
-  tracker: z.enum(["github", "linear"]).default("github"),
+  /** Only GitHub has a tracker so far. */
+  tracker: z.enum(["github"], { error: "only github is supported" }).default("github"),
   auth: z.enum(["app", "byo-token"]).default("app"),
   /** Numeric user IDs whose commands (`/approve`, `/changes`, …) count. Never empty: no allowlist, no commands. */
   commandUserIds: z.array(numericIdSchema).min(1),
@@ -61,7 +75,6 @@ export const projectSchema = z.strictObject({
   /** The label that starts work on a ticket. */
   triggerLabel: z.string().min(1).default("agent:build"),
   workdir: z.string().min(1).transform(expandHome),
-  decisions: z.string().default("docs/decisions/"),
   /**
    * Tools a headless run may use, as Claude Code `--allowedTools` rules. Must not be empty and must not hold a wildcard
    * Bash rule: the runner checks both before it starts anything (`LocalRunner`).
@@ -69,7 +82,6 @@ export const projectSchema = z.strictObject({
   allowedTools: z.array(z.string()).default([]),
   setup: z.array(z.string()).default([]),
   checks: z.array(z.string()).default([]),
-  planApproval: z.enum(["human", "reviewer-then-human"]).default("human"),
   /**
    * How the launcher's merge step merges an approved, green PR (ADR 0010). A merge commit by default, so the builder's
    * commits stay in the history; the repo must allow the method chosen, or GitHub refuses the merge.
@@ -80,6 +92,10 @@ export const projectSchema = z.strictObject({
   models: modelsSchema.optional(),
   /** Opt-in phone-app previews (#96). Absent means the project runs exactly as before. */
   preview: previewSchema.optional(),
+};
+
+export const projectSchema = z.strictObject(projectShape, {
+  error: (issue) => (issue.code === "unrecognized_keys" ? removedKeysMessage(issue.keys) : undefined),
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
   path: ["reviewerBotUserId"],
   message: "is required when auth is app",

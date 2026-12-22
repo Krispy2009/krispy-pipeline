@@ -52,7 +52,7 @@ const scenario = {
       ],
     },
     "/build 7": { events: [init, result("Opened the PR.\n<!-- krispy:result=pr pr=30 -->")] },
-    "/review-pr 30": {
+    "/review-pr 30 cap=5": {
       events: [
         init,
         ...posted(

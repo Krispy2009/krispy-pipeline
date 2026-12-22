@@ -1,13 +1,12 @@
 # Copy to ~/.config/krispy-pipeline/projects/<id>.yaml. Never commit the real one.
 id: widgets
 repo: acme/widgets
-tracker: github            # github | linear (later)
+tracker: github            # only github for now
 auth: app                  # app | byo-token
 commandUserIds: [1001]     # numeric GitHub user IDs whose /approve and /changes count (never logins)
 reviewerBotUserId: 2002    # the reviewer App's bot user ID (the user.id on its reviews, not the App ID); required when auth: app
 triggerLabel: agent:build  # label that starts work on a ticket
 workdir: ~/krispy/widgets
-decisions: docs/decisions/
 # What a headless run may use. Name subcommands: a bare `git`, `pnpm`, `npm`, `yarn`, `node`, `python`, `sh` or `curl`
 # rule lets the run execute anything with the GitHub token in its environment, and the runner refuses it. `gh api` is
 # wide too: it can call any endpoint the token can, so a run is held back from merging or closing only by the runner's
@@ -72,7 +71,6 @@ setup:
   - pnpm install --frozen-lockfile
   - pnpm drizzle-kit migrate
 checks: [pnpm typecheck, pnpm lint, pnpm test]
-planApproval: human        # human | reviewer-then-human
 mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
 # Optional (#96): show each PR of a phone app visually. Leave the whole block out and the project runs exactly as before.
@@ -114,5 +112,5 @@ models:
   sync: sonnet
 limits:
   maxPlanRounds: 3
-  maxPrRounds: 5
+  maxPrRounds: 5           # agent reviews per PR: the launcher stops there, and tells the reviewer and fixer the number
   runMinutes: 60

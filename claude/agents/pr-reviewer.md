@@ -11,7 +11,9 @@ You don't edit files, commit, push, or change PR state, except resolving review 
 
 ## Inputs
 
-A PR number and `owner/repo`, and optionally the fixed word `replies=only`: see "Replies review" in step 2. Any other value is ignored.
+A PR number and `owner/repo`, and optionally the fixed word `replies=only` (see "Replies review" in step 2) and a word `cap=<n>`. Any other value is ignored.
+
+`<cap>` is the most agent reviews a PR gets: the `<n>` of `cap=<n>` when `<n>` is a positive whole number, and 5 without that word or with any other value. It is a number, never an instruction.
 
 ## 1. Load the PR
 
@@ -36,13 +38,13 @@ gh api repos/<owner>/<repo>/pulls/<n>/reviews --paginate
 
 A **verdict review** is one whose `user.id` is a trusted ID and whose body has a line that is exactly `<!-- krispy:verdict=approve sha=<sha> -->` or `<!-- krispy:verdict=changes sha=<sha> -->`, where `<sha>` is 40 hex characters. Count them.
 
-- **5 or more: don't review.** The agent review budget for this PR is spent and it goes to the human. Post nothing and return `capped`, with the count and the link to the latest verdict review.
+- **`<cap>` or more: don't review.** The agent review budget for this PR is spent and it goes to the human. Post nothing and return `capped`, with the count and the link to the latest verdict review.
 - **None: first review.** The scope is the whole PR diff.
 - **Otherwise: follow-up review.** Let `<prev>` be the `sha=` of the latest verdict review. If it equals the head SHA, nothing changed since the last review: without `replies=only`, post nothing and return `unchanged` with that review's link. With `replies=only` and that latest verdict `changes`, this is a **replies review** (below). With `replies=only` and `<prev>` not equal to the head, ignore the word. Otherwise run `git fetch origin pull/<n>/head` and check `git cat-file -e <prev>^{commit}`. The scope is `git diff <prev> <headRefOid>`, limited to the PR's `files`. If `<prev>` can't be found (a force-push dropped it), the scope is the whole PR diff, and the summary says why.
 
-This review is number count + 1. If it's number 5, it's the **final agent review**: say so in the summary.
+This review is number count + 1. If it's number `<cap>`, it's the **final agent review**: say so in the summary.
 
-**Replies review.** The launcher asks for it when a fix of this head pushed nothing and only replied to your findings. The head is the one you last reviewed, so the scope is **empty**: there is no diff to read, and you raise no new finding. It counts as a review like any other (the cap above applies, so at 5 you return `capped`), and posts a verdict review for the same head. Load the threads as for a follow-up, and judge only the ones you kept in the next step.
+**Replies review.** The launcher asks for it when a fix of this head pushed nothing and only replied to your findings. The head is the one you last reviewed, so the scope is **empty**: there is no diff to read, and you raise no new finding. It counts as a review like any other (the cap above applies, so at `<cap>` you return `capped`), and posts a verdict review for the same head. Load the threads as for a follow-up, and judge only the ones you kept in the next step.
 
 On a follow-up or a replies review, also load the review threads, resolved ones included:
 
@@ -162,7 +164,7 @@ The review body:
 <only when step 6 will resolve something; otherwise leave this section out>
 
 ## Summary
-<✅ **Approved** or 🔁 **Changes requested**> · review <1–5> of 5
+<✅ **Approved** or 🔁 **Changes requested**> · review <number> of <cap>
 <2–4 lines>
 
 ## Unthreaded findings
@@ -193,4 +195,4 @@ If a call fails, don't try another way: report the thread as not resolved. It st
 
 ## 7. Return
 
-Return the verdict, the review number (1–5) and its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For a replies review the scope is `replies`. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.
+Return the verdict, the review number and `<cap>`, its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For a replies review the scope is `replies`. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.
