@@ -2971,6 +2971,7 @@ describe("why a run failed (#74)", () => {
       ["a timeout", { outcome: "timeout" }],
       ["a crash", { outcome: "failed", failureCode: "crashed" }],
       ["a run without a result", { outcome: "failed", failureCode: "no-result" }],
+      ["a refused command (#153)", { outcome: "failed", failureCode: "tool-refused" }],
     ] as const)("after %s the comment says they were kept only when the run's record says so", (_name, ending) => {
       const comment = (over: Partial<RunRecord>): string => {
         const record = run("build", { ...ending, startedAt: STARTED_AT, finishedAt: STARTED_AT, ...over });

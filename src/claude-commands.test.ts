@@ -438,7 +438,8 @@ describe("the commands in claude/", () => {
 
     it.each(SAVING)("%s says the edits may come from a run that was cut short, and be half-written (#124)", (file) => {
       const section = saved(file);
-      expect(section).toMatch(/stopped to ask me something, ran out of time or crashed/);
+      expect(section).toMatch(/stopped to ask me something, ran out of time, crashed, hit the usage limit or was refused a command/);
+      expect(section).toMatch(/asked another question, ran out of time, crashed, hit the usage limit or was refused a command before it had redone them all/);
       expect(section).toMatch(/may be half-written, so read each changed file whole/);
     });
 

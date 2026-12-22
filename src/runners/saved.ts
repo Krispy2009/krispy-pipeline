@@ -5,8 +5,8 @@ import type { SavedWork } from "../runner.js";
 import { git, TIME_LIMIT_PASSED, WorktreeError, type Log, type Worktree } from "./worktree.js";
 
 /**
- * Edits a run left when it stopped to ask a question (#77), ran out of time or crashed (#124), kept as a patch so the next
- * run of that step can pick them up.
+ * Edits a run left when it stopped to ask a question (#77), ran out of time or crashed (#124), hit the usage limit or was
+ * refused a command (#153), kept as a patch so the next run of that step can pick them up.
  *
  * A patch is a file, not a commit or a stash: no ref is made, so nothing can be pushed by accident, and the next
  * `createWorktree` (which resets the run's branch) can't touch it. The files live in the project's clone under

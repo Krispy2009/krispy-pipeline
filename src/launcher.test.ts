@@ -3618,6 +3618,22 @@ describe("interrupted work (#64)", () => {
       expect(runsOf(r, "reply")[0]).not.toHaveProperty("retryCommentId");
     });
 
+    it("doesn't record kept edits for a usage-limited build, and still starts it again after the wait (#153)", async () => {
+      const r = await paused();
+      r.runner.replies.set("pickup", plan);
+      await r.sources[0]?.emit(labelled());
+      await settle(r.launcher);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      let calls = 0;
+      r.runner.replies.set("build", async () => (++calls === 1 ? { ...limited(), editsKept: true as const } : finished()));
+      await r.sources[0]?.emit(commentEvent(5002, approve.body));
+      await settle(r.launcher);
+      expect(runsOf(r, "build")).toEqual([expect.objectContaining({ outcome: "cancelled", failureCode: "usage-limit" })]);
+      expect(runsOf(r, "build")[0]).not.toHaveProperty("editsKept");
+      await pass(r, 30);
+      expect(runsOf(r, "build").map((run) => run.outcome)).toEqual(["cancelled", "done"]);
+    });
+
     it("runs a build again after the wait with its approval intact, and without a /retry", async () => {
       const r = await paused();
       r.runner.replies.set("pickup", plan);
