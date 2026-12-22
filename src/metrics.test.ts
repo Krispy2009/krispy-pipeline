@@ -529,8 +529,8 @@ describe("cost", () => {
 
   it("is totalled per ticket, most expensive first, only for tickets with a known cost", () => {
     expect(overall(ledger).cost.perTicket).toEqual([
-      { ticket: "acme/widgets#1", usd: 2.5 },
-      { ticket: "acme/widgets#2", usd: 0.25 },
+      { ticket: "acme/widgets#1", usd: 2.5, rawUsd: 2.5 },
+      { ticket: "acme/widgets#2", usd: 0.25, rawUsd: 0.25 },
     ]);
   });
 
@@ -539,6 +539,79 @@ describe("cost", () => {
     expect(stats.perRepo["acme/gadgets"]?.cost.totalUsd).toBe(10);
     expect(stats.perRepo["acme/widgets"]?.cost.totalUsd).toBeCloseTo(2.75);
     expect(stats.overall.cost.totalUsd).toBeCloseTo(12.75);
+  });
+});
+
+describe("human touches by cause (#123)", () => {
+  const handback = (issue: number, kind?: "failed-run" | "reviews-used"): RunRecord =>
+    run("handback", issue, 10, 11, kind === undefined ? {} : { handback: { kind } });
+
+  it("counts questions per command, hand-backs per kind and refused merges", () => {
+    const causes = overall([
+      run("pickup", 1, 0, 5, { outcome: "question" }),
+      run("pickup", 2, 0, 5, { outcome: "question" }),
+      run("build", 3, 0, 5, { outcome: "question" }),
+      handback(4, "reviews-used"),
+      handback(5, "failed-run"),
+      handback(6, "failed-run"),
+      handback(7),
+      run("merge", 8, 0, 1, { outcome: "failed" }),
+      run("merge", 9, 0, 1, { outcome: "cancelled" }),
+      run("merge", 10, 0, 1),
+    ]).humanTouchCauses;
+    expect(causes).toEqual({
+      questions: { build: 1, pickup: 2 },
+      handbacks: { "failed-run": 2, "reviews-used": 1, "kind-not-recorded": 1 },
+      refusedMerges: 1,
+    });
+    expect(Object.keys(causes.handbacks)).toEqual(["failed-run", "reviews-used", "kind-not-recorded"]);
+  });
+
+  it("counts a hand-back with no kind as not recorded, without guessing one from its run ID", () => {
+    const old = run("handback", 1, 0, 1, { failedRunId: "reviews-used", headSha: "a".repeat(40) });
+    expect(overall([old]).humanTouchCauses.handbacks).toEqual({ "kind-not-recorded": 1 });
+  });
+
+  it("is empty for an empty ledger", () => {
+    expect(overall([]).humanTouchCauses).toEqual({ questions: {}, handbacks: {}, refusedMerges: 0 });
+  });
+});
+
+describe("the cost of a resumed session (#123)", () => {
+  const pickup = (over: Partial<RunRecord> = {}): RunRecord => run("pickup", 1, 0, 5, { sessionId: "s1", costUsd: 1, ...over });
+  const build = (startMin: number, costUsd: number, over: Partial<RunRecord> = {}): RunRecord =>
+    run("build", 1, startMin, startMin + 5, { sessionId: "s1", costUsd, ...over });
+
+  it("counts a resumed pickup's cost once, even when the pickup is before the window", () => {
+    const window: Window = { from: new Date(BASE), to: WINDOW.to };
+    const ledger = [pickup({ startedAt: at(-60), finishedAt: at(-55) }), build(10, 3), run("merge", 1, 20, 21)];
+    const inside = overall(ledger, window);
+    expect(inside.cost).toMatchObject({ totalUsd: 2, rawTotalUsd: 3, meanUsd: 2, correctedRuns: 1 });
+    expect(inside.merged.cost).toMatchObject({ totalUsd: 3, rawTotalUsd: 4, meanPerTicketUsd: 3 });
+    expect(overall(ledger).cost.perTicket).toEqual([{ ticket: "acme/widgets#1", usd: 3, rawUsd: 4 }]);
+  });
+
+  it("takes a restarted build's earlier build off it too", () => {
+    const { cost } = overall([pickup(), build(10, 3, { outcome: "question" }), build(20, 5)]);
+    expect(cost).toMatchObject({ totalUsd: 5, rawTotalUsd: 9, correctedRuns: 2 });
+  });
+
+  it("leaves a build as reported when the pickup's cost is unknown", () => {
+    const unknown = pickup();
+    delete unknown.costUsd;
+    expect(overall([unknown, build(10, 3)]).cost).toMatchObject({ totalUsd: 3, rawTotalUsd: 3, correctedRuns: 0 });
+  });
+
+  it("leaves a build as reported when its session is different", () => {
+    expect(overall([pickup(), build(10, 3, { sessionId: "s2" })]).cost).toMatchObject({ totalUsd: 4, correctedRuns: 0 });
+  });
+
+  it("never takes another ticket's run off a build", () => {
+    expect(overall([pickup({ issue: 2 }), build(10, 3)]).cost.totalUsd).toBe(4);
+  });
+
+  it("never charges a build less than nothing", () => {
+    expect(overall([pickup({ costUsd: 4 }), build(10, 3)]).cost).toMatchObject({ totalUsd: 4, rawTotalUsd: 7 });
   });
 });
 
@@ -553,7 +626,7 @@ describe("merged", () => {
     expect(merged.tickets).toBe(0);
     expect(merged.leadTime.fromPickup).toEqual({ n: 0, missing: 0, p50Hours: null, p90Hours: null });
     expect(merged.leadTime.fromBuild).toEqual({ n: 0, missing: 0, p50Hours: null, p90Hours: null });
-    expect(merged.cost).toEqual({ totalUsd: 0, meanPerTicketUsd: null, ticketsWithCost: 0, unknownCostRuns: 0 });
+    expect(merged.cost).toEqual({ totalUsd: 0, rawTotalUsd: 0, meanPerTicketUsd: null, ticketsWithCost: 0, unknownCostRuns: 0 });
     expect(merged.firstPassYield).toEqual({ reviewed: 0, clean: 0, unreviewed: 0, rate: null });
   });
 
