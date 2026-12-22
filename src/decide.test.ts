@@ -2826,12 +2826,12 @@ describe("why a run failed (#74)", () => {
       "build",
       paragraphs(
         "🙋 **The build stopped: a command it needed isn't allowed**",
-        `**Why:** the run was refused a command that this project's \`allowedTools\` doesn't allow, so it couldn't go on. A comment can't change that, so there is nothing to answer. ${LOOK}`,
+        `**Why:** the run was refused a command, so it couldn't go on. Either the project's \`allowedTools\` has no rule for it, or it is one the launcher always denies. A comment can't change that, so there is nothing to answer. ${LOOK}`,
         [
           "**What to do**",
-          "1. Find the refused command in the launcher's log",
-          "2. If it should be allowed, add a rule for it to the project's `allowedTools`",
-          "3. Restart the launcher: it reads the settings only when it starts",
+          "1. Find the refused command in the launcher's log. The line says \"always denied\" when the launcher can tell, and a missing note isn't proof",
+          "2. If it is always denied, don't add a rule: a deny rule beats an allow rule. Do that part by hand, or, if the command was harmless, fix the instructions that made the run use it",
+          "3. Otherwise, if it should be allowed, add a rule for it to the project's `allowedTools` and restart the launcher: it reads the settings only when it starts",
           `4. ${RETRY_ITEM}`,
         ].join("\n"),
         STARTED,
