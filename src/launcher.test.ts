@@ -2016,6 +2016,34 @@ describe("launcher", () => {
       updatedAt: AT,
     });
 
+    it("a new head waits for its checks, then gets one review from the checks events (#111)", async () => {
+      const r = await rig();
+      const unreviewed = (checks: PrState["checks"]): TicketState =>
+        ticket({ comments: [planComment, approval], pr: prState({ checks }) });
+      r.ledger.runs.push(
+        { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+      );
+      r.tracker.states.set(7, unreviewed("pending"));
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      await r.sources[0]?.emit(checksEvent(1));
+      await settle(r.launcher);
+      expect(r.runner.requests).toHaveLength(0);
+
+      const running = gate();
+      r.runner.replies.set("review", async () => {
+        await running.promise;
+        return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+      });
+      r.tracker.states.set(7, unreviewed("green"));
+      await r.sources[0]?.emit(checksEvent(2));
+      await r.sources[0]?.emit(checksEvent(3));
+      running.open();
+      await settle(r.launcher);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);
+    });
+
     it("an approving verdict on green checks merges the approved head, and records it", async () => {
       const r = await reviewed("approve");
       expect(r.runner.requests.map((q) => q.command)).toEqual(["review"]);

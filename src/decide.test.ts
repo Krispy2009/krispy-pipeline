@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { blockersToRead, checkAutoRetry, checkFollowUp, checkResume, decide, interruptedReason, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { blockersToRead, checkAutoRetry, checkFollowUp, checkResume, decide, interruptedReason, REVIEW_CHECKS_WAIT_MS, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -782,9 +782,37 @@ const checksRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "checks completed before any verdict → ignore",
+    name: "checks completed on a head nobody reviewed → its review (#111)",
     event: checksEvent(SHA_A),
     state: withPr([]),
+    history: planLedger,
+    expected: { action: "review", pr: PR, sha: SHA_A },
+  },
+  {
+    name: "checks completed while another suite still runs → no review yet (#111)",
+    event: checksEvent(SHA_A),
+    state: withPr([], { checks: "pending" }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "checks completed on an unreviewed head of a stopped ticket → ignore (#111)",
+    event: checksEvent(SHA_A),
+    state: withPr([], {}, { labels: [] }),
+    history: planLedger,
+    expected: ignore,
+  },
+  {
+    name: "checks completed on a head whose review failed → ignore (#111)",
+    event: checksEvent(SHA_A),
+    state: withPr([]),
+    history: [...builtLedger, reviewRun([], SHA_A, { outcome: "failed" })],
+    expected: ignore,
+  },
+  {
+    name: "checks completed on an unreviewed head that conflicts → no sync and no review (#111)",
+    event: checksEvent(SHA_A),
+    state: withPr([], { conflict: "conflicting", baseSha: SHA_B }),
     history: planLedger,
     expected: ignore,
   },
@@ -837,7 +865,7 @@ const mergeRows: Row[] = [
     event: checksEvent(SHA_B),
     state: withPr([review(1, "approve", SHA_A)], { headSha: SHA_B }),
     history: [...reviewed(1), run("merge", { headSha: SHA_A, outcome: "cancelled" })],
-    expected: ignore,
+    expected: { action: "review", sha: SHA_B },
   },
   {
     name: "a quiet retry, then a /stop → no merge (#114)",
@@ -862,11 +890,11 @@ const mergeRows: Row[] = [
     expected: ignore,
   },
   {
-    name: "1: the approval is for a stale head → no merge",
+    name: "1: the approval is for a stale head → a review, no merge",
     event: checksEvent(SHA_B),
     state: approvedPr({ headSha: SHA_B }),
     history: reviewed(1),
-    expected: ignore,
+    expected: { action: "review", sha: SHA_B },
   },
   // 2. The checks pass.
   ...(["pending", "unknown"] as const).map(
@@ -4866,7 +4894,7 @@ describe("the last silent dead ends (#81)", () => {
       expect(decide(sweepEvent, pushed, history, config)).toMatchObject({ action: "review", sha: SHA_B });
       // Failing again on the new head: still no fix before its review, and no merge on the old approval.
       const failedAgain = withPr([review(1, "approve", SHA_A)], { headSha: SHA_B, checks: "failing" });
-      expect(decide(checksEvent(SHA_B), failedAgain, history, config).action).toBe("ignore");
+      expect(decide(checksEvent(SHA_B), failedAgain, history, config)).toMatchObject({ action: "review", sha: SHA_B });
       expect(decide(sweepEvent, failedAgain, history, config)).toMatchObject({ action: "review", sha: SHA_B });
     });
     it("the one extra fix for the reviewer's threads is still owed after a checks fix", () => {
@@ -5550,5 +5578,58 @@ describe("a fix that only pushed back gets one review of its replies (#113)", ()
       const done = [...reviewed(1), repliedFix(), reviewRun([2])];
       expect(decide(retryEvent(), state, done, config)).toMatchObject({ action: "reply", reason: expect.stringContaining("the latest review run finished") });
     });
+  });
+});
+
+describe("a new head is reviewed once its checks have finished (#111)", () => {
+  const NOW = Date.parse("2026-12-10T12:00:00Z");
+  const ago = (ms: number): string => new Date(NOW - ms).toISOString();
+  const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: NOW };
+  const newHead = (checks: PrState["checks"]): TicketState => withPr([], { headSha: SHA_B, checks });
+  const pushedBy = (command: "build" | "fix" | "sync", msAgo: number): RunRecord => run(command, { headSha: SHA_A, finishedAt: ago(msAgo) });
+  const REVIEW = { action: "review", pr: PR, sha: SHA_B };
+  const INSIDE = REVIEW_CHECKS_WAIT_MS - 60_000;
+  const PAST = REVIEW_CHECKS_WAIT_MS + 60_000;
+
+  it("waits 20 minutes at most", () => {
+    expect(REVIEW_CHECKS_WAIT_MS).toBe(20 * 60_000);
+  });
+
+  it("pending checks: a new head gets no review", () => {
+    expect(decide(headEvent(SHA_B), newHead("pending"), builtLedger, config).action).toBe("ignore");
+  });
+
+  it.each(["unknown", "green", "failing"] as const)("%s checks: a new head is reviewed at once", (checks) => {
+    expect(decide(headEvent(SHA_B), newHead(checks), builtLedger, config)).toMatchObject(REVIEW);
+  });
+
+  it.each(["green", "failing"] as const)("checks that end %s start the review, on the checks event and on the sweep", (checks) => {
+    expect(decide(checksEvent(SHA_B), newHead(checks), builtLedger, config)).toMatchObject(REVIEW);
+    expect(decide(sweepEvent, newHead(checks), [...builtLedger, pushedBy("fix", INSIDE)], config)).toMatchObject(REVIEW);
+  });
+
+  it.each(["build", "fix", "sync"] as const)("the sweep waits inside the cap after a %s run, and reviews once it has passed", (command) => {
+    const at = (msAgo: number): Decision => decide(sweepEvent, newHead("pending"), [...builtLedger, pushedBy(command, msAgo)], config);
+    expect(at(INSIDE).action).toBe("ignore");
+    expect(at(REVIEW_CHECKS_WAIT_MS)).toMatchObject(REVIEW);
+    expect(at(PAST)).toMatchObject(REVIEW);
+  });
+
+  it("the cap counts from the newest of those runs, and from its start when it has no end", () => {
+    const newest = [...builtLedger, pushedBy("fix", PAST), pushedBy("sync", INSIDE)];
+    expect(decide(sweepEvent, newHead("pending"), newest, config).action).toBe("ignore");
+    const unended = [...builtLedger, run("fix", { headSha: SHA_A, outcome: "cancelled", startedAt: ago(INSIDE) })];
+    expect(decide(sweepEvent, newHead("pending"), unended, config).action).toBe("ignore");
+  });
+
+  it("with no run to count from, or none with a time, the sweep reviews at once", () => {
+    expect(decide(sweepEvent, newHead("pending"), planLedger, config)).toMatchObject(REVIEW);
+    expect(decide(sweepEvent, newHead("pending"), builtLedger, config)).toMatchObject(REVIEW);
+  });
+
+  it("reviews used up: the hand-back isn't held back by pending checks", () => {
+    const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_A), review(3, "changes", SHA_B)], { headSha: SHA_C, checks: "pending" });
+    const history = [...builtLedger, reviewRun([1, 2]), reviewRun([3], SHA_B)];
+    expect(decide(headEvent(SHA_C), state, history, config)).toMatchObject({ action: "handback", handback: { kind: "reviews-used" } });
   });
 });

@@ -1,6 +1,6 @@
 # 0009 — Five agent reviews per PR, follow-ups review only the new diff
 
-**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all the reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution. Amended 2026-12-16 (#85): the cap is 5, and an approval no longer resolves the reviewer's `[non-blocking]` threads; see the amendment below.
+**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all the reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution. Amended 2026-12-16 (#85): the cap is 5, and an approval no longer resolves the reviewer's `[non-blocking]` threads; see the amendment below. Amended 2026-12-22 by [0015](0015-review-waits-for-checks.md) (#111): a new head is reviewed once its checks finish, and a failing check is a blocking finding.
 
 ## Context
 

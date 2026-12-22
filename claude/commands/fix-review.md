@@ -86,6 +86,8 @@ Do `[blocking]` findings first, then `[non-blocking]` ones, threads and body fin
 - **Fix it.**
 - **Push back.** If the reviewer is wrong, reply with evidence. Don't comply blindly.
 
+**A finding that names a failing check** needs the log before you choose. Do steps 2 and 3 of "Failing checks" for the check it names: read the failed run's log, and decide whether this PR caused the failure. Never re-run, cancel or edit a check, a workflow run or a workflow file. If the failure is the PR's, fix it. If it isn't, push back and say in the reply what the log shows.
+
 A `[blocking]` finding you can neither fix in this PR nor fairly push back on is a third case: the reviewer is right, but the fix needs something outside the PR (a CI, repo or settings change, another repo, a secret) or a decision that is mine. Don't force a fix that breaks something else, and don't push back without evidence just to move on. Put it on the list below instead.
 
 **Never defer silently.** A `[blocking]` finding is never deferred or skipped on your own. If you want to defer a `[non-blocking]` one, put it on a list with the reason and a proposed follow-up issue. Put a blocker you can neither fix nor push back on on the same list, with what stops the fix and what you propose (a follow-up issue, or a change I make by hand). Before you commit, if the list isn't empty, **stop and ask me**, showing the list (see "Asking me" below). Skip only the non-blocking ones I agree to, and fix the rest. A blocker on the list stays open until I say how to handle it.

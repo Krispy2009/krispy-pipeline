@@ -191,7 +191,7 @@ export function decide(
     case "pr-head-changed":
       return onHeadChanged(event, state, runs, config);
     case "checks-completed":
-      return onVerdict(state, runs, config, { allowFix: false });
+      return onChecksCompleted(state, runs, config);
     case "run-finished":
       return onRunFinished(event, state, runs, config);
     case "reaction":
@@ -981,8 +981,37 @@ function onHeadChanged(
   return reviewHead(state, runs, config, pr);
 }
 
+/**
+ * A head no `review` run was recorded for may be waiting on these checks (#111), so it goes through `reviewHead()`. Any
+ * other head is decided from its verdict, as is a conflicting one: a checks event alone never starts a `sync` (ADR 0011).
+ */
+function onChecksCompleted(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  const pr = state.pr;
+  if (pr?.open === true && pr.conflict !== "conflicting" && !runs.some((run) => run.command === "review" && run.headSha === pr.headSha)) {
+    return reviewHead(state, runs, config, pr);
+  }
+  return onVerdict(state, runs, config, { allowFix: false });
+}
+
+/** How long a review waits for a new head's checks to finish (#111, ADR 0015). */
+export const REVIEW_CHECKS_WAIT_MS = 20 * 60_000;
+
+/**
+ * Whether a head's review waits for its checks (#111, ADR 0015). Only `pending` ones are waited for. With no clock (every
+ * event but the sweep) they always are: a poll can see a push before the run that made it is recorded. The sweep brings
+ * `now`, and the wait ends `REVIEW_CHECKS_WAIT_MS` after the newest `build`, `fix` or `sync` run. Their records don't say
+ * which commit they pushed, so the run's head isn't compared. With no such record, or no time on it, nothing is waited for.
+ */
+function waitsForChecks(runs: readonly RunRecord[], pr: PrState, now: number | undefined): boolean {
+  if (pr.checks !== "pending") return false;
+  if (now === undefined) return true;
+  const pushed = runs.filter((run) => run.command === "build" || run.command === "fix" || run.command === "sync").at(-1);
+  const at = timeOf(pushed?.finishedAt) ?? timeOf(pushed?.startedAt);
+  return at !== undefined && now - at < REVIEW_CHECKS_WAIT_MS;
+}
+
 /** The step a PR's current head is owed: its review, or the hand-back when the reviews ran out. Shared with the sweep (#65). */
-function reviewHead(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision {
+function reviewHead(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState, now?: number): Decision {
   if (!pr.open) return ignore("the PR is closed");
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
@@ -1013,6 +1042,7 @@ function reviewHead(state: TicketState, runs: readonly RunRecord[], config: Deci
       ...handbackFields({ kind: "reviews-used", pr: pr.number, headSha: pr.headSha }),
     };
   }
+  if (waitsForChecks(runs, pr, now)) return ignore("the checks of the current head are still running, so its review waits for them");
   return { action: "review", reason: "the PR head changed", issue: state.issue, pr: pr.number, sha: pr.headSha };
 }
 
@@ -2133,7 +2163,7 @@ function sweepPr(event: Sweep, state: TicketState, runs: readonly RunRecord[], c
     return ignore(`the latest ${stuck.command} of this head didn't finish; it waits for a /retry or a new push`);
   }
   if (!runs.some((run) => run.command === "review" && run.headSha === pr.headSha && run.outcome === "done")) {
-    return reviewHead(state, runs, config, pr);
+    return reviewHead(state, runs, config, pr, event.now);
   }
   const next = unrecordedReview(state, runs, config) ?? onVerdict(state, runs, config, { allowFix: true });
   if (next.action !== "ignore") return next;
