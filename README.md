@@ -220,6 +220,33 @@ p50 and p90 use the **nearest-rank** method: the value at rank ⌈q·n⌉ of the
 
 **The output names real repos.** Never commit it, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002). It goes to stdout only; the tests use invented `acme/*` repos.
 
+## Status
+
+`pnpm stats` looks back; `pnpm status` shows the present: every open ticket and what it needs. It reads only `runs.json` and `active.json`: no GitHub calls, no token, no config, and it changes neither file.
+
+```bash
+pnpm status                         # open tickets, as text
+pnpm status --all                   # also those with no run in the last 30 days
+pnpm -s status --json               # the same tickets as JSON; -s keeps pnpm's banner out of a pipe
+```
+
+Tickets come in three groups, longest wait first. Each line has the repo (with its owner only when two listed repos share a name), the issue number, the state and how long ago it got there.
+
+| Group | State | Means |
+|---|---|---|
+| Waiting for you | `plan to approve` | A plan run finished and nothing has been built from it. |
+| | `question (<step>)` | The step stopped to ask you something, or the ticket is blocked. |
+| | `handed back: <kind>` | The launcher gave the ticket back to you. `merge-refused` is a merge GitHub refused. Older records have no kind. |
+| Running | `<step>` | The step is running now. |
+| Queued / idle | `<step> queued` | The step is waiting its turn. |
+| | `idle, <step> <outcome>` | Nothing is queued or running; this was the last step. |
+
+A merged ticket isn't listed. The last line says how old the newest information is.
+
+**It only knows what the launcher wrote down.** A PR you merged by hand, an issue you closed, a `/stop`, a removed label or checks that just finished aren't in these files, so such a ticket stays as it was until its last run is 30 days old. If the launcher crashed, a step can still say it is running until the launcher starts again; its age is the clue.
+
+**The output names real repos**, as `pnpm stats` does: never commit it or paste it into this repo (ADR 0002).
+
 ## Default-branch ruleset
 
 ADR 0010 relies on a ruleset on each project repo's default branch, because no token can push a branch without being able to merge. Create it under Settings → Rules → Rulesets (target: the default branch):
