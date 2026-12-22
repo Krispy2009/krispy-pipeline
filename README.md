@@ -241,6 +241,7 @@ Tickets come in three groups, longest wait first. Each line has the repo (with i
 | | `handed back: <kind>` | The launcher gave the ticket back to you. `merge-refused` is a merge GitHub refused. Older records have no kind. |
 | Running | `<step>` | The step is running now. |
 | Queued / idle | `<step> queued` | The step is waiting its turn. |
+| | `<step> failed, second try owed` | The step failed in a way that may pass, and the launcher still has to try it once more. |
 | | `idle, <step> <outcome>` | Nothing is queued or running; this was the last step. |
 
 A merged ticket isn't listed. The last line says how old the newest information is.

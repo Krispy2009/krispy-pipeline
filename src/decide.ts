@@ -667,6 +667,9 @@ function restartFix(
  * second `sync` for the same head and base branch, like `restartFix`, and keeps every other: the ticket isn't stopped, the
  * PR is open and still conflicts (read now, so a conflict someone has fixed meanwhile starts nothing), and an agent review
  * is left to check the result.
+ *
+ * `failedBaseSha` is for the launcher's second try only (#110): the base of the run that failed. With it, a conflict
+ * state GitHub hasn't worked out yet still runs, as in `checkResume`, because there is nobody to ask to try again.
  */
 function restartSync(
   base: RestartBase,
@@ -675,19 +678,21 @@ function restartSync(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
+  failedBaseSha?: string,
 ): Decision {
   const halted = haltReason(state, runs, config);
   if (halted !== undefined) return ignore(halted);
   const pr = state.pr;
   if (pr === undefined || !pr.open) return say("there is no open PR to fix a conflict on");
   if (pr.conflict === "none") return say("the PR doesn't conflict with its base branch any more, so there is nothing to fix");
-  if (pr.conflict === "unknown" || pr.baseSha === undefined) {
+  const baseSha = pr.baseSha ?? failedBaseSha;
+  if ((pr.conflict === "unknown" && failedBaseSha === undefined) || baseSha === undefined) {
     return say("GitHub hasn't said yet whether the PR conflicts with its base branch, so try again in a few minutes");
   }
   const rounds = trustedVerdicts(pr, runs, config).length;
   const max = config.limits.maxPrRounds;
   if (rounds >= max) return say(`${rounds} agent reviews are used (limit ${max}), so this PR stays with you`);
-  return { action: "sync", reason: `${by} restarts the conflict fix`, pr: pr.number, sha: pr.headSha, baseSha: pr.baseSha, ...base };
+  return { action: "sync", reason: `${by} restarts the conflict fix`, pr: pr.number, sha: pr.headSha, baseSha, ...base };
 }
 
 // ---- Resuming a claim after an interruption (#64) ----
@@ -1326,9 +1331,17 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
  * What a failed run is owed from the launcher itself:
  * - `retry`: the step again, as `decision` says;
  * - `stopped`: it would be, but a person stopped the ticket (or it is closed, or lost its label), so nothing is started;
+ * - `superseded`: the ticket has moved on (a later step ran, or the PR head moved), so nothing is started;
  * - `no`: a person is told, as for any failed run.
+ *
+ * Right after the failure, `superseded` is told like `no`. After the wait it is dropped without a word, because a comment
+ * about the old step would only mislead.
  */
-export type AutoRetry = { action: "retry"; decision: Decision } | { action: "stopped"; reason: string } | { action: "no"; reason: string };
+export type AutoRetry =
+  | { action: "retry"; decision: Decision }
+  | { action: "stopped"; reason: string }
+  | { action: "superseded"; reason: string }
+  | { action: "no"; reason: string };
 
 /**
  * Whether the recorded run `run` gets one more try by itself. The code must be one that may pass, `run` must be the
@@ -1343,7 +1356,7 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
   const runs = history.filter((other) => other.repo === run.repo && other.issue === state.issue);
   const latest = runs.filter((other) => RESTARTABLE.has(other.command)).at(-1);
   if (latest === undefined || run.issue !== state.issue || runFinishedId(latest) !== runFinishedId(run)) {
-    return no("a later step has run on the ticket");
+    return { action: "superseded", reason: "a later step has run on the ticket" };
   }
   if (sameStep(run, runs).some((other) => other.autoRetry === true)) return no("this step had its second try");
   if (!state.open) return { action: "stopped", reason: "the issue is closed" };
@@ -1354,6 +1367,9 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
       return no("the run posted its plan");
     }
   }
+
+  const onHead = run.command === "review" || run.command === "fix" || run.command === "sync";
+  if (onHead && state.pr !== undefined && state.pr.headSha !== run.headSha) return { action: "superseded", reason: "the PR head moved" };
 
   const answers = run.command === "review" ? [] : answerIds(run, undefined, state, runs, config);
   const base: RestartBase = { issue: state.issue, ...(answers.length === 0 ? {} : { answerCommentIds: answers }) };
@@ -1374,7 +1390,7 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
       decision = restartFix(base, by, say, run, state, runs, config);
       break;
     case "sync":
-      decision = restartSync(base, by, say, state, runs, config);
+      decision = restartSync(base, by, say, state, runs, config, run.baseSha);
       break;
     default:
       return no("this run doesn't lead to a next step");
@@ -1382,7 +1398,6 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
   if (decision.action === "ignore") return { action: "stopped", reason: decision.reason };
   if (decision.action !== run.command) return no(decision.reason);
   if (run.command === "build" && decision.planId !== run.planId) return no("the plan changed");
-  if (run.command !== "pickup" && run.command !== "build" && decision.sha !== run.headSha) return no("the PR head moved");
   // A plan the sweep started for closed blockers (#107) stays one, so the same blocked run never gets two automatic plans.
   return { action: "retry", decision: run.command === "pickup" && run.unblocked === true ? { ...decision, unblocked: true } : decision };
 }

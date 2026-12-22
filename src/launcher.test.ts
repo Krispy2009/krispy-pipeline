@@ -3918,6 +3918,46 @@ describe("interrupted work (#64)", () => {
       },
     );
 
+    it("a push during the wait starts no second try and says nothing about the old step", async () => {
+      const r = await timed();
+      const onHead = (headSha: string): TicketState => ticket({ pr: prState({ headSha }) });
+      r.tracker.states.set(7, onHead(SHA_A));
+      inTurn(r, "review", failed(), { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 });
+      await start(r, headEvent(30, SHA_A));
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "review", headSha: SHA_A })]);
+      const moved = "b".repeat(40);
+      r.tracker.states.set(7, onHead(moved));
+      await start(r, headEvent(30, moved));
+      await pass(r, 60);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.ledger.runs.filter((run) => run.command === "review").map((run) => [run.headSha, run.autoRetry])).toEqual([
+        [SHA_A, undefined],
+        [moved, undefined],
+      ]);
+      expect(r.tracker.comments.map((c) => c.body).join()).not.toContain("/retry");
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it.each(["at the failure", "during the wait"])("a sync still gets its second try when the conflict state is unknown %s", async (when) => {
+      const r = await timed();
+      const BASE = "c".repeat(40);
+      const unknown = ticket({ pr: prState({ conflict: "unknown" }) });
+      r.tracker.states.set(7, ticket({ pr: prState({ conflict: "conflicting", baseSha: BASE }) }));
+      let calls = 0;
+      r.runner.replies.set("sync", async () => {
+        if (++calls === 1 && when === "at the failure") r.tracker.states.set(7, unknown);
+        return failed();
+      });
+      await start(r, headEvent());
+      r.tracker.states.set(7, unknown);
+      await pass(r, 2);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["sync", "sync"]);
+      expect(r.ledger.runs.filter((run) => run.command === "sync").map((run) => [run.baseSha, run.autoRetry])).toEqual([
+        [BASE, undefined],
+        [BASE, true],
+      ]);
+    });
+
     it("a restart during the wait gives one second try, at once, and a further restart none", async () => {
       const r = await timed();
       inTurn(r, "pickup", failed());

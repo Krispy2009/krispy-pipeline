@@ -3335,9 +3335,22 @@ describe("the second try after a failure that may pass (#110)", () => {
   });
 
   it("starts nothing for a head that moved, or a run that isn't the ticket's latest step", () => {
-    expect(check("review", {}, withPr([], { headSha: SHA_B })).action).toBe("no");
+    for (const command of ["review", "fix", "sync"] as const) {
+      expect(check(command, {}, withPr([], { headSha: SHA_B })).action).toBe("superseded");
+    }
     const failed = failure("pickup");
-    expect(checkAutoRetry(failed, ticket(), [failed, run("pickup", { finishedAt: LATER })], config).action).toBe("no");
+    expect(checkAutoRetry(failed, ticket(), [failed, run("pickup", { finishedAt: LATER })], config).action).toBe("superseded");
+  });
+
+  it("still tells a person about a second failure on a head that has moved since", () => {
+    expect(check("review", { autoRetry: true }, withPr([], { headSha: SHA_B })).action).toBe("no");
+  });
+
+  it("tries a sync again while GitHub hasn't worked out the conflict, with the failed run's base", () => {
+    const state = withPr([], { conflict: "unknown", baseSha: undefined });
+    expect(check("sync", {}, state)).toMatchObject({ action: "retry", decision: { action: "sync", sha: SHA_A, baseSha: SHA_C } });
+    expect(check("sync", { baseSha: undefined }, state).action).toBe("no");
+    expect(check("sync", {}, withPr([], { conflict: "none" })).action).toBe("no");
   });
 
   it("starts nothing once the plan rounds or the agent reviews are used up", () => {

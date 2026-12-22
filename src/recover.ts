@@ -16,7 +16,8 @@ import type { Tracker } from "./tracker.js";
  *
  * 1. the ledger already holds the run's record (the launcher died between its two writes): the claim is dropped, unless
  *    the record is a failure that may pass (#110). Such a claim is the second try still owed: it is queued, dropped
- *    without a word on a stopped ticket, or dropped with the usual hand-back;
+ *    without a word on a stopped ticket or one that has moved on (a later step, a new PR head), or dropped with the usual
+ *    hand-back;
  * 2. a step that had started: the Claude process it left, if any, is stopped first, and a `cancelled` record is written;
  * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped;
  * 4. a person is told, once, when the step was cut off a second time, when its Claude process couldn't be settled, or when
