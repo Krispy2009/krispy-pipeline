@@ -1,4 +1,4 @@
-# 0016 — Three GitHub Apps: a builder, a reviewer and the launcher
+# 0017 — Three GitHub Apps: a builder, a reviewer and the launcher
 
 **Status:** Proposed, 2026-12-22 (#125). Nothing here is built. Once accepted it would amend [0003](0003-trust-by-identity.md) (a third bot identity; plans and threads are also told by author), [0008](0008-pluggable-sources-and-runners.md) rules 3 and 4 (three keys in the keyring, a short-lived token in a run's environment, and a merge limit GitHub enforces), [0010](0010-launcher-merges.md) (a second ruleset, with a bypass list) and [0012](0012-phone-app-previews.md) (the launcher bot writes the screenshots). `byo-token` mode stays, unchanged, for repos where Apps can't be installed.
 
