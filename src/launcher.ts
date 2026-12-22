@@ -994,6 +994,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const issue = decision.issue ?? state.issue;
     const startedAt = iso();
     const id = await tracker.comment(repo, decision.pr ?? issue, `💬 ${decision.reason}.`);
+    notify("not-started", repo, issue, decision.pr);
     await recordPosted({
       repo,
       issue,
@@ -1037,6 +1038,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
     const startedAt = iso();
     const id = await tracker.comment(repo, issue, again.reason);
+    notify("not-started", repo, issue);
     await recordPosted({
       repo,
       issue,
