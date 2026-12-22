@@ -1,6 +1,6 @@
 import { RUNNER_COMMANDS } from "./runner.js";
 import type { UnknownRun } from "./ledger.js";
-import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from "./state.js";
+import { FAILURE_CODES, HANDBACK_KINDS, type FailureCode, type HandbackKind, type RunOutcome, type RunRecord } from "./state.js";
 
 /**
  * Metrics over the run ledger (#39). Pure functions of `RunRecord[]` and a time window: no I/O, no clock, no GitHub.
@@ -14,7 +14,12 @@ import { FAILURE_CODES, type FailureCode, type RunOutcome, type RunRecord } from
  *   (`handback`, `merge`, and a legacy `ready`) are not Claude runs: they cost nothing and take no time worth counting.
  * - A **human-touch run** is one that put the ticket in a person's hands: a `question` outcome, any `handback`, or a
  *   `merge` that failed (a refused merge hands the PR back, ADR 0010). A `merge` recorded `cancelled` is a quiet retry of a
- *   refusal that passes by itself (#114): nobody was told, so it is not a touch.
+ *   refusal that passes by itself (#114): nobody was told, so it is not a touch. `humanTouchCauses` counts those runs by
+ *   why (#123), from recorded fields only: no text is ever read.
+ * - A run's **cost** is corrected for a resumed session (#123). Claude Code reports a resumed session's running total, so
+ *   a `build` is charged its reported cost less that of the latest earlier run on the ticket with the same `sessionId` and
+ *   a known cost (its `pickup`, or an earlier `build`), never below zero. With no such run it is charged as reported. The
+ *   `raw` fields are what was reported.
  *
  * - A ticket is **merged in the window** when it has a `merge` run that went through (`done`) and started in the window
  *   (#40). Only merges the launcher made are in the ledger; a PR merged by hand is invisible here. Everything about a
@@ -49,6 +54,16 @@ export interface Metrics {
   /** Tickets with a human-touch run ÷ tickets. */
   humanTouch: { touched: number; tickets: number; rate: number | null };
   /**
+   * The human-touch runs by cause (#123), counting runs, not tickets. `questions` is per command string; `handbacks` is per
+   * recorded kind, in the order of the list, with older records under `kind-not-recorded`. Only causes that occur are
+   * listed. The reasons runs failed are in `failures`.
+   */
+  humanTouchCauses: {
+    questions: Record<string, number>;
+    handbacks: Partial<Record<HandbackKind | typeof KIND_NOT_RECORDED, number>>;
+    refusedMerges: number;
+  };
+  /**
    * From a human-touch run's end to the start of the next run on the same ticket. It includes time queued behind other
    * tickets' runs. `open` counts touches that have no next run yet or no end time; they are not in the percentiles.
    */
@@ -64,13 +79,17 @@ export interface Metrics {
    */
   failures: { byCode: Partial<Record<FailureCode, number>>; unrecorded: number };
   cost: {
-    /** Over runs that reported a cost. */
+    /** Over runs that reported a cost, corrected for resumed sessions (#123). */
     totalUsd: number;
+    /** The same runs as reported. */
+    rawTotalUsd: number;
+    /** Builds charged less than they reported. */
+    correctedRuns: number;
     meanUsd: number | null;
     knownRuns: number;
     /** Claude runs with no cost on record: unknown, never counted as free. */
     unknownCostRuns: number;
-    perTicket: { ticket: string; usd: number }[];
+    perTicket: { ticket: string; usd: number; rawUsd: number }[];
   };
   /** Tickets whose merge went through in the window (#40), judged over each ticket's history up to that merge. */
   merged: {
@@ -79,14 +98,20 @@ export interface Metrics {
     /** Hours from a ticket's earliest `pickup` (any outcome) or `build` before the merge, to the merge. */
     leadTime: { fromPickup: LeadTime; fromBuild: LeadTime };
     /**
-     * What the merged tickets' runs cost, up to each merge. It keeps #39's double count of a resumed session, so it is
-     * for trends. `ticketsWithCost` is the merged tickets with at least one run that reported a cost.
+     * What the merged tickets' runs cost, up to each merge, corrected for resumed sessions; `rawTotalUsd` is as reported.
+     * `ticketsWithCost` is the merged tickets with at least one run that reported a cost.
      */
-    cost: { totalUsd: number; meanPerTicketUsd: number | null; ticketsWithCost: number; unknownCostRuns: number };
+    cost: { totalUsd: number; rawTotalUsd: number; meanPerTicketUsd: number | null; ticketsWithCost: number; unknownCostRuns: number };
     /** As `firstPassYield`, over merged tickets. One with no `review` run is `unreviewed`, left out of the rate. */
     firstPassYield: { reviewed: number; clean: number; unreviewed: number; rate: number | null };
   };
 }
+
+/** The `handbacks` key for a hand-back recorded before kinds were (#122). */
+export const KIND_NOT_RECORDED = "kind-not-recorded";
+
+/** The corrected cost of each build that resumed a session with a known cost so far; other runs aren't in it. */
+type CorrectedCosts = ReadonlyMap<RunRecord, number>;
 
 /** `missing` merged tickets have no such run on record and are left out of `n` and the percentiles. */
 export interface LeadTime {
@@ -148,6 +173,26 @@ function groupBy<T>(items: readonly T[], key: (item: T) => string): Map<string, 
 const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : part / whole);
 const sum = (values: readonly number[]): number => values.reduce((a, b) => a + b, 0);
 
+/** `ledger` is everything, because the run a `build` resumed may be from before the window. */
+function correctedCosts(ledger: readonly RunRecord[]): CorrectedCosts {
+  const corrected = new Map<RunRecord, number>();
+  for (const runs of groupBy(ledger, ticketOf).values()) {
+    for (const build of runs) {
+      const start = startOf(build);
+      if (build.command !== "build" || build.sessionId === undefined || build.costUsd === undefined || start === undefined) continue;
+      const earlier = runs
+        .filter((run) => run.sessionId === build.sessionId && run.costUsd !== undefined && (startOf(run) ?? start) < start)
+        // Latest first; of two that started together, the larger running total is the later one.
+        .sort((a, b) => (startOf(b) ?? 0) - (startOf(a) ?? 0) || (b.costUsd ?? 0) - (a.costUsd ?? 0))[0];
+      if (earlier !== undefined) corrected.set(build, Math.max(0, build.costUsd - (earlier.costUsd ?? 0)));
+    }
+  }
+  return corrected;
+}
+
+/** What a run is charged; 0 for a run with no cost, which callers count as unknown. */
+const chargedUsd = (run: RunRecord, corrected: CorrectedCosts): number => corrected.get(run) ?? run.costUsd ?? 0;
+
 /** Every metric, overall and per repo, for the runs of `ledger` that started inside `window`. */
 export function computeStats(fullLedger: readonly RunRecord[], window: Window, unknownRuns: readonly UnknownRun[] = []): Stats {
   // A `remind` (#57) is a note about a plan the launcher didn't post, not part of the pipeline's work on a ticket: a
@@ -165,22 +210,28 @@ export function computeStats(fullLedger: readonly RunRecord[], window: Window, u
     const at = run.startedAt === undefined ? undefined : Date.parse(run.startedAt);
     return at !== undefined && at >= from && at <= to;
   });
+  const corrected = correctedCosts(ledger);
   const perRepo: Record<string, Metrics> = {};
   const knownByRepo = groupBy(inWindow, (run) => run.repo);
   const unknownByRepo = groupBy(unknownInWindow, (run) => run.repo);
   const repos = [...new Set([...knownByRepo.keys(), ...unknownByRepo.keys()])].sort((a, b) => a.localeCompare(b));
-  for (const repo of repos) perRepo[repo] = metricsFor(knownByRepo.get(repo) ?? [], ledger, unknownByRepo.get(repo) ?? []);
+  for (const repo of repos) perRepo[repo] = metricsFor(knownByRepo.get(repo) ?? [], ledger, unknownByRepo.get(repo) ?? [], corrected);
   return {
     window: { from: window.from.toISOString(), to: window.to.toISOString() },
     undated: ledger.filter((run) => run.startedAt === undefined).length,
     unknownRecords: unknownRuns.length,
-    overall: metricsFor(inWindow, ledger, unknownInWindow),
+    overall: metricsFor(inWindow, ledger, unknownInWindow, corrected),
     perRepo,
   };
 }
 
 /** `runs` are in the window; `ledger` is everything, which the human-wait lookup needs to find the run after a touch. */
-function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[], unknownRuns: readonly UnknownRun[]): Metrics {
+function metricsFor(
+  runs: readonly RunRecord[],
+  ledger: readonly RunRecord[],
+  unknownRuns: readonly UnknownRun[],
+  corrected: CorrectedCosts,
+): Metrics {
   const byTicket = groupBy(runs, ticketOf);
   return {
     tickets: byTicket.size,
@@ -188,11 +239,12 @@ function metricsFor(runs: readonly RunRecord[], ledger: readonly RunRecord[], un
     firstPassYield: firstPassYield(byTicket),
     loopTax: loopTax(byTicket),
     humanTouch: humanTouch(byTicket),
+    humanTouchCauses: humanTouchCauses(runs),
     humanWait: humanWait(runs, ledger),
     outcomes: outcomes(runs, unknownRuns),
     failures: failures(runs),
-    cost: cost(runs),
-    merged: merged(runs, ledger),
+    cost: cost(runs, corrected),
+    merged: merged(runs, ledger, corrected),
   };
 }
 
@@ -265,6 +317,22 @@ function humanTouch(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Metric
   return { touched, tickets: byTicket.size, rate: ratio(touched, byTicket.size) };
 }
 
+function humanTouchCauses(runs: readonly RunRecord[]): Metrics["humanTouchCauses"] {
+  const touches = runs.filter(isHumanTouch);
+  const questions: Record<string, number> = {};
+  for (const run of touches.filter((t) => t.outcome === "question").sort((a, b) => a.command.localeCompare(b.command))) {
+    questions[run.command] = (questions[run.command] ?? 0) + 1;
+  }
+  const kinds = touches.filter((t) => t.command === "handback").map((t) => t.handback?.kind ?? KIND_NOT_RECORDED);
+  const handbacks: Metrics["humanTouchCauses"]["handbacks"] = {};
+  for (const kind of [...HANDBACK_KINDS, KIND_NOT_RECORDED] as const) {
+    const count = kinds.filter((k) => k === kind).length;
+    if (count > 0) handbacks[kind] = count;
+  }
+  const refusedMerges = touches.filter((t) => t.command === "merge" && t.outcome === "failed").length;
+  return { questions, handbacks, refusedMerges };
+}
+
 function humanWait(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metrics["humanWait"] {
   const byTicket = groupBy(ledger, ticketOf);
   const waits: number[] = [];
@@ -305,17 +373,22 @@ function failures(runs: readonly RunRecord[]): Metrics["failures"] {
   return { byCode, unrecorded: failed.filter((run) => run.failureCode === undefined).length };
 }
 
-function cost(runs: readonly RunRecord[]): Metrics["cost"] {
+function cost(runs: readonly RunRecord[], corrected: CorrectedCosts): Metrics["cost"] {
   const known = runs.filter((run) => run.costUsd !== undefined);
-  const perTicket = new Map<string, number>();
-  for (const run of known) perTicket.set(ticketOf(run), (perTicket.get(ticketOf(run)) ?? 0) + (run.costUsd ?? 0));
-  const totalUsd = sum(known.map((run) => run.costUsd ?? 0));
+  const totalUsd = sum(known.map((run) => chargedUsd(run, corrected)));
+  const perTicket = [...groupBy(known, ticketOf)].map(([ticket, ticketRuns]) => ({
+    ticket,
+    usd: sum(ticketRuns.map((run) => chargedUsd(run, corrected))),
+    rawUsd: sum(ticketRuns.map((run) => run.costUsd ?? 0)),
+  }));
   return {
     totalUsd,
+    rawTotalUsd: sum(known.map((run) => run.costUsd ?? 0)),
+    correctedRuns: known.filter((run) => chargedUsd(run, corrected) < (run.costUsd ?? 0)).length,
     meanUsd: known.length === 0 ? null : totalUsd / known.length,
     knownRuns: known.length,
     unknownCostRuns: runs.filter((run) => isClaudeRun(run) && run.costUsd === undefined).length,
-    perTicket: [...perTicket].map(([ticket, usd]) => ({ ticket, usd })).sort((a, b) => b.usd - a.usd || a.ticket.localeCompare(b.ticket)),
+    perTicket: perTicket.sort((a, b) => b.usd - a.usd || a.ticket.localeCompare(b.ticket)),
   };
 }
 
@@ -326,7 +399,7 @@ function cost(runs: readonly RunRecord[]): Metrics["cost"] {
  * Runs from before an earlier merge that went through (the issue was reopened) belong to that earlier cycle and don't
  * count either.
  */
-function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metrics["merged"] {
+function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[], corrected: CorrectedCosts): Metrics["merged"] {
   const mergedAt = new Map<string, number>();
   for (const run of runs) {
     const at = startOf(run);
@@ -340,6 +413,7 @@ function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metri
   const fromPickup: number[] = [];
   const fromBuild: number[] = [];
   let costUsd = 0;
+  let rawCostUsd = 0;
   let ticketsWithCost = 0;
   let unknownCostRuns = 0;
   let reviewed = 0;
@@ -369,7 +443,8 @@ function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metri
 
     const known = upToMerge.filter((run) => run.costUsd !== undefined);
     if (known.length > 0) ticketsWithCost++;
-    costUsd += sum(known.map((run) => run.costUsd ?? 0));
+    costUsd += sum(known.map((run) => chargedUsd(run, corrected)));
+    rawCostUsd += sum(known.map((run) => run.costUsd ?? 0));
     unknownCostRuns += upToMerge.filter((run) => isClaudeRun(run) && run.costUsd === undefined).length;
 
     const result = cleanAfterFirstReview(upToMerge);
@@ -389,7 +464,7 @@ function merged(runs: readonly RunRecord[], ledger: readonly RunRecord[]): Metri
   return {
     tickets: mergedAt.size,
     leadTime: { fromPickup: leadTime(fromPickup), fromBuild: leadTime(fromBuild) },
-    cost: { totalUsd: costUsd, meanPerTicketUsd: ticketsWithCost === 0 ? null : costUsd / ticketsWithCost, ticketsWithCost, unknownCostRuns },
+    cost: { totalUsd: costUsd, rawTotalUsd: rawCostUsd, meanPerTicketUsd: ticketsWithCost === 0 ? null : costUsd / ticketsWithCost, ticketsWithCost, unknownCostRuns },
     firstPassYield: { reviewed, clean, unreviewed, rate: ratio(clean, reviewed) },
   };
 }

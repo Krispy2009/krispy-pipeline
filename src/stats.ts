@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { createLedger, LedgerError, ledgerPath, type UnknownRun } from "./ledger.js";
-import { computeStats, type LeadTime, type Metrics, type Stats } from "./metrics.js";
+import { computeStats, KIND_NOT_RECORDED, type LeadTime, type Metrics, type Stats } from "./metrics.js";
 import type { RunRecord } from "./state.js";
 
 /**
@@ -105,7 +105,7 @@ export function render(stats: Stats): string {
     "Notes: p50 and p90 are nearest-rank. A human wait runs from the run that handed a ticket to a person to the start of the",
     "next run on it, so it includes time queued behind other tickets' runs. Cost is what Claude Code reported; a run that",
     "reported none is counted as unknown, not free. A build resumes its plan's session, and Claude Code reports a resumed",
-    "session's running total, so a build's cost includes the pickup before it and the totals above count that pickup twice.",
+    "session's running total, so the cost of the earlier run in that session is taken off the build when it is known.",
     "Merged numbers count only merges the launcher made; a PR merged by hand isn't in the ledger. A merged ticket's lead time",
     "and cost run from its earliest pickup or build on record, even one from before --since.",
   );
@@ -124,6 +124,18 @@ function failureLine(m: Metrics): string {
   return parts.length === 0 ? "none" : parts.join(", ");
 }
 
+/** `name count` pairs, or `none`. */
+function countsLine(counts: Readonly<Record<string, number>>): string {
+  const parts = Object.entries(counts).map(([name, count]) => `${name === KIND_NOT_RECORDED ? "kind not recorded" : name} ${count}`);
+  return parts.length === 0 ? "none" : parts.join(", ");
+}
+
+/** What the cost line adds when builds were charged less than they reported. */
+function correctionNote(cost: Metrics["cost"]): string {
+  if (cost.correctedRuns === 0) return "";
+  return `; ${plural(cost.correctedRuns, "build")} less an earlier run in the same session (raw ${usd(cost.rawTotalUsd)})`;
+}
+
 function block(title: string, m: Metrics): string[] {
   const pad = (label: string): string => `  ${label.padEnd(24)}`;
   const rounds = Object.entries(m.reviewRounds.distribution)
@@ -140,9 +152,13 @@ function block(title: string, m: Metrics): string[] {
     `${pad("loop tax")}${percent(m.loopTax.rate)} (${hours(m.loopTax.loopHours)} of ${hours(m.loopTax.totalHours)} in review, fix and sync runs)`,
     ...worst.map((t) => `${pad("")}  ${t.ticket}: ${percent(t.rate)} of ${hours(t.totalHours)}`),
     `${pad("human touch rate")}${percent(m.humanTouch.rate)} (${m.humanTouch.touched} of ${plural(m.humanTouch.tickets, "ticket")} needed a person)`,
+    `${pad("human touches by cause")}`,
+    `${pad("")}  ${"questions".padEnd(16)}${countsLine(m.humanTouchCauses.questions)}`,
+    `${pad("")}  ${"hand-backs".padEnd(16)}${countsLine(m.humanTouchCauses.handbacks)}`,
+    `${pad("")}  ${"failures".padEnd(16)}${failureLine(m)}`,
+    `${pad("")}  ${"refused merges".padEnd(16)}${m.humanTouchCauses.refusedMerges}`,
     `${pad("human wait")}p50 ${hours(m.humanWait.p50Hours)}, p90 ${hours(m.humanWait.p90Hours)}, total ${hours(m.humanWait.totalHours)} over ${plural(m.humanWait.n, "wait")}, ${m.humanWait.open} open`,
-    `${pad("failures")}${failureLine(m)}`,
-    `${pad("cost")}${usd(m.cost.totalUsd)} over ${plural(m.cost.knownRuns, "run")} (mean ${usd(m.cost.meanUsd)}); ${plural(m.cost.unknownCostRuns, "run")} with unknown cost`,
+    `${pad("cost")}${usd(m.cost.totalUsd)} over ${plural(m.cost.knownRuns, "run")} (mean ${usd(m.cost.meanUsd)}); ${plural(m.cost.unknownCostRuns, "run")} with unknown cost${correctionNote(m.cost)}`,
     ...dear.map((t) => `${pad("")}  ${t.ticket}: ${usd(t.usd)}`),
     `${pad("merged tickets")}${m.merged.tickets}`,
     leadTimeLine(pad("lead time (pickup)"), m.merged.leadTime.fromPickup, "pickup"),

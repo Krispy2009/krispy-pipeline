@@ -119,6 +119,7 @@ describe("runStats", () => {
         "first-pass yield",
         "loop tax",
         "human touch rate",
+        "human touches by cause",
         "human wait",
         "failures",
         "cost",
@@ -135,7 +136,7 @@ describe("runStats", () => {
     expect(text).toContain("merges the launcher made");
     expect(text).toContain("nearest-rank");
     expect(text).toContain("queued behind other tickets");
-    expect(text).toContain("count that pickup twice");
+    expect(text).toContain("is taken off the build when it is known");
     // The run from 90 days ago is outside the default window, so its $50 isn't in the cost.
     expect(text).not.toContain("$50");
   });
@@ -174,6 +175,34 @@ describe("runStats", () => {
     const { out, io } = capture();
     expect(await runStats([], env, NOW, io)).toBe(0);
     expect(out.join("")).toMatch(/failures\s+none\n/);
+  });
+
+  it("lists human touches by cause and the corrected cost, in text and --json (#123)", async () => {
+    await writeLedger([
+      run("pickup", 7, 3, 10, { outcome: "question" }),
+      run("pickup", 7, 2.9, 10, { sessionId: "s1", costUsd: 1 }),
+      run("build", 7, 2.8, 10, { sessionId: "s1", costUsd: 3 }),
+      run("handback", 8, 2, 1, { handback: { kind: "failed-run" } }),
+      run("handback", 9, 2, 1),
+      run("merge", 10, 2, 1, { outcome: "failed" }),
+    ]);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    const report = text.out.join("");
+    expect(report).toMatch(/questions\s+pickup 1\n/);
+    expect(report).toMatch(/hand-backs\s+failed-run 1, kind not recorded 1\n/);
+    expect(report).toMatch(/refused merges\s+1\n/);
+    expect(report).toContain("$3.00 over 2 runs");
+    expect(report).toContain("1 build less an earlier run in the same session (raw $4.00)");
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    expect(stats.overall.humanTouchCauses).toEqual({
+      questions: { pickup: 1 },
+      handbacks: { "failed-run": 1, "kind-not-recorded": 1 },
+      refusedMerges: 1,
+    });
+    expect(stats.overall.cost).toMatchObject({ totalUsd: 3, rawTotalUsd: 4, correctedRuns: 1 });
   });
 
   it("--json has the same numbers as the text", async () => {
