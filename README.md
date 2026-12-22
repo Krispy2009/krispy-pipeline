@@ -215,7 +215,7 @@ loginctl enable-linger "$USER"                              # keep it running wh
 
   **Limits.** The Expo CLI commands and the JSON they print are written from memory of the CLI, not from its documentation, so try the preview against a throwaway Expo project before relying on it. Screens behind a login show the login page. Screenshots are visible to anyone who can see the repo, and stay on `krispy-previews` until you delete the branch. The project's `setup`, web export, fingerprint and bundle commands run as the launcher's user and without any token, as `setup` does; the PR's code is in them, so this is not a sandbox. `pnpm stats` leaves `preview` records out.
 - **Stopping a ticket.** Comment `/stop` on the issue, or remove the trigger label. No further step starts on it: no build from an `/approve` or a 👍, no new plan from `/changes`, and no review, fix or merge. A run already in flight finishes. Only a `/stop` from an allowlisted ID counts, and only one posted after the latest plan (for `/approve` and `/changes`) or after the `/approve` the build ran on (for the PR steps; for a build a 👍 started, after the plan it was given on). To restart a stopped ticket that has no open PR, add the trigger label again: that starts a new plan, and the old `/stop` sits before it. A stopped ticket with an open PR is yours to finish. Undoing a merge is a normal revert PR.
-- **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist.
+- **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist. `install.sh` and `update.sh` are for the Linux service, so where the upgrade notes above say to run `update.sh`, use `git pull`, `./scripts/install-commands.sh`, and restart the launcher.
 
 ## Metrics
 
