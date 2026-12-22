@@ -21,3 +21,4 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 | [0013](0013-fix-failing-checks.md) | An approved head whose checks fail gets one `fix` run | Accepted, amended 2026-12-22 by 0014 |
 | [0014](0014-one-automatic-retry.md) | A step that fails in a way that may pass is tried once more by itself | Accepted, amended 2026-12-22 (#124: a crashed run's edits are kept) |
 | [0015](0015-review-waits-for-checks.md) | A new head is reviewed once its checks have finished | Accepted, amends 0009 |
+| [0016](0016-launcher-runs-from-its-own-copy.md) | The launcher runs from its own copy of the repo | Accepted |

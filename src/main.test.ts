@@ -95,6 +95,26 @@ describe("main", () => {
     expect(h.parts.source.stopped).toBe(true);
   });
 
+  it("the started line carries the commit it was built from (#129)", async () => {
+    const commit = "b".repeat(40);
+    const h = harness({ version: { commit, dirty: false } });
+    const launcher = await main(h.deps);
+    const started = h.logs.find((line) => line.includes("launcher started"));
+    expect(started).toContain(`"commit":"${commit}"`);
+    expect(started).not.toContain("dirty");
+    await launcher.stop();
+  });
+
+  it("the started line marks a build with uncommitted changes, and says unknown without a version file (#129)", async () => {
+    const dirty = harness({ version: { commit: "c".repeat(40), dirty: true } });
+    await (await main(dirty.deps)).stop();
+    expect(dirty.logs.find((line) => line.includes("launcher started"))).toContain('"dirty":true');
+    // Tests run from `src/`, where no build has written a `version.json`.
+    const unbuilt = harness();
+    await (await main(unbuilt.deps)).stop();
+    expect(unbuilt.logs.find((line) => line.includes("launcher started"))).toContain('"commit":"unknown"');
+  });
+
   it("SIGTERM stops sources, records the cancelled run, exits 0", async () => {
     const ledgerFile = join(dir, "state", "krispy-pipeline", "runs.json");
     const h = harness();
