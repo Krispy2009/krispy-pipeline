@@ -24,6 +24,7 @@ import { stopLeftover } from "./process.js";
 import { copyOlder, discardWork, pruneSavedWork, restoreWork, saveWork, snapshotSetup, type SavedKey, type SetupSnapshot } from "./saved.js";
 import { runSetup, type SetupResult } from "./setup.js";
 import { StreamReader, usageLimitHit, type StreamSummary } from "./stream.js";
+import { matchingBashRule } from "./tool-rules.js";
 import {
   BranchInTheWayError,
   createWorktree,
@@ -515,9 +516,15 @@ export class LocalRunner implements Runner {
     });
 
     // Each call the run was refused (#104), once, for whoever has to add the rule. The command is the run's own text: it goes
-    // through `log`, which removes the token, and nowhere else.
+    // through `log`, which removes the token, and nowhere else. A command this step is always denied says so (#145), since
+    // an allow rule can't help it. The note goes before the command, so the run's text can't pass for it.
     for (const refusal of exit.summary.refusals) {
-      log(`${request.command} #${request.ticket} was refused ${refusal.tool}${refusal.command === undefined ? "" : `: ${refusal.command}`}`);
+      const denied =
+        refusal.tool === "Bash" && refusal.command !== undefined
+          ? matchingBashRule(deniedToolsFor(request.command), refusal.command.trim())
+          : undefined;
+      const note = denied === undefined ? "" : ` (always denied by ${denied}; an allow rule can't change that)`;
+      log(`${request.command} #${request.ticket} was refused ${refusal.tool}${note}${refusal.command === undefined ? "" : `: ${refusal.command}`}`);
     }
 
     let outcome: RunResult["outcome"];

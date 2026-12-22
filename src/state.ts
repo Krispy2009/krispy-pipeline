@@ -162,7 +162,8 @@ export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled
  * - `usage-limit`: Claude Code hit its usage limit;
  * - `crashed`: Claude Code stopped with an error or without a final result;
  * - `no-result`: a `pickup` or `build` ended cleanly, but without the marker that says what it produced;
- * - `tool-refused` (#104): the run was refused a command or tool its project doesn't allow, and didn't end `done`.
+ * - `tool-refused` (#104): the run was refused a command or tool, because its project doesn't allow it or the launcher
+ *   always denies it (#145), and didn't end `done`.
  */
 export const FAILURE_CODES = [
   "branch-in-the-way",

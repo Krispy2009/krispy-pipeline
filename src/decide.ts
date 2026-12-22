@@ -1236,11 +1236,12 @@ function explainFailure(code: FailureCode, step: string, command: RunCommand, re
       // The refused command is the run's own text, so it is in the log only (#104). Nothing from the run comes in here.
       return {
         head: `The ${step} stopped: a command it needed isn't allowed`,
-        why: "the run was refused a command that this project's `allowedTools` doesn't allow, so it couldn't go on. A comment can't change that, so there is nothing to answer.",
+        // Two causes, one code (#145): which it was is only in the log, so the words cover both.
+        why: "the run was refused a command, so it couldn't go on. Either the project's `allowedTools` has no rule for it, or it is one the launcher always denies. A comment can't change that, so there is nothing to answer.",
         todo: [
-          "Find the refused command in the launcher's log",
-          "If it should be allowed, add a rule for it to the project's `allowedTools`",
-          "Restart the launcher: it reads the settings only when it starts",
+          "Find the refused command in the launcher's log. The line says \"always denied\" when the launcher can tell, and a missing note isn't proof",
+          "If it is always denied, don't add a rule: a deny rule beats an allow rule. Do that part by hand, or, if the command was harmless, fix the instructions that made the run use it",
+          "Otherwise, if it should be allowed, add a rule for it to the project's `allowedTools` and restart the launcher: it reads the settings only when it starts",
           sentence(retry),
         ],
         started: true,

@@ -778,6 +778,49 @@ describe("LocalRunner", () => {
         expect(logs.join("\n")).not.toContain(TOKEN);
       });
 
+      const refused = (command: string): object => ({ permission_denials: [{ tool_name: "Bash", tool_use_id: "t1", tool_input: { command } }] });
+      const saidRefused = (): string[] => logs.filter((line) => line.includes("was refused"));
+
+      it("names the deny rule before a command that is always denied (#145)", async () => {
+        const command = "gh api repos/acme/widgets/pulls/3/comments/9/replies -f body='This waits for the merge gate'";
+        scenario({ events: [init, result(planText, refused(command))] });
+        await runner().run(pickup(), never);
+        expect(saidRefused()).toEqual([
+          `pickup #12 was refused Bash (always denied by Bash(gh api *merge*); an allow rule can't change that): ${command}`,
+        ]);
+      });
+
+      it("leaves the line of a command that an allow rule could let through as it was (#145)", async () => {
+        scenario({ events: [init, result(planText, refused("pnpm install --frozen-lockfile"))] });
+        await runner().run(pickup(), never);
+        expect(saidRefused()).toEqual(["pickup #12 was refused Bash: pnpm install --frozen-lockfile"]);
+      });
+
+      it.each([
+        ["a fix", fix, "Fixed.", true],
+        ["a review", review, "Reviewed.", false],
+      ] as const)("judges the review-only rule by the step: %s (#145)", async (_name, make, text, noted) => {
+        scenario({ events: [init, result(text, refused("gh api graphql -f query=resolveReviewThread"))] });
+        await runner().run(make(), never);
+        expect(saidRefused()).toHaveLength(1);
+        expect(saidRefused()[0]?.includes("(always denied by Bash(gh api *resolveReviewThread*)")).toBe(noted);
+      });
+
+      it("removes the token from a command that is always denied (#145)", async () => {
+        scenario({ events: [init, result(planText, refused(`gh api repos/acme/widgets/merges -H "Authorization: token ${TOKEN}"`))] });
+        await runner().run(pickup(), never);
+        expect(saidRefused()[0]).toContain("always denied by");
+        expect(saidRefused()[0]).toContain("token [redacted]");
+        expect(logs.join("\n")).not.toContain(TOKEN);
+      });
+
+      it("puts neither the rule nor the command in the result (#145)", async () => {
+        scenario({ events: [init, result("PLANTED-FINAL", refused("gh pr merge 3"))] });
+        const outcome = await runner().run(build(), never);
+        expect(outcome).toMatchObject({ failureCode: "tool-refused" });
+        expect(JSON.stringify(outcome)).not.toMatch(/gh pr merge|always denied/);
+      });
+
       it("logs nothing when nothing was refused", async () => {
         scenario({ events: [init, result(planText)] });
         await runner().run(pickup(), never);
