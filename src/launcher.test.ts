@@ -982,7 +982,7 @@ describe("launcher", () => {
 
     it("the comment tells where to look in the log: the time the run started, in UTC", async () => {
       const r = await rig();
-      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "crashed" });
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "tool-refused" });
       await r.sources[0]?.emit(labelled());
       await settle(r.launcher);
       const started = lastOf(r, "pickup")?.startedAt ?? "";
@@ -1029,7 +1029,7 @@ describe("launcher", () => {
 
     it("the same failure event twice posts one comment", async () => {
       const r = await rig();
-      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "crashed" });
+      r.runner.replies.set("pickup", { outcome: "failed", failureCode: "tool-refused" });
       await r.sources[0]?.emit(labelled());
       await r.sources[0]?.emit(labelled());
       await settle(r.launcher);
@@ -3810,6 +3810,288 @@ describe("interrupted work (#64)", () => {
       await settle(again);
       expect(steps(r)).toEqual([["pickup", 7], ["pickup", 7]]);
       await again.stop();
+    });
+  });
+
+  describe("a second try after a failure that may pass (#110)", () => {
+    const MIN = 60_000;
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    const CODES = ["workspace", "crashed", "no-result"] as const;
+    const failed = (failureCode: (typeof CODES)[number] | "usage-limit" = "crashed"): RunResult => ({
+      outcome: "failed",
+      marker: null,
+      sessionId: null,
+      commentIds: [],
+      durationMs: 1,
+      failureCode,
+    });
+    const planned = (): RunResult => ({ outcome: "done", marker: { kind: "plan", id: PLAN }, sessionId: null, commentIds: [5001], durationMs: 1 });
+
+    /** The runs of `command` answer with `results` in turn, the last one from then on. */
+    const inTurn = (r: Rig, command: RunnerCommand, ...results: RunResult[]): void => {
+      let calls = 0;
+      r.runner.replies.set(command, async () => results[Math.min(calls++, results.length - 1)] as RunResult);
+    };
+    async function timed(): Promise<Rig> {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      return rig();
+    }
+    async function pass(r: Rig, minutes: number): Promise<void> {
+      await vi.advanceTimersByTimeAsync(minutes * MIN);
+      await settle(r.launcher);
+    }
+    const start = async (r: Rig, event: LauncherEvent = labelled()): Promise<void> => {
+      await r.sources[0]?.emit(event);
+      await settle(r.launcher);
+    };
+    /** Stops the launcher and starts another over the same tracker, runner, ledger and claims. */
+    async function restart(r: Rig): Promise<Rig> {
+      await r.launcher.stop();
+      const source = new FakeSource();
+      const launcher = createLauncher({
+        sources: [source],
+        tracker: r.tracker,
+        runner: r.runner,
+        ledger: r.ledger,
+        active: r.active,
+        projects: [project()],
+        log: createLogger({ write: (line) => void r.logs.push(line) }),
+      });
+      await launcher.start();
+      await settle(launcher);
+      return { ...r, launcher, sources: [source] };
+    }
+    const handbacks = (r: Rig): RunRecord[] => r.ledger.runs.filter((run) => run.command === "handback");
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it.each(CODES)("runs a step once more after %s, with no comment", async (code) => {
+      const r = await timed();
+      inTurn(r, "pickup", failed(code), planned());
+      await start(r);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "pickup" })]);
+      await pass(r, 1);
+      expect(r.runner.requests).toHaveLength(1);
+      await pass(r, 1);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["pickup", "pickup"]);
+      expect(r.tracker.comments).toEqual([]);
+      expect(r.ledger.runs.map((run) => [run.command, run.outcome, run.autoRetry])).toEqual([
+        ["pickup", "failed", undefined],
+        ["pickup", "done", true],
+      ]);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a second failure posts one hand-back that says it was tried twice", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed("crashed"));
+      await start(r);
+      await pass(r, 2);
+      await pass(r, 60);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.tracker.comments).toHaveLength(1);
+      expect(r.tracker.comments[0]?.body).toContain("This step was tried twice");
+      expect(handbacks(r)).toHaveLength(1);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it("a build keeps its approval for the second try", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", planned());
+      await start(r);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approve] }));
+      inTurn(r, "build", failed("workspace"), failed("no-result"));
+      await start(r, commentEvent(5002, approve.body));
+      await pass(r, 2);
+      const builds = r.ledger.runs.filter((run) => run.command === "build");
+      expect(builds.map((run) => [run.triggerCommentId, run.planId, run.autoRetry])).toEqual([
+        [5002, PLAN, undefined],
+        [5002, PLAN, true],
+      ]);
+      expect(handbacks(r)).toHaveLength(1);
+    });
+
+    const stopComment = { id: 6200, authorId: HUMAN, body: "/stop" };
+    const stops: [string, Partial<TicketState>][] = [
+      ["/stop", { comments: [stopComment] }],
+      ["a removed label", { labels: [] }],
+    ];
+
+    it.each(stops)("%s before the failure starts no second try", async (_name, over) => {
+      const r = await timed();
+      r.runner.replies.set("pickup", async () => {
+        r.tracker.states.set(7, ticket(over));
+        return failed();
+      });
+      await start(r);
+      await pass(r, 60);
+      expect(r.runner.requests).toHaveLength(1);
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it.each([...stops, ["a closed issue", { open: false }] as [string, Partial<TicketState>]])(
+      "%s during the wait starts no second try and says nothing",
+      async (_name, over) => {
+        const r = await timed();
+        inTurn(r, "pickup", failed());
+        await start(r);
+        r.tracker.states.set(7, ticket(over));
+        await pass(r, 60);
+        expect(r.runner.requests).toHaveLength(1);
+        expect(r.tracker.comments).toEqual([]);
+        expect(r.active.claims).toEqual([]);
+      },
+    );
+
+    it("a push during the wait starts no second try and says nothing about the old step", async () => {
+      const r = await timed();
+      const onHead = (headSha: string): TicketState => ticket({ pr: prState({ headSha }) });
+      r.tracker.states.set(7, onHead(SHA_A));
+      inTurn(r, "review", failed(), { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 });
+      await start(r, headEvent(30, SHA_A));
+      expect(r.active.claims).toEqual([expect.objectContaining({ command: "review", headSha: SHA_A })]);
+      const moved = "b".repeat(40);
+      r.tracker.states.set(7, onHead(moved));
+      await start(r, headEvent(30, moved));
+      await pass(r, 60);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.ledger.runs.filter((run) => run.command === "review").map((run) => [run.headSha, run.autoRetry])).toEqual([
+        [SHA_A, undefined],
+        [moved, undefined],
+      ]);
+      expect(r.tracker.comments.map((c) => c.body).join()).not.toContain("/retry");
+      expect(r.active.claims).toEqual([]);
+    });
+
+    it.each(["at the failure", "during the wait"])("a sync still gets its second try when the conflict state is unknown %s", async (when) => {
+      const r = await timed();
+      const BASE = "c".repeat(40);
+      const unknown = ticket({ pr: prState({ conflict: "unknown" }) });
+      r.tracker.states.set(7, ticket({ pr: prState({ conflict: "conflicting", baseSha: BASE }) }));
+      let calls = 0;
+      r.runner.replies.set("sync", async () => {
+        if (++calls === 1 && when === "at the failure") r.tracker.states.set(7, unknown);
+        return failed();
+      });
+      await start(r, headEvent());
+      r.tracker.states.set(7, unknown);
+      await pass(r, 2);
+      expect(r.runner.requests.map((q) => q.command)).toEqual(["sync", "sync"]);
+      expect(r.ledger.runs.filter((run) => run.command === "sync").map((run) => [run.baseSha, run.autoRetry])).toEqual([
+        [BASE, undefined],
+        [BASE, true],
+      ]);
+    });
+
+    it("a restart during the wait gives one second try, at once, and a further restart none", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed());
+      await start(r);
+      const again = await restart(r);
+      expect(again.runner.requests).toHaveLength(2);
+      await pass(again, 60);
+      const third = await restart(again);
+      await pass(third, 60);
+      expect(third.runner.requests).toHaveLength(2);
+      expect(handbacks(third)).toHaveLength(1);
+      await third.launcher.stop();
+    });
+
+    it("a restart just after the failed run was recorded gives one second try", async () => {
+      const r = await timed();
+      await r.launcher.stop();
+      r.ledger.runs.push({ repo: REPO, issue: 7, command: "pickup", outcome: "failed", failureCode: "crashed", runId: "r1", commentIds: [] });
+      r.active.claims.push({
+        runId: "r1",
+        key: "acme/widgets:7:pickup::",
+        repo: REPO,
+        issue: 7,
+        command: "pickup",
+        state: "running",
+        attempt: 1,
+        machine: "box",
+        queuedAt: "2026-12-04T10:00:00Z",
+      });
+      inTurn(r, "pickup", planned());
+      const again = await restart(r);
+      expect(again.runner.requests).toHaveLength(1);
+      expect(again.ledger.runs.at(-1)).toEqual(expect.objectContaining({ command: "pickup", outcome: "done", autoRetry: true }));
+      const third = await restart(again);
+      expect(third.runner.requests).toHaveLength(1);
+      expect(third.tracker.comments).toEqual([]);
+      await third.launcher.stop();
+    });
+
+    it("a second try cut off by a clean stop is still the second try", async () => {
+      const r = await timed();
+      const started = gate();
+      let calls = 0;
+      r.runner.replies.set("pickup", (_request, signal) => {
+        if (++calls !== 2) return Promise.resolve(failed());
+        started.open();
+        return new Promise((resolve) => signal.addEventListener("abort", () => resolve({ ...failed(), outcome: "cancelled" })));
+      });
+      await start(r);
+      await vi.advanceTimersByTimeAsync(2 * MIN);
+      await started.promise;
+      const again = await restart(r);
+      await pass(again, 60);
+      expect(again.runner.requests).toHaveLength(3);
+      expect(handbacks(again)).toHaveLength(1);
+      await again.launcher.stop();
+    });
+
+    it("a second try that hits the usage limit is still the last one", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed(), failed("usage-limit"), failed());
+      await start(r);
+      await pass(r, 2);
+      await pass(r, 30);
+      await pass(r, 60);
+      expect(r.runner.requests).toHaveLength(3);
+      expect(handbacks(r)).toHaveLength(1);
+    });
+
+    it("GitHub being unreachable at the failure still gives the second try", async () => {
+      const r = await timed();
+      let calls = 0;
+      r.runner.replies.set("pickup", async () => {
+        if (++calls > 1) return planned();
+        r.tracker.failNextRead = true;
+        return failed("workspace");
+      });
+      await start(r);
+      await pass(r, 2);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("a /retry typed during the wait is dropped, so the step doesn't run twice", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed(), planned());
+      await start(r);
+      r.tracker.states.set(7, ticket({ comments: [{ id: 6100, authorId: HUMAN, body: "/retry" }] }));
+      await start(r, commentEvent(6100, "/retry"));
+      expect(r.runner.requests).toHaveLength(1);
+      await pass(r, 2);
+      expect(r.runner.requests).toHaveLength(2);
+      expect(r.tracker.comments).toEqual([]);
+    });
+
+    it("an /answer typed during the wait is held until the second try is recorded", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed(), planned());
+      await start(r);
+      r.tracker.states.set(7, ticket({ comments: [{ id: 6101, authorId: HUMAN, body: "/answer yes" }] }));
+      await start(r, commentEvent(6101, "/answer yes"));
+      expect(r.tracker.comments).toEqual([]);
+      await pass(r, 2);
+      expect(r.runner.requests).toHaveLength(2);
+      // Decided only now, against the second try, which asked nothing.
+      expect(r.tracker.comments.map((c) => c.body)).toEqual([expect.stringContaining("there is no open question")]);
     });
   });
 

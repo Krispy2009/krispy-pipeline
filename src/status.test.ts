@@ -180,6 +180,20 @@ describe("the states", () => {
     expect(tickets.get(2)).toMatchObject({ state: "running" });
   });
 
+  it("shows a failed step that is still owed its second try, but not a spent or final one", async () => {
+    const failed = (issue: number, over: Partial<RunRecord> = {}): RunRecord =>
+      run("review", issue, 5, { runId: `r${issue}`, outcome: "failed", failureCode: "crashed", ...over });
+    await write(
+      [failed(1), failed(2, { autoRetry: true }), failed(3, { failureCode: "setup" })],
+      [1, 2, 3].map((issue) => claim(issue, 9, { runId: `r${issue}`, command: "review", state: "running" })),
+    );
+    const tickets = byIssue(await json());
+    expect(tickets.get(1)).toMatchObject({ group: "queued", state: "second try", step: "review", since: ago(5 * MINUTE) });
+    expect(tickets.get(2)).toMatchObject({ state: "idle" });
+    expect(tickets.get(3)).toMatchObject({ state: "idle" });
+    expect((await status()).out).toContain("review failed, second try owed");
+  });
+
   it("lists a ticket with a step and no record yet", async () => {
     await write([], [claim(4, 2, { command: "pickup" })]);
     expect(byIssue(await json()).get(4)).toMatchObject({ state: "queued", step: "pickup" });

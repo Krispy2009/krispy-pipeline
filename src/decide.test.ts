@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { blockersToRead, checkFollowUp, checkResume, decide, interruptedReason, REVIEW_CHECKS_WAIT_MS, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { blockersToRead, checkAutoRetry, checkFollowUp, checkResume, decide, interruptedReason, REVIEW_CHECKS_WAIT_MS, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -3241,6 +3241,158 @@ const nearMissRows: Row[] = [
     expected: ignore,
   },
 ];
+
+describe("the second try after a failure that may pass (#110)", () => {
+  const AT = "2026-12-22T09:00:00.000Z";
+  const LATER = "2026-12-22T10:00:00.000Z";
+  type Command = "pickup" | "build" | "review" | "fix" | "sync";
+
+  const failure = (command: Command, over: Partial<RunRecord> = {}): RunRecord =>
+    run(command, {
+      outcome: "failed",
+      failureCode: "crashed",
+      finishedAt: AT,
+      ...(command === "build" ? { planId: PLAN1, triggerCommentId: 501 } : {}),
+      ...(command === "review" || command === "fix" || command === "sync" ? { headSha: SHA_A } : {}),
+      ...(command === "sync" ? { baseSha: SHA_C } : {}),
+      ...over,
+    });
+
+  /** For each command: a ticket on which a `/retry` of its failed run would start it. */
+  const cases: Record<Command, { state: TicketState; before: History }> = {
+    pickup: { state: ticket(), before: [] },
+    build: { state: planned([approval]), before: planLedger },
+    review: { state: withPr([]), before: builtLedger },
+    fix: { state: withPr([review(1, "changes", SHA_A)]), before: reviewed(1) },
+    sync: { state: withPr([], { conflict: "conflicting", baseSha: SHA_C }), before: builtLedger },
+  };
+  const commands = Object.keys(cases) as Command[];
+  const check = (command: Command, over: Partial<RunRecord> = {}, state = cases[command].state, more: History = []) => {
+    const failed = failure(command, over);
+    return checkAutoRetry(failed, state, [...cases[command].before, ...more, failed], config);
+  };
+  const followUp = (command: Command, over: Partial<RunRecord> = {}, mayRetry = true): Decision => {
+    const failed = failure(command, over);
+    const event: RunFinished = {
+      type: "run-finished",
+      repo: REPO,
+      id: runFinishedId(failed),
+      issue: ISSUE,
+      command,
+      outcome: failed.outcome,
+      ...(failed.failureCode === undefined ? {} : { failureCode: failed.failureCode }),
+      ...(mayRetry ? { mayRetry: true as const } : {}),
+    };
+    return decide(event, cases[command].state, [...cases[command].before, failed], config);
+  };
+
+  describe.each(commands)("a failed %s", (command) => {
+    it.each(["workspace", "crashed", "no-result"] as const)("is tried once more after %s", (failureCode) => {
+      expect(check(command, { failureCode })).toMatchObject({ action: "retry", decision: { action: command } });
+      expect(followUp(command, { failureCode }).action).toBe(command);
+    });
+
+    it.each(["setup", "setup-command", "could-not-start", "no-token", "branch-in-the-way", "tool-refused"] as const)(
+      "is handed back at once after %s",
+      (failureCode) => {
+        expect(check(command, { failureCode }).action).toBe("no");
+        expect(followUp(command, { failureCode }).action).toBe("handback");
+      },
+    );
+
+    it("is handed back at once after a timeout, or with no code", () => {
+      for (const over of [{ outcome: "timeout" as const }, { failureCode: undefined }]) {
+        expect(check(command, over).action).toBe("no");
+        expect(followUp(command, over).action).toBe("handback");
+      }
+    });
+
+    it("is handed back when the follow-up may not retry", () => {
+      expect(followUp(command, {}, false).action).toBe("handback");
+    });
+
+    it("isn't tried a third time, and the hand-back says it was tried twice", () => {
+      expect(check(command, { autoRetry: true }).action).toBe("no");
+      for (const over of [{}, { outcome: "timeout" as const }, { failureCode: undefined }]) {
+        const told = followUp(command, { ...over, autoRetry: true });
+        expect(told.action).toBe("handback");
+        expect(told.comment ?? told.reason).toContain("This step was tried twice");
+        const once = followUp(command, over, false);
+        expect(once.comment ?? once.reason).not.toContain("tried twice");
+      }
+    });
+
+    it("isn't tried again when an earlier run of the same step was the second try", () => {
+      const spent = failure(command, { autoRetry: true, finishedAt: LATER });
+      expect(check(command, {}, cases[command].state, [spent]).action).toBe("no");
+    });
+
+    it("is left alone on a stopped or closed ticket, or one without its label", () => {
+      const base = cases[command].state;
+      for (const state of [
+        { ...base, open: false },
+        { ...base, labels: [] },
+        { ...base, comments: [...base.comments, comment(990, "/stop")] },
+      ]) {
+        expect(check(command, {}, state).action).toBe("stopped");
+      }
+    });
+  });
+
+  it("carries the approval of a build, and the answers", () => {
+    const state = planned([approval, comment(502, "/answer the first one")]);
+    expect(check("build", { answerCommentIds: [502] }, state)).toMatchObject({
+      action: "retry",
+      decision: { planId: PLAN1, triggerCommentId: 501, answerCommentIds: [502] },
+    });
+  });
+
+  it("gives a new head its own second try", () => {
+    const older = failure("review", { headSha: SHA_B, autoRetry: true, finishedAt: LATER });
+    expect(check("review", {}, cases.review.state, [older]).action).toBe("retry");
+  });
+
+  it("gives a plan its own second try once a plan run has finished since the last one", () => {
+    const spent = failure("pickup", { autoRetry: true, finishedAt: LATER });
+    expect(check("pickup", {}, ticket(), [spent, run("pickup", { planId: PLAN1 })]).action).toBe("retry");
+  });
+
+  it("doesn't build again once a PR is open, or plan again once the plan is posted", () => {
+    expect(check("build", {}, planned([approval], { pr: pr() })).action).toBe("no");
+    expect(check("pickup", { commentIds: [500] }, planned()).action).toBe("no");
+  });
+
+  it("starts nothing for a head that moved, or a run that isn't the ticket's latest step", () => {
+    for (const command of ["review", "fix", "sync"] as const) {
+      expect(check(command, {}, withPr([], { headSha: SHA_B })).action).toBe("superseded");
+    }
+    const failed = failure("pickup");
+    expect(checkAutoRetry(failed, ticket(), [failed, run("pickup", { finishedAt: LATER })], config).action).toBe("superseded");
+  });
+
+  it("still tells a person about a second failure on a head that has moved since", () => {
+    expect(check("review", { autoRetry: true }, withPr([], { headSha: SHA_B })).action).toBe("no");
+  });
+
+  it("tries a sync again while GitHub hasn't worked out the conflict, with the failed run's base", () => {
+    const state = withPr([], { conflict: "unknown", baseSha: undefined });
+    expect(check("sync", {}, state)).toMatchObject({ action: "retry", decision: { action: "sync", sha: SHA_A, baseSha: SHA_C } });
+    expect(check("sync", { baseSha: undefined }, state).action).toBe("no");
+    expect(check("sync", {}, withPr([], { conflict: "none" })).action).toBe("no");
+  });
+
+  it("starts nothing once the plan rounds or the agent reviews are used up", () => {
+    const rounds = [1, 2, 3].map((n) => run("pickup", { planId: `p12-20261129070${n}` }));
+    expect(check("pickup", {}, ticket(), rounds).action).toBe("no");
+    const reviews = [1, 2, 3, 4, 5].map((id) => review(id, "changes", SHA_B));
+    const state = withPr(reviews);
+    expect(check("review", {}, state, [reviewRun([1, 2, 3, 4, 5], SHA_B)]).action).toBe("no");
+  });
+
+  it("keeps a plan the sweep started for closed blockers marked as one", () => {
+    expect(check("pickup", { unblocked: true })).toMatchObject({ action: "retry", decision: { unblocked: true } });
+  });
+});
 
 describe("decide", () => {
   const groups: [string, Row[]][] = [

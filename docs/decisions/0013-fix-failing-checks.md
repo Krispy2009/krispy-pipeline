@@ -1,6 +1,6 @@
 # 0013 — An approved head whose checks fail gets one `fix` run
 
-**Status:** Accepted, 2026-12-21 (#112). Amends [0010](0010-launcher-merges.md) (the #81 amendment: "No fix starts because checks fail"), and uses the review cap of [0009](0009-review-budget.md) and the `fix` command of [0008](0008-pluggable-sources-and-runners.md).
+**Status:** Accepted, 2026-12-21 (#112). Amends [0010](0010-launcher-merges.md) (the #81 amendment: "No fix starts because checks fail"), and uses the review cap of [0009](0009-review-budget.md) and the `fix` command of [0008](0008-pluggable-sources-and-runners.md). Amended 2026-12-22 by [0014](0014-one-automatic-retry.md) (#110): a checks fix that failed with `workspace`, `crashed` or `no-result` is tried once more by itself before it waits for a `/retry`.
 
 ## Context
 

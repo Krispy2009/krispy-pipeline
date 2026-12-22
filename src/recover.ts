@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { requeue, type ActiveStore } from "./active.js";
 import type { Project } from "./config.js";
-import { checkResume, interruptedReason, type Decision } from "./decide.js";
+import { mayPassOnRetry } from "./auto-retry.js";
+import { checkAutoRetry, checkResume, decide, interruptedReason, runFinishedEvent, type Decision } from "./decide.js";
 import { handedBack, runHandbackFields } from "./handback.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
@@ -13,7 +14,10 @@ import type { Tracker } from "./tracker.js";
  * Going through the claims a launcher left behind (#64): the steps it had taken on and never recorded, because it was
  * stopped, crashed or lost power. For each one, in the order it was claimed:
  *
- * 1. the ledger already holds the run's record (the launcher died between its two writes): the claim is dropped;
+ * 1. the ledger already holds the run's record (the launcher died between its two writes): the claim is dropped, unless
+ *    the record is a failure that may pass (#110). Such a claim is the second try still owed: it is queued, dropped
+ *    without a word on a stopped ticket or one that has moved on (a later step, a new PR head), or dropped with the usual
+ *    hand-back;
  * 2. a step that had started: the Claude process it left, if any, is stopped first, and a `cancelled` record is written;
  * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped;
  * 4. a person is told, once, when the step was cut off a second time, when its Claude process couldn't be settled, or when
@@ -68,6 +72,7 @@ function cancelledRecord(claim: Claim): RunRecord {
     ...(claim.command === "build" && claim.planId !== undefined ? { planId: claim.planId } : {}),
     ...(claim.headSha === undefined ? {} : { headSha: claim.headSha }),
     ...(claim.command !== "sync" || claim.baseSha === undefined ? {} : { baseSha: claim.baseSha }),
+    ...(claim.autoRetry === true ? { autoRetry: true as const } : {}),
   };
 }
 
@@ -108,7 +113,9 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
   const own = history.filter((run) => run.runId === claim.runId);
   // 1. The launcher died after the record was written and before the claim was removed. A `cancelled` one doesn't end
   // it: the record of a step cut off is written before the step is looked at again.
-  if (own.some((run) => run.outcome !== "cancelled")) {
+  const ended = own.find((run) => run.outcome !== "cancelled");
+  if (ended !== undefined) {
+    if (ended.outcome === "failed" && mayPassOnRetry(ended.failureCode)) return retryOne(deps, claim, project, history, ended);
     log.info("a claim left behind is already in the ledger; it is dropped", { mark: "ignore", ...where });
     await active.finish(claim.runId);
     return "done";
@@ -196,9 +203,14 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
   });
   await active.replace(claim.runId, next);
   log.info("a claim left behind is queued again", { mark: claim.command, ...where, attempt: next.attempt });
-  const decision: Decision = {
+  return { claim: next, project, state, decision: decisionOf(next, "the step was cut off and is started again") };
+}
+
+/** The decision a claim stands for, so it can be queued again. */
+function decisionOf(next: Claim, reason: string): Decision {
+  return {
     action: next.command,
-    reason: "the step was cut off and is started again",
+    reason,
     issue: next.issue,
     ...(next.planId === undefined ? {} : { planId: next.planId }),
     ...(next.pr === undefined ? {} : { pr: next.pr }),
@@ -211,5 +223,51 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     ...(next.unblocked === true && next.command === "pickup" ? { unblocked: true as const } : {}),
     ...(next.reason === "checks" && next.command === "fix" ? { fixReason: "checks" as const } : {}),
   };
-  return { claim: next, project, state, decision };
+}
+
+/**
+ * The claim of a run that failed in a way that may pass (#110). The claim is what says a second try is still owed, so it is
+ * swapped for the new one in a single write: a launcher that dies before it finds the old claim, one that dies after it
+ * finds the new one, and there is one second try either way.
+ */
+async function retryOne(
+  deps: RecoverDeps,
+  claim: Claim,
+  project: Project,
+  history: readonly RunRecord[],
+  ended: RunRecord,
+): Promise<Resumed | "done" | "later"> {
+  const { active, tracker, log } = deps;
+  const where = { repo: claim.repo, issue: claim.issue, command: claim.command };
+  let state: TicketState;
+  try {
+    state = await tracker.read(claim.repo, claim.issue);
+  } catch (error) {
+    log.warn("couldn't read the ticket of a failed step; it is looked at again later", { ...where, error });
+    return "later";
+  }
+  const again = checkAutoRetry(ended, state, history, project);
+  if (again.action === "retry") {
+    const { decision } = again;
+    const approved = decision.triggerCommentId !== undefined || decision.triggerReactionId !== undefined;
+    const next = requeue(claim, {
+      runId: (deps.newId ?? randomUUID)(),
+      autoRetry: true,
+      resumed: true,
+      answerCommentIds: decision.answerCommentIds,
+      ...(approved ? { triggerCommentId: decision.triggerCommentId, triggerReactionId: decision.triggerReactionId } : {}),
+      ...(decision.baseSha === undefined ? {} : { baseSha: decision.baseSha }),
+    });
+    await active.replace(claim.runId, next);
+    log.info("the step failed in a way that may pass, so it is tried once more", { mark: claim.command, ...where });
+    return { claim: next, project, state, decision: decisionOf(next, decision.reason) };
+  }
+  if (again.action === "no") {
+    // Posted before the claim goes, so a failed post is tried again; `decide()` says nothing if it was already said.
+    const told = decide(runFinishedEvent(ended), state, history, project);
+    if (told.action === "handback") await deps.handback(project, told, state);
+  }
+  log.info(`a failed step isn't tried again: ${again.reason}`, { mark: "ignore", ...where });
+  await active.finish(claim.runId);
+  return "done";
 }

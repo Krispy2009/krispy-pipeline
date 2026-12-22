@@ -1,4 +1,4 @@
-# 0014 — A new head is reviewed once its checks have finished
+# 0015 — A new head is reviewed once its checks have finished
 
 **Status:** Accepted, 2026-12-22 (#111). Amends [0009](0009-review-budget.md): a failing check is a blocking finding, so it can use a review round.
 
