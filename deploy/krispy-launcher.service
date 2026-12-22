@@ -1,7 +1,8 @@
 # systemd --user unit for the krispy-pipeline launcher. See "Run the launcher" in the README.
 #
-# Before installing, edit the two paths below: the Node 26 binary (an nvm install isn't on systemd's PATH, so give its
-# full path) and your clone of this repo. Run `pnpm build` in the clone first; the unit runs the compiled `dist/main.js`.
+# `scripts/install.sh` installs this file, with the Node binary, the launcher's own copy of the repo and PATH filled in.
+# It runs the compiled `dist/main.js` of that copy, never of a clone you work in (ADR 0016). Put settings of your own in
+# `systemctl --user edit krispy-launcher`: a reinstall replaces this file.
 [Unit]
 Description=krispy-pipeline launcher (ticket-to-PR pipeline)
 Wants=network-online.target
@@ -9,17 +10,17 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/git/krispy-pipeline
-ExecStart=/usr/bin/node %h/git/krispy-pipeline/dist/main.js
+WorkingDirectory=%h/.local/share/krispy-pipeline/app
+ExecStart=/usr/bin/node %h/.local/share/krispy-pipeline/app/dist/main.js
 Restart=always
 RestartSec=10
 # SIGTERM makes the launcher cancel the run in flight and write its ledger entry, which it does within 30 s. The extra
 # time before systemd's SIGKILL covers the runner's own grace period for the Claude process.
 KillSignal=SIGTERM
 TimeoutStopSec=45
-# A user service starts with a minimal PATH. The launcher needs `claude`, `gh` and `git`; add the directory of each that
-# isn't in these. This is the only Environment= line: the GitHub token is never set here. It comes from `gh auth token`,
-# which reads the OS keyring (ADR 0002).
+# A user service starts with a minimal PATH. `install.sh` adds the directory of `node`, `pnpm`, `claude`, `gh` and `git`
+# when it isn't in these. This is the only Environment= line: the GitHub token is never set here. It comes from
+# `gh auth token`, which reads the OS keyring (ADR 0002).
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 [Install]

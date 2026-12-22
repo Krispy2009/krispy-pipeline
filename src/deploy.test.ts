@@ -54,6 +54,11 @@ describe("deploy/krispy-launcher.service", () => {
     const scripts = (JSON.parse(read("package.json")) as { scripts: Record<string, string> }).scripts;
     expect(scripts.start).toBe("pnpm build && node dist/main.js");
   });
+
+  it("is built with the version the launcher logs (#129)", () => {
+    const scripts = (JSON.parse(read("package.json")) as { scripts: Record<string, string> }).scripts;
+    expect(scripts.build).toBe("tsc -p tsconfig.build.json && node scripts/write-version.mjs");
+  });
 });
 
 describe("README", () => {
@@ -66,6 +71,11 @@ describe("README", () => {
     "journalctl --user -u krispy-launcher -f",
     "loginctl enable-linger",
     "deploy/krispy-launcher.service",
+    "scripts/install.sh",
+    "scripts/update.sh",
+    "--now",
+    "--wait",
+    "--dev",
   ])("documents %s", (text) => {
     expect(readme).toContain(text);
   });

@@ -22,6 +22,7 @@ import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
 import type { Tracker } from "./tracker.js";
 import { GitHubTracker } from "./trackers/github.js";
+import { readVersion, type Version } from "./version.js";
 
 /**
  * The launcher's entry point and the only file that builds concrete sources, runners and trackers (ADR 0008). Everything
@@ -66,6 +67,8 @@ export interface MainDeps {
   /** Defaults to `process.exit`. */
   exit?: (code: number) => void;
   shutdownMs?: number;
+  /** The build this is (#129). Defaults to the `version.json` beside the compiled files. */
+  version?: Version;
 }
 
 export function buildConcrete(context: BuildContext): Parts {
@@ -151,6 +154,8 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   const log = deps.log ?? createLogger();
   const exit = deps.exit ?? ((code: number): void => process.exit(code));
   const onSignal = deps.onSignal ?? ((signal, handler): void => void process.once(signal, handler));
+  // Read now, not after the first poll: a rebuild in between must not change what this process says it is.
+  const version = deps.version ?? readVersion();
 
   const projects = loadProjects(configDir(env));
   const config = loadLauncherConfig(launcherConfigPath(env));
@@ -215,6 +220,8 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
   if (!shuttingDown) {
     log.info("launcher started", {
       mark: "start",
+      commit: version.commit,
+      ...(version.dirty ? { dirty: true } : {}),
       projects: projects.map((project) => project.id),
       sources: config.sources,
       runner: config.runner,
