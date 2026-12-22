@@ -81,6 +81,10 @@ const projectShape = {
    */
   allowedTools: z.array(z.string()).default([]),
   setup: z.array(z.string()).default([]),
+  /**
+   * The commands a build must be able to run. Accepted, but nothing reads it yet: the doctor command (#117) will run
+   * each one and check that `allowedTools` allows it.
+   */
   checks: z.array(z.string()).default([]),
   /**
    * How the launcher's merge step merges an approved, green PR (ADR 0010). A merge commit by default, so the builder's

@@ -70,6 +70,8 @@ setup:
   - docker compose -p widgets-slot${SLOT} up -d db
   - pnpm install --frozen-lockfile
   - pnpm drizzle-kit migrate
+# The commands a build must be able to run. Nothing reads this yet, so setting it changes nothing: the doctor command
+# (#117) will run each one and check that `allowedTools` allows it.
 checks: [pnpm typecheck, pnpm lint, pnpm test]
 mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
