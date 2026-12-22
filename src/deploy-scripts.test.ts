@@ -337,6 +337,15 @@ describe("update.sh", { timeout: 60_000 }, () => {
     expect(restarts()).toBe(0);
   });
 
+  // systemd answers "activating" while it waits to restart a crashed service.
+  it.each(["activating", "reloading"])("restarts a service that is %s", async (state) => {
+    const next = await installed();
+    write(join(f.root, "state"), `${state}\n`);
+    await ok("update.sh");
+    expect(head()).toBe(next);
+    expect(restarts()).toBe(1);
+  });
+
   it("changes nothing when systemd can't be asked", async () => {
     await installed();
     write(join(f.root, "state"), "");

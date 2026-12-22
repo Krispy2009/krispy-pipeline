@@ -64,7 +64,10 @@ main() {
   # No answer at all means systemd couldn't be asked, which isn't the same as a stopped service.
   state="$(systemctl --user is-active krispy-launcher)" || true
   [ -n "$state" ] || die "can't ask systemd whether the launcher runs; nothing was changed"
-  [ "$state" != active ] || running=true
+  # "activating" is also the pause before systemd restarts a crashed launcher, which would start it mid-update.
+  case "$state" in
+    active | activating | reloading) running=true ;;
+  esac
 
   # Copied aside: an older ref may not have the helper, and it is needed again after the checkout.
   scratch="$(mktemp -d)"
