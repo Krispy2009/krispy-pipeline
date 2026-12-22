@@ -3340,6 +3340,14 @@ describe("the second try after a failure that may pass (#110)", () => {
     expect(checkAutoRetry(failed, ticket(), [failed, run("pickup", { finishedAt: LATER })], config).action).toBe("no");
   });
 
+  it("starts nothing once the plan rounds or the agent reviews are used up", () => {
+    const rounds = [1, 2, 3].map((n) => run("pickup", { planId: `p12-20261129070${n}` }));
+    expect(check("pickup", {}, ticket(), rounds).action).toBe("no");
+    const reviews = [1, 2, 3, 4, 5].map((id) => review(id, "changes", SHA_B));
+    const state = withPr(reviews);
+    expect(check("review", {}, state, [reviewRun([1, 2, 3, 4, 5], SHA_B)]).action).toBe("no");
+  });
+
   it("keeps a plan the sweep started for closed blockers marked as one", () => {
     expect(check("pickup", { unblocked: true })).toMatchObject({ action: "retry", decision: { unblocked: true } });
   });

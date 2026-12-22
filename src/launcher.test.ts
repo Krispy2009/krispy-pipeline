@@ -4012,6 +4012,19 @@ describe("interrupted work (#64)", () => {
       expect(r.runner.requests).toHaveLength(2);
       expect(r.tracker.comments).toEqual([]);
     });
+
+    it("an /answer typed during the wait is held until the second try is recorded", async () => {
+      const r = await timed();
+      inTurn(r, "pickup", failed(), planned());
+      await start(r);
+      r.tracker.states.set(7, ticket({ comments: [{ id: 6101, authorId: HUMAN, body: "/answer yes" }] }));
+      await start(r, commentEvent(6101, "/answer yes"));
+      expect(r.tracker.comments).toEqual([]);
+      await pass(r, 2);
+      expect(r.runner.requests).toHaveLength(2);
+      // Decided only now, against the second try, which asked nothing.
+      expect(r.tracker.comments.map((c) => c.body)).toEqual([expect.stringContaining("there is no open question")]);
+    });
   });
 
   describe("a clean stop keeps the work", () => {
