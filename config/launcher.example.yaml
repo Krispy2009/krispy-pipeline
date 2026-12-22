@@ -2,3 +2,10 @@
 sources: [polling]   # where events come from; every source feeds one dedupe step. Known: polling
 runner: local        # where Claude Code runs. Known: local (needs auth: byo-token on every project)
 sweepMinutes: 5      # every N minutes the launcher looks at every open ticket and does the step it is owed, so a missed event can't leave one forgotten. 0 turns it off; at most 1440
+
+# A command the launcher runs when a ticket starts waiting for you, with /bin/sh -c. Left out, nothing runs. It gets
+# KRISPY_KIND (plan, question, handback, merge-refused or merged), KRISPY_REPO, KRISPY_NUMBER (the ticket) and KRISPY_URL.
+# If it sends the message to a service, the repo name and ticket number leave this machine. Keep any secret in the keyring
+# and have the command read it; don't write it here. This example shows a desktop notification.
+# notify: 'notify-send "krispy: $KRISPY_KIND" "$KRISPY_REPO #$KRISPY_NUMBER $KRISPY_URL"'
+# notifyOnMerge: true   # also run it when a ticket merges (needs notify)
