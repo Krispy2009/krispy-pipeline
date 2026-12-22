@@ -136,6 +136,24 @@ function correctionNote(cost: Metrics["cost"]): string {
   return `; ${plural(cost.correctedRuns, "build")} less an earlier run in the same session (raw ${usd(cost.rawTotalUsd)})`;
 }
 
+function buildModelLines(pad: (label: string) => string, builds: Metrics["byModel"]["builds"]): string[] {
+  const rows = Object.entries(builds).map(
+    ([model, row]) =>
+      `${pad("")}  ${model}: first-pass ${percent(row.rate)} (${row.clean} of ${plural(row.reviewed, "reviewed ticket")}), mean review rounds ${num(row.meanRounds)}`,
+  );
+  return [`${pad("by build model")}${rows.length === 0 ? "none" : ""}`, ...rows];
+}
+
+function modelRunLines(pad: (label: string) => string, runs: Metrics["byModel"]["runs"]): string[] {
+  const rows = Object.entries(runs).flatMap(([command, models]) =>
+    Object.entries(models).map(([model, row]) => {
+      const total = row.knownCostRuns === 0 ? null : row.totalUsd;
+      return `${pad("")}  ${command.padEnd(10)}${model}: ${plural(row.runs, "run")}, mean ${usd(row.meanUsd)}, total ${usd(total)}, ${row.runs - row.knownCostRuns} with unknown cost`;
+    }),
+  );
+  return [`${pad("runs by model")}${rows.length === 0 ? "none" : ""}`, ...rows];
+}
+
 function block(title: string, m: Metrics): string[] {
   const pad = (label: string): string => `  ${label.padEnd(24)}`;
   const rounds = Object.entries(m.reviewRounds.distribution)
@@ -149,6 +167,7 @@ function block(title: string, m: Metrics): string[] {
     `${pad("tickets")}${m.tickets}`,
     `${pad("review rounds")}mean ${num(m.reviewRounds.mean)}, max ${num(m.reviewRounds.max)}, over ${plural(m.reviewRounds.tickets, "ticket")}${rounds === "" ? "" : ` (${rounds})`}`,
     `${pad("first-pass yield")}${percent(m.firstPassYield.rate)} (${m.firstPassYield.clean} of ${plural(m.firstPassYield.reviewed, "reviewed ticket")} had no fix after the first review)`,
+    ...buildModelLines(pad, m.byModel.builds),
     `${pad("loop tax")}${percent(m.loopTax.rate)} (${hours(m.loopTax.loopHours)} of ${hours(m.loopTax.totalHours)} in review, fix and sync runs)`,
     ...worst.map((t) => `${pad("")}  ${t.ticket}: ${percent(t.rate)} of ${hours(t.totalHours)}`),
     `${pad("human touch rate")}${percent(m.humanTouch.rate)} (${m.humanTouch.touched} of ${plural(m.humanTouch.tickets, "ticket")} needed a person)`,
@@ -160,6 +179,7 @@ function block(title: string, m: Metrics): string[] {
     `${pad("human wait")}p50 ${hours(m.humanWait.p50Hours)}, p90 ${hours(m.humanWait.p90Hours)}, total ${hours(m.humanWait.totalHours)} over ${plural(m.humanWait.n, "wait")}, ${m.humanWait.open} open`,
     `${pad("cost")}${usd(m.cost.totalUsd)} over ${plural(m.cost.knownRuns, "run")} (mean ${usd(m.cost.meanUsd)}); ${plural(m.cost.unknownCostRuns, "run")} with unknown cost${correctionNote(m.cost)}`,
     ...dear.map((t) => `${pad("")}  ${t.ticket}: ${usd(t.usd)}`),
+    ...modelRunLines(pad, m.byModel.runs),
     `${pad("merged tickets")}${m.merged.tickets}`,
     leadTimeLine(pad("lead time (pickup)"), m.merged.leadTime.fromPickup, "pickup"),
     leadTimeLine(pad("lead time (build)"), m.merged.leadTime.fromBuild, "build"),

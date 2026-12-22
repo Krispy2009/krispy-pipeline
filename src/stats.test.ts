@@ -118,6 +118,8 @@ describe("runStats", () => {
         "tickets",
         "review rounds",
         "first-pass yield",
+        "by build model",
+        "runs by model",
         "loop tax",
         "human touch rate",
         "human touches by cause",
@@ -204,6 +206,21 @@ describe("runStats", () => {
       refusedMerges: 1,
     });
     expect(stats.overall.cost).toMatchObject({ totalUsd: 3, rawTotalUsd: 4, correctedRuns: 1 });
+  });
+
+  it("splits by model, in text and --json (#137)", async () => {
+    await writeLedger([run("build", 7, 3, 10, { model: "opus", costUsd: 2 }), run("review", 7, 2, 10, { model: "opus" })]);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    const report = text.out.join("");
+    expect(report).toContain("opus: first-pass 100% (1 of 1 reviewed ticket), mean review rounds 1\n");
+    expect(report).toMatch(/build\s+opus: 1 run, mean \$2\.00, total \$2\.00, 0 with unknown cost\n/);
+    expect(report).toMatch(/review\s+opus: 1 run, mean n\/a, total n\/a, 1 with unknown cost\n/);
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    expect(stats.overall.byModel.builds).toEqual({ opus: { reviewed: 1, clean: 1, rate: 1, meanRounds: 1 } });
+    expect(stats.overall.byModel.runs.build).toEqual({ opus: { runs: 1, knownCostRuns: 1, totalUsd: 2, meanUsd: 2 } });
   });
 
   it("--json has the same numbers as the text", async () => {
