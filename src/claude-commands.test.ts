@@ -252,9 +252,35 @@ describe("the commands in claude/", () => {
 
     it("says to stop and ask about a blocker that can be neither fixed nor argued, and ends it with the question marker", () => {
       expect(section(3)).toMatch(/\[blocking\]` finding you can neither fix in this PR nor fairly push back on/);
-      expect(section(3)).toMatch(/Put a blocker you can neither fix nor push back on on the same list/);
+      expect(section(3)).toMatch(/A `\[blocking\]` finding is never deferred, left open or skipped on your own/);
+      expect(section(3)).toMatch(/Put a blocker you can neither fix nor push back on on a list/);
       expect(section(3)).toContain("**stop and ask me**");
       expect(section(6)).toMatch(/a blocker you can neither fix nor push back on, end that message with `<!-- krispy:result=question -->`/);
+    });
+
+    it("leaves an out-of-scope non-blocking finding open without asking, on any verdict (#108)", () => {
+      expect(section(3)).toMatch(/`\[non-blocking\]` finding that is out of scope is left open, and you don't ask me\*\*, whatever the verdict/);
+      expect(section(3)).toContain("`⏭️ Left open: <reason>`");
+      // In scope is still the run's work.
+      expect(section(3)).toMatch(/One that is in scope you fix or push back on/);
+      // Nothing left tells the run to list or ask about a non-blocking finding.
+      expect(fixReview).not.toMatch(/defer a `\[non-blocking\]`|non-blocking ones I agree to|ask me about deferrals/);
+      expect(section(5)).toContain("`⏭️ Left open: <reason>` (an out-of-scope `[non-blocking]` finding, see step 3)");
+      expect(fixReview).not.toMatch(/finding on an approved PR/);
+    });
+
+    it("says in its description that it leaves those open and asks only about a blocker (#108)", () => {
+      const header = /^---\n([^]*?)\n---\n/.exec(fixReview)?.[1] ?? "";
+      const { description } = parse(header) as { description: string };
+      expect(description).toContain("leave out-of-scope non-blocking findings open without asking");
+      expect(description).toContain("ask when a blocker can be neither fixed nor argued");
+      expect(description).not.toContain("ask before deferring any");
+    });
+
+    it("defers only on an answer, and says which left-open findings the follow-up ticket won't hold (#108)", () => {
+      expect(section(5)).toMatch(/Deferred with your agreement:[^\n]*only in a run restarted with `answers=`/);
+      expect(section(5)).toMatch(/A body finding left open has no thread, so its line also says it won't be in the follow-up ticket/);
+      expect(section(6)).toMatch(/what you left open and why \(name any that had no thread/);
     });
 
     it("names the exact push command in step 4 (#71)", () => {
