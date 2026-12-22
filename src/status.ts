@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { activePath, ActiveStoreError, createActiveStore, type UnknownClaim } from "./active.js";
+import { mayPassOnRetry } from "./auto-retry.js";
 import { createLedger, LedgerError, ledgerPath, type UnknownRun } from "./ledger.js";
 import type { Claim, HandbackKind, RunCommand, RunOutcome, RunRecord } from "./state.js";
 
@@ -11,7 +12,7 @@ import type { Claim, HandbackKind, RunCommand, RunOutcome, RunRecord } from "./s
  *
  * It knows only what the launcher wrote down. A PR merged by hand, a closed issue or a `/stop` isn't in these files.
  *
- * Imports are kept to the two stores and node built-ins; a test checks that nothing reachable from here can touch the
+ * Imports are kept to the two stores, the retry rule and node built-ins; a test checks that nothing reachable from here can touch the
  * network or a token.
  */
 
@@ -21,7 +22,7 @@ const WINDOW_DAYS = 30;
 export const USAGE = "usage: pnpm -s status [--all] [--json]";
 
 export type StatusGroup = "waiting" | "running" | "queued";
-export type TicketStateName = "plan to approve" | "question" | "handed back" | "running" | "queued" | "idle";
+export type TicketStateName = "plan to approve" | "question" | "handed back" | "running" | "queued" | "second try" | "idle";
 
 export interface TicketStatus {
   repo: string;
@@ -67,6 +68,13 @@ function fromClaim(claim: Claim): TicketStatus {
   };
 }
 
+/** A failed step the launcher still holds the claim of, to try it once more by itself (#110). */
+function fromOwed(run: RunRecord): TicketStatus {
+  const since = timeOfRun(run);
+  const step = { step: run.command, outcome: run.outcome, ...(since === undefined ? {} : { since }) };
+  return { repo: run.repo, issue: run.issue, group: "queued", state: "second try", ...step };
+}
+
 /** The state of a ticket with no step in progress, from its latest record. `undefined` for a merged ticket. */
 function fromRecord(run: RunRecord): TicketStatus | undefined {
   if (run.command === "merge" && run.outcome === "done") return undefined;
@@ -98,11 +106,17 @@ function byWait(a: TicketStatus, b: TicketStatus): number {
  * listed only when its latest record is at most 30 days old.
  */
 export function computeTickets(runs: readonly RunRecord[], claims: readonly Claim[], now: Date, all: boolean): TicketStatus[] {
-  // A claim whose run is recorded is finished work the launcher hasn't removed yet (the rule `recover.ts` uses).
-  const recorded = new Set(runs.filter((run) => run.outcome !== "cancelled").map((run) => run.runId));
+  // A claim whose run is recorded is finished work the launcher hasn't removed yet, unless the run failed in a way that
+  // is still owed a second try (the rules `recover.ts` uses).
+  const recorded = new Map(runs.filter((run) => run.outcome !== "cancelled").map((run) => [run.runId, run]));
   const active = new Map<string, Claim>();
+  const owed = new Map<string, RunRecord>();
   for (const claim of claims) {
-    if (recorded.has(claim.runId)) continue;
+    const ended = recorded.get(claim.runId);
+    if (ended !== undefined) {
+      if (ended.outcome === "failed" && ended.autoRetry !== true && mayPassOnRetry(ended.failureCode)) owed.set(ticketOf(claim), ended);
+      continue;
+    }
     const held = active.get(ticketOf(claim));
     if (held === undefined || (held.state !== "running" && claim.state === "running")) active.set(ticketOf(claim), claim);
   }
@@ -111,9 +125,10 @@ export function computeTickets(runs: readonly RunRecord[], claims: readonly Clai
   for (const run of runs) if (!NOTES.has(run.command)) latest.set(ticketOf(run), run);
 
   const tickets = [...active.values()].map(fromClaim);
+  for (const [ticket, run] of owed) if (!active.has(ticket)) tickets.push(fromOwed(run));
   const oldest = now.getTime() - WINDOW_DAYS * DAY_MS;
   for (const [ticket, run] of latest) {
-    if (active.has(ticket)) continue;
+    if (active.has(ticket) || owed.has(ticket)) continue;
     const entry = fromRecord(run);
     if (entry === undefined) continue;
     if (all || (entry.since !== undefined && Date.parse(entry.since) >= oldest)) tickets.push(entry);
@@ -162,6 +177,8 @@ function label(ticket: TicketStatus): string {
       return `${ticket.step}`;
     case "queued":
       return `${ticket.step} queued`;
+    case "second try":
+      return `${ticket.step} failed, second try owed`;
     case "idle":
       return `idle, ${ticket.step} ${ticket.outcome}`;
   }

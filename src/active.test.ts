@@ -80,6 +80,15 @@ describe("the active store", () => {
     ).rejects.toBeInstanceOf(ActiveStoreError);
   });
 
+  it("round-trips the mark of a second try (#110), and refuses any other value", async () => {
+    const second = claim({ autoRetry: true });
+    await createActiveStore(file).claim(second);
+    expect(await createActiveStore(file).list()).toEqual([second]);
+    await expect(createActiveStore(file).claim(claim({ runId: "run-2", key: "k2", autoRetry: false as unknown as true }))).rejects.toBeInstanceOf(
+      ActiveStoreError,
+    );
+  });
+
   it("keeps claims in the order they were made, even when the calls overlap", async () => {
     const store = createActiveStore(file);
     const results = await Promise.all([1, 2, 3, 4, 5].map((n) => store.claim(claim({ runId: `run-${n}`, key: `key-${n}`, issue: n }))));

@@ -72,6 +72,8 @@ const common = {
   unblocked: z.literal(true).optional(),
   // A `fix` for failing checks (#112), as on the ledger record.
   reason: z.literal("checks").optional(),
+  // The launcher's one try by itself after a failure that may pass (#110), as on the ledger record.
+  autoRetry: z.literal(true).optional(),
   planId: z.string().min(1).optional(),
   pr: id.optional(),
   headSha: sha.optional(),

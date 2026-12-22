@@ -317,6 +317,11 @@ export interface RunRecord {
    * every other record.
    */
   reason?: "checks";
+  /**
+   * The run was the launcher's one try by itself after a failure that may pass (#110, ADR 0014). A step with such a
+   * record never gets another. Kept on a `cancelled` one too, so a second try that was cut off is still the second try.
+   */
+  autoRetry?: true;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */
@@ -385,6 +390,8 @@ export interface Claim {
   unblocked?: true;
   /** `fix` for failing checks (#112). */
   reason?: "checks";
+  /** The launcher's one try by itself after a failure that may pass (#110). */
+  autoRetry?: true;
   planId?: string;
   pr?: number;
   headSha?: string;
