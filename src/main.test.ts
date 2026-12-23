@@ -88,7 +88,7 @@ describe("main", () => {
     await main(h.deps);
     expect(h.parts.source.deliver).toBeDefined();
     expect(h.contexts[0]?.projects.map((p) => p.id)).toEqual(["widgets"]);
-    expect(h.contexts[0]?.config).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+    expect(h.contexts[0]?.config).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 });
     expect([...h.signals.keys()].sort()).toEqual(["SIGINT", "SIGTERM"]);
     h.signals.get("SIGTERM")?.();
     await vi.waitFor(() => expect(h.exits).toEqual([0]));
@@ -244,7 +244,7 @@ describe("main", () => {
   it("builds the concrete parts from the config without contacting anything", async () => {
     const parts = buildConcrete({
       projects: [(await import("./config.js")).projectSchema.parse({ id: "widgets", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1001], workdir: "/tmp/widgets" })],
-      config: { sources: ["polling"], runner: "local", sweepMinutes: 5 },
+      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 },
       env,
       log: createLogger({ write: () => undefined }),
       onSourceError: () => undefined,
@@ -273,7 +273,7 @@ describe("main", () => {
   const concrete = async (notify?: string): Promise<Parts> =>
     buildConcrete({
       projects: [(await import("./config.js")).projectSchema.parse({ id: "widgets", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1001], workdir: "/tmp/widgets" })],
-      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, ...(notify === undefined ? {} : { notify }) },
+      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2, ...(notify === undefined ? {} : { notify }) },
       env,
       log: createLogger({ write: () => undefined }),
       onSourceError: () => undefined,

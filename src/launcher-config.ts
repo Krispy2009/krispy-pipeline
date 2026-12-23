@@ -22,6 +22,11 @@ export const launcherConfigSchema = z.strictObject({
    */
   sweepMinutes: z.number().int().min(0).max(1440).default(5),
   /**
+   * How many `pickup` and `review` runs go at once, across all projects (#174). Each project has one write slot beside them
+   * whatever this says.
+   */
+  readSlots: z.number().int().min(1).max(8).default(2),
+  /**
    * A command the launcher runs when a ticket starts waiting for a person (#115), with `/bin/sh -c`. It is told what
    * happened through four `KRISPY_*` variables. Absent means nothing is run. It may hold a secret, so it is never logged.
    */

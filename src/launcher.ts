@@ -38,6 +38,7 @@ import {
   sessionToResume,
   type RunBranch,
   type Runner,
+  LANES,
   type RunnerCommand,
   type RunRequest,
   type RunResult,
@@ -49,7 +50,7 @@ import { waitFor } from "./usage-pause.js";
 /**
  * The launcher's main loop (ADR 0008). Events from every source pass one dedupe step, then for each one the launcher
  * re-reads the ticket through the `Tracker`, loads the ledger and asks `decide()` for the next step, then acts on it:
- * a run goes on a one-slot queue for the `Runner`, a handback is a comment, and a merge is the launcher's own merge
+ * a run goes on a queue with lanes for the `Runner` (#174), a handback is a comment, and a merge is the launcher's own merge
  * step. It imports only interfaces; `main.ts` chooses the implementations.
  *
  * An event is a doorbell, not the truth: nothing here reads an event's payload except to find the ticket it is about.
@@ -85,6 +86,8 @@ export interface LauncherDeps {
    * does the step it is owed. `0` or absent turns the timer off (`sweep()` still runs a round when asked).
    */
   sweepMs?: number;
+  /** How many `pickup` and `review` steps run at once, across all projects (#174). Default 2. */
+  readSlots?: number;
   /** Told when a ticket starts waiting for a person (#115). Absent: nothing is told. */
   notifier?: Notifier;
   /** Also tell the notifier when a ticket merges (#115). */
@@ -94,7 +97,7 @@ export interface LauncherDeps {
 export interface Launcher {
   /** Goes through the claims a launcher left behind, then starts every source. */
   start(): Promise<void>;
-  /** Stops every source, stops the run in flight and resolves once its ledger entry is written. Its claim is kept. */
+  /** Stops every source, stops every run in flight and resolves once their ledger entries are written. Their claims are kept. */
   stop(): Promise<void>;
   /** Handles one event. Rejects if it couldn't be handled, so the source delivers it again (at-least-once). */
   handle(event: LauncherEvent): Promise<void>;
@@ -116,7 +119,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const projects = new Map(deps.projects.map((project) => [project.repo.toLowerCase(), project]));
   const deduper = createDeduper();
   const abort = new AbortController();
-  const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }));
+  const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }), deps.readSlots);
   // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
   const merging = new Set<string>();
   // Follow-up tickets in progress, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
@@ -160,10 +163,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const retryWaits = new Map<string, ReturnType<typeof setTimeout>>();
   // The usage-limit pause (#109), in memory only: after a restart the requeued claims run, and the first to hit the limit
   // pauses again. `hits` is how many pauses in a row (it sets the next wait), `waiting` the requeued claims of the steps
-  // that hit the limit, `told` the tickets already commented on in this run of pauses.
+  // that hit the limit, `told` the tickets already commented on in this run of pauses. While `timer` is set, a further hit
+  // (another lane's run, #174) joins that pause and its `nextTry`.
   const usage = {
     hits: 0,
     timer: undefined as ReturnType<typeof setTimeout> | undefined,
+    nextTry: "",
     waiting: [] as Claim[],
     // The tickets marked busy while their step waits, one mark per pause.
     marks: [] as { project: Project; issue: number; ticket: string }[],
@@ -385,7 +390,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       }
     };
     // A step that runs Claude waits while the queue is paused for the usage limit (#109); a preview doesn't.
-    if (!queue.add({ key, run, pausable: true }, { front })) {
+    const lane = LANES[command] === "read" ? ("read" as const) : { write: claim.repo };
+    if (!queue.add({ key, ticket, lane, run, pausable: true }, { front })) {
       free(false);
       // A launcher that is stopping keeps the claim: that step is picked up at the next start.
       if (!taken && stopping === undefined) await release(claim, "a step that was never queued");
@@ -593,8 +599,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const limited = stopping === undefined && result !== undefined && ended === "failed" && result.failureCode === "usage-limit";
     const outcome = (stopping !== undefined && ended === "failed") || limited ? "cancelled" : ended;
     const failureCode = limited ? "usage-limit" : failureCodeFor(outcome, result, thrown, { repo, issue, command });
-    // The first run that didn't hit the limit starts the wait over (#109). A run that never got going says nothing.
-    if (!limited && result !== undefined && outcome !== "cancelled") {
+    // The first run that didn't hit the limit starts the wait over (#109). A run that never got going says nothing, and
+    // neither does one that ends during a pause: it was already going when another lane hit the limit (#174).
+    if (!limited && result !== undefined && outcome !== "cancelled" && !queue.paused) {
       usage.hits = 0;
       usage.told.clear();
     }
@@ -867,29 +874,31 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   function holdForUsageLimit(project: Project, claim: Claim, again: Claim | undefined): string {
     const ticket = `${claim.repo}:${claim.issue}`;
     queue.pause();
-    const wait = waitFor(usage.hits);
-    usage.hits++;
-    const nextTry = new Date(now() + wait).toISOString();
     busy.set(ticket, (busy.get(ticket) ?? 0) + 1);
     usage.marks.push({ project, issue: claim.issue, ticket });
     if (again !== undefined) usage.waiting.push(again);
-    clearTimeout(usage.timer);
-    usage.timer = setTimeout(() => {
-      usage.timer = undefined;
-      const work = chain.then(endUsagePause);
-      chain = work.catch((error: unknown) => log.error("couldn't end the usage-limit pause cleanly", { error }));
-    }, wait);
-    usage.timer.unref();
+    // Runs that hit the limit together are one pause, not two doublings (#174).
+    if (usage.timer === undefined) {
+      const wait = waitFor(usage.hits);
+      usage.hits++;
+      usage.nextTry = new Date(now() + wait).toISOString();
+      usage.timer = setTimeout(() => {
+        usage.timer = undefined;
+        const work = chain.then(endUsagePause);
+        chain = work.catch((error: unknown) => log.error("couldn't end the usage-limit pause cleanly", { error }));
+      }, wait);
+      usage.timer.unref();
+    }
     log.warn("Claude Code hit its usage limit; no Claude step starts until the wait is over", {
       mark: "cancelled",
       repo: claim.repo,
       issue: claim.issue,
       command: claim.command,
-      waitMinutes: Math.round(wait / 60_000),
-      nextTry,
+      waitMinutes: Math.round((Date.parse(usage.nextTry) - now()) / 60_000),
+      nextTry: usage.nextTry,
       waiting: usage.waiting.length,
     });
-    return nextTry;
+    return usage.nextTry;
   }
 
   /** The wait is over: the steps that hit the limit are checked against their tickets again and go first, then the queue runs. */
@@ -913,7 +922,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
           releaseAnswers(mark.project, mark.issue);
         }
       }
-      queue.resume();
+      // A run that was still going may have hit the limit while the claims were checked: that new pause stays.
+      if (usage.timer === undefined) queue.resume();
     }
   }
 
@@ -1182,8 +1192,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   // ---- The preview (#96) ----
 
   /**
-   * A project's preview for an approved, green head. It goes on the one-slot queue like a run, so it never runs beside Claude.
-   * The queue's key names the head, so a repeated doorbell or a sweep round while it waits adds nothing. The job reads the
+   * A project's preview for an approved, green head. It goes in its repo's write lane like a run that writes (#174). One that
+   * can publish to a phone runs `alone`, with no write job of any repo beside it, because the publish uses the Expo token
+   * (ADR 0012); whether it will publish is only known partway through, so a `phone` block is enough. The queue's key names the head, so a repeated doorbell or a sweep round while it waits adds nothing. The job reads the
    * ticket again and decides again before it builds anything, and one attempt per head is recorded whatever happens, so a
    * failed preview never holds up the merge.
    */
@@ -1196,6 +1207,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     previewing.add(ticket);
     const added = queue.add({
       key,
+      ticket,
+      lane: { write: repo },
+      ...(project.preview?.phone === undefined ? {} : { alone: true }),
       run: async () => {
         try {
           await runPreview(project, repo, issue, pr, sha);
@@ -1607,7 +1621,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // A step waiting out a usage limit keeps its claim, and runs at the next start.
     clearTimeout(usage.timer);
     usage.timer = undefined;
-    // Closed before the abort, so when the run in flight ends, no waiting step is started and recorded as a run that never
+    // Closed before the abort, so when a run in flight ends, no waiting step is started and recorded as a run that never
     // was. Their claims stay as they are, for the next start.
     queue.close();
     // Before waiting for the sources, so a run in flight is cut short by the launcher before a stop signal to the unit can

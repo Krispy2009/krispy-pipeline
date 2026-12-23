@@ -2,6 +2,7 @@
 sources: [polling]   # where events come from; every source feeds one dedupe step. Known: polling
 runner: local        # where Claude Code runs. Known: local (needs auth: byo-token on every project)
 sweepMinutes: 5      # every N minutes the launcher looks at every open ticket and does the step it is owed, so a missed event can't leave one forgotten. 0 turns it off; at most 1440
+readSlots: 2         # how many plans (`pickup`) and reviews run at once, across all projects: 1 to 8. Beside them, each project runs one `build`, `fix`, `sync` or preview at a time, whatever this says
 
 # A command the launcher runs when a ticket starts waiting for you, with /bin/sh -c. Left out, nothing runs. It gets
 # KRISPY_KIND (plan, question, handback, not-started, merge-refused or merged), KRISPY_REPO, KRISPY_NUMBER (the ticket) and KRISPY_URL.

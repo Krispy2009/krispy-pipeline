@@ -64,8 +64,9 @@ allowedTools:
 # Run by the launcher, not by the agent, so they need no `allowedTools` rule. They run in order, in the run's fresh
 # worktree, before Claude starts, for `build`, `fix` and `sync` runs only (a `sync` merges the default branch into a conflicting PR,
 # so it runs them too, migrations included): `pickup` and `review` runs skip them, so a broken list can't stop those. Each command is run with `/bin/sh -c`, with stdin closed, and with the launcher's environment minus
-# every GitHub token variable (GH_TOKEN, GITHUB_TOKEN, GH_HOST, ...), plus SLOT=1 for ${SLOT}. The launcher runs one job at
-# a time, so every ticket of a project shares slot 1 and its containers. They share the run's `limits.runMinutes` with
+# every GitHub token variable (GH_TOKEN, GITHUB_TOKEN, GH_HOST, ...), plus SLOT=1 for ${SLOT}. The launcher runs one build,
+# fix or sync of a project at a time, so every ticket of a project shares slot 1 and its containers. Other projects run at
+# the same time, so no two may share a port, a database or containers. They share the run's `limits.runMinutes` with
 # Claude. If one fails or times out, the run stops there: later commands and Claude never start, the log names the command
 # and shows its output (token removed), and the ticket gets a comment saying what to do. A process a command leaves
 # running in the background is stopped when that command ends, so use `docker compose up -d`, not `&`. One that detaches

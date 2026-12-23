@@ -56,6 +56,18 @@ export const RUNS_SETUP: Readonly<Record<RunnerCommand, boolean>> = {
 };
 
 /**
+ * The queue lane of each step (#174). A `read` step changes no code and runs no `setup`, so several run at once; a `write`
+ * step takes its project's one write slot. A `Record`, so a step added later doesn't compile until someone decides.
+ */
+export const LANES: Readonly<Record<RunnerCommand, "read" | "write">> = {
+  pickup: "read",
+  build: "write",
+  review: "read",
+  fix: "write",
+  sync: "write",
+};
+
+/**
  * Which steps keep their uncommitted edits when they stop to ask a question (#77), run out of time or crash (#124), hit the
  * usage limit or are refused a command (#153). The steps that write code do: a restarted `build` or `fix` finds them again. `pickup` writes only its plan, and a `review`
  * must start fresh. A `sync` keeps none (#66): a patch taken in the middle of a merge holds all of the default branch's changes but not the merge, so restoring it

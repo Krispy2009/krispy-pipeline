@@ -1,11 +1,21 @@
 /**
- * A first-in, first-out queue with one slot (#14): at most one job runs at a time. A job whose key is already queued or
- * running isn't added again, so a repeated doorbell can't start the same step twice.
+ * The launcher's job queue (#14, #174): one line of waiting jobs, started in lanes. A `read` job takes one of the shared
+ * read slots; a `write` job takes its repo's one write slot. Two jobs of one ticket never run at once. A job marked `alone`
+ * runs with no write job of any repo beside it. A job whose key is already queued or running isn't added again, so a
+ * repeated doorbell can't start the same step twice.
  */
+
+/** Where a job runs: a shared read slot, or the one write slot of a repo. */
+export type Lane = "read" | { write: string };
 
 export interface Job {
   /** Names the step: the same ticket, command and head give the same key. */
   key: string;
+  /** `repo:issue`. Two jobs of one ticket never run at once, whatever their lanes. */
+  ticket: string;
+  lane: Lane;
+  /** A write job that no write job of any repo may run beside (#174: a preview that can publish to a phone). */
+  alone?: boolean;
   /** While the queue is paused (#109), a pausable job waits and any other job still runs. */
   pausable?: boolean;
   run(): Promise<void>;
@@ -19,52 +29,86 @@ export interface Queue {
   /** Lets pausable jobs start again. */
   resume(): void;
   readonly paused: boolean;
-  /** Drops queued jobs that haven't started and refuses new ones. The running job is left to finish. */
+  /** Drops queued jobs that haven't started and refuses new ones. Running jobs are left to finish. */
   close(): void;
   /** Resolves when nothing is queued or running. */
   idle(): Promise<void>;
+  /** Jobs queued or running. */
   readonly size: number;
 }
 
-export function createQueue(onError: (error: unknown, job: Job) => void = () => undefined): Queue {
+/** How many read jobs run at once unless the launcher's config says otherwise. */
+export const DEFAULT_READ_SLOTS = 2;
+
+export function createQueue(
+  onError: (error: unknown, job: Job) => void = () => undefined,
+  readSlots: number = DEFAULT_READ_SLOTS,
+): Queue {
   const waiting: Job[] = [];
+  const running = new Set<Job>();
   const keys = new Set<string>();
-  let running = false;
   let closed = false;
   let paused = false;
   let waiters: (() => void)[] = [];
 
-  /** The next job allowed to start: the first one, or while paused the first that isn't pausable. */
+  /**
+   * The first waiting job that may start. The line is read in order: a job held back by anything but the pause keeps the
+   * later jobs of its ticket behind it, and an `alone` job held only by busy write lanes keeps every later write job behind
+   * it, so it can't be starved.
+   */
   const takeNext = (): Job | undefined => {
-    const at = paused ? waiting.findIndex((job) => job.pausable !== true) : 0;
-    return at < 0 ? undefined : waiting.splice(at, 1)[0];
+    const busy = [...running];
+    const reading = busy.filter((job) => job.lane === "read").length;
+    const writing = new Set(busy.flatMap((job) => (job.lane === "read" ? [] : [job.lane.write])));
+    const aloneRunning = busy.some((job) => job.alone === true);
+    const tickets = new Set(busy.map((job) => job.ticket));
+    let aloneWaiting = false;
+    for (const [at, job] of waiting.entries()) {
+      const held = job.pausable === true && paused;
+      let free: boolean;
+      if (tickets.has(job.ticket)) free = false;
+      else if (job.lane === "read") free = reading < readSlots;
+      else if (aloneWaiting || aloneRunning) free = false;
+      else if (job.alone === true) {
+        free = writing.size === 0;
+        if (!free && !held) aloneWaiting = true;
+      } else free = !writing.has(job.lane.write);
+      if (free && !held) {
+        waiting.splice(at, 1);
+        return job;
+      }
+      if (!free || !held) tickets.add(job.ticket);
+    }
+    return undefined;
   };
 
   const settle = (): void => {
-    if (running || waiting.length > 0) return;
+    if (running.size > 0 || waiting.length > 0) return;
     const done = waiters;
     waiters = [];
     for (const resolve of done) resolve();
   };
 
-  const pump = async (): Promise<void> => {
-    if (running) return;
-    running = true;
-    for (let job = takeNext(); job !== undefined; job = takeNext()) {
+  const start = async (job: Job): Promise<void> => {
+    running.add(job);
+    try {
+      await job.run();
+    } catch (err) {
       try {
-        await job.run();
-      } catch (err) {
-        try {
-          onError(err, job);
-        } catch {
-          // The error handler must not stop the queue.
-        }
-      } finally {
-        keys.delete(job.key);
+        onError(err, job);
+      } catch {
+        // The error handler must not stop the queue.
       }
+    } finally {
+      running.delete(job);
+      keys.delete(job.key);
+      pump();
+      settle();
     }
-    running = false;
-    settle();
+  };
+
+  const pump = (): void => {
+    for (let job = takeNext(); job !== undefined; job = takeNext()) void start(job);
   };
 
   return {
@@ -73,7 +117,7 @@ export function createQueue(onError: (error: unknown, job: Job) => void = () => 
       keys.add(job.key);
       if (options?.front === true) waiting.unshift(job);
       else waiting.push(job);
-      void pump();
+      pump();
       return true;
     },
     pause() {
@@ -81,7 +125,7 @@ export function createQueue(onError: (error: unknown, job: Job) => void = () => 
     },
     resume() {
       paused = false;
-      void pump();
+      pump();
     },
     get paused() {
       return paused;
@@ -96,7 +140,7 @@ export function createQueue(onError: (error: unknown, job: Job) => void = () => 
       settle();
     }),
     get size() {
-      return waiting.length + (running ? 1 : 0);
+      return waiting.length + running.size;
     },
   };
 }

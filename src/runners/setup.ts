@@ -12,7 +12,7 @@ import { runChild, type ChildExit, type StopReason } from "./child.js";
  * `gh` for it.
  */
 
-/** The value of `SLOT`. The queue runs one job at a time, so every run of a project can share one set of containers. */
+/** The value of `SLOT`. The queue runs one write job per project at a time (#174), so every run of a project that uses `setup` can share one set of containers. */
 export const SETUP_SLOT = "1";
 /** How much of a command's output is kept for the log, for stdout and for stderr each. */
 export const OUTPUT_TAIL = 4096;

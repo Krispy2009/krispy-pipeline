@@ -211,6 +211,7 @@ export async function main(deps: MainDeps = {}): Promise<Launcher> {
     projects,
     log,
     sweepMs: config.sweepMinutes * 60_000,
+    readSlots: config.readSlots,
   });
   late.launcher = launcher;
 
