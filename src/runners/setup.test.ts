@@ -10,9 +10,27 @@ import type { ProcessRef } from "../state.js";
 import { makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { LocalRunner, type LocalRunnerOptions } from "./local.js";
 import { SAVED_COPY, SAVED_DIR, savedPath } from "./saved.js";
+import { runShellCommand } from "./setup.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
 // The project's `setup` commands (#76), run by `LocalRunner` with real `sh` and the fake Claude.
+
+describe("runShellCommand (#117)", () => {
+  it("gives the command exactly the environment it was passed, so no SLOT unless the caller adds one", async () => {
+    const { exit, stdout } = await runShellCommand({
+      command: 'echo "slot=$SLOT only=$ONLY"',
+      cwd: process.cwd(),
+      env: { PATH: process.env.PATH ?? "", ONLY: "this" },
+      timeoutMs: 10_000,
+      graceMs: 300,
+      signal: new AbortController().signal,
+      redactText: (text) => text,
+      log: () => undefined,
+    });
+    expect(exit.code).toBe(0);
+    expect(stdout).toBe("slot= only=this\n");
+  });
+});
 
 const FAKE_CLAUDE = fileURLToPath(new URL("../testing/fake-claude.mjs", import.meta.url));
 // Built at run time: a token-shaped literal in the source is what gitleaks looks for.

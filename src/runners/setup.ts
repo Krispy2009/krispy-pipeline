@@ -1,6 +1,6 @@
 import { scrubbedEnv } from "../github/token.js";
 import type { ProcessRef } from "../state.js";
-import { runChild, type StopReason } from "./child.js";
+import { runChild, type ChildExit, type StopReason } from "./child.js";
 
 /**
  * A project's `setup` commands (#76): install packages, start the database, migrate. The launcher runs them, in order,
@@ -45,6 +45,44 @@ function keep(tail: string, chunk: string, redactText: (text: string) => string)
   return redactText(tail + chunk).slice(-OUTPUT_TAIL);
 }
 
+export interface ShellOptions {
+  command: string;
+  cwd: string;
+  /** The whole environment the command gets. The caller removes the token from it. */
+  env: NodeJS.ProcessEnv;
+  timeoutMs: number;
+  graceMs: number;
+  signal: AbortSignal;
+  redactText: (text: string) => string;
+  onProcess?: (process: ProcessRef) => Promise<void>;
+  log: (message: string) => void;
+}
+
+/** Runs one command with `/bin/sh -c` and keeps the redacted tail of what it printed. */
+export async function runShellCommand(options: ShellOptions): Promise<{ exit: ChildExit; stdout: string; stderr: string }> {
+  let stdout = "";
+  let stderr = "";
+  const exit = await runChild({
+    bin: "/bin/sh",
+    args: ["-c", options.command],
+    cwd: options.cwd,
+    env: options.env,
+    timeoutMs: options.timeoutMs,
+    graceMs: options.graceMs,
+    signal: options.signal,
+    redactText: options.redactText,
+    onStdout: (chunk) => {
+      stdout = keep(stdout, chunk, options.redactText);
+    },
+    onStderr: (chunk) => {
+      stderr = keep(stderr, chunk, options.redactText);
+    },
+    ...(options.onProcess === undefined ? {} : { onProcess: options.onProcess }),
+    log: options.log,
+  });
+  return { exit, stdout, stderr };
+}
+
 /** Runs the commands one after another and stops at the first that doesn't succeed. */
 export async function runSetup(options: SetupOptions): Promise<SetupResult> {
   const env = { ...scrubbedEnv(options.baseEnv), SLOT: SETUP_SLOT };
@@ -55,23 +93,14 @@ export async function runSetup(options: SetupOptions): Promise<SetupResult> {
     if (options.signal.aborted) return { kind: "stopped", reason: "cancelled", command, position, total, stdout: "", stderr: "" };
     if (left <= 0) return { kind: "stopped", reason: "timeout", command, position, total, stdout: "", stderr: "" };
 
-    let stdout = "";
-    let stderr = "";
-    const exit = await runChild({
-      bin: "/bin/sh",
-      args: ["-c", command],
+    const { exit, stdout, stderr } = await runShellCommand({
+      command,
       cwd: options.cwd,
       env,
       timeoutMs: left,
       graceMs: options.graceMs,
       signal: options.signal,
       redactText: options.redactText,
-      onStdout: (chunk) => {
-        stdout = keep(stdout, chunk, options.redactText);
-      },
-      onStderr: (chunk) => {
-        stderr = keep(stderr, chunk, options.redactText);
-      },
       ...(options.onProcess === undefined ? {} : { onProcess: options.onProcess }),
       log: options.log,
     });

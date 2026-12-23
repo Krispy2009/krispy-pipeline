@@ -5,7 +5,10 @@ import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.
 import {
   BranchInTheWayError,
   changedFiles,
+  createCheckWorktree,
   createWorktree,
+  ignoresKrispyDir,
+  removeCheckWorktree,
   localBranches,
   originMatches,
   originUrl,
@@ -48,6 +51,28 @@ describe("originMatches", () => {
     "",
   ])("rejects %s", (url) => {
     expect(originMatches(url, "acme/widgets")).toBe(false);
+  });
+});
+
+describe("the project check's worktree (#117)", () => {
+  it("is detached at the default branch, makes no branch, and is removed", async () => {
+    const before = await localBranches(repo.workdir, env);
+    const path = await createCheckWorktree(repo.workdir, env);
+    expect(git(path, "rev-parse", "HEAD")).toBe(repo.trunkSha);
+    expect(git(path, "rev-parse", "--abbrev-ref", "HEAD")).toBe("HEAD");
+    expect(await localBranches(repo.workdir, env)).toEqual(before);
+    await removeCheckWorktree(repo.workdir, env);
+    expect(existsSync(path)).toBe(false);
+  });
+
+  it("says whether .krispy/ is ignored, with or without the folder, and never adds the line", async () => {
+    expect(await ignoresKrispyDir(repo.workdir, env)).toBe(false);
+    await createCheckWorktree(repo.workdir, env);
+    expect(await ignoresKrispyDir(repo.workdir, env)).toBe(false);
+    writeFileSync(join(repo.workdir, ".git", "info", "exclude"), ".krispy/\n");
+    expect(await ignoresKrispyDir(repo.workdir, env)).toBe(true);
+    await removeCheckWorktree(repo.workdir, env);
+    expect(await ignoresKrispyDir(repo.workdir, env)).toBe(true);
   });
 });
 

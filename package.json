@@ -16,7 +16,8 @@
     "build": "tsc -p tsconfig.build.json && node scripts/write-version.mjs",
     "start": "pnpm build && node dist/main.js",
     "stats": "tsc -p tsconfig.build.json && node dist/stats.js",
-    "status": "tsc -p tsconfig.build.json && node dist/status.js"
+    "status": "tsc -p tsconfig.build.json && node dist/status.js",
+    "check-project": "tsc -p tsconfig.build.json && node dist/doctor.js"
   },
   "dependencies": {
     "yaml": "^2.9.1",

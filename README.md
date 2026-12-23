@@ -68,6 +68,26 @@ The flow for one ticket: you add the trigger label → `/pickup` posts a plan �
 2. Copy `config/project.example.yaml` to `~/.config/krispy-pipeline/projects/<id>.yaml` and fill it in. Set `auth: byo-token` and your numeric user ID in `commandUserIds`. All projects must share one `triggerLabel`.
 3. Optional: copy `config/launcher.example.yaml` to `~/.config/krispy-pipeline/launcher.yaml`. Without it you get `sources: [polling]` and `runner: local`.
 4. Install the commands the runs use: `./scripts/install-commands.sh`. To run the launcher as a service, `./scripts/install.sh` does this for you.
+5. Check the project before its first ticket: `pnpm check-project <id>` (see "Check a project").
+
+**Check a project**
+
+`pnpm check-project <id>` tries one project's settings the way a build would and prints one line per check: ✅ passed, ❌ failed with what to do, ⏭️ skipped because something it needs failed. It exits 0 only when every check passes, 1 otherwise, and 2 for bad arguments. It fixes nothing and never starts Claude Code.
+
+It checks that:
+
+- the settings load, the launcher would accept them and the id exists;
+- the workdir is a clone whose origin is the repo, and `.krispy/` is ignored in it (the launcher adds that line itself on its first run, so a clone it has never used shows ❌);
+- the GitHub token can be read, and `claude` is on your terminal's `PATH` (the service has its own, so this doesn't prove the service finds it);
+- `allowedTools` passes the runner's checks and holds the merge rule a conflict fix needs;
+- the `setup` commands, then each `checks` command, succeed in a fresh, detached copy of the default branch, which is removed afterwards;
+- each `checks` command, and `git rm`, is allowed by a rule, and names the rule to add if not. A `checks` entry must be one command, and an empty list fails.
+
+**It runs your real `setup`**, with `SLOT=1`, so it can start containers and run migrations on the same database the launcher's builds use. **Run it while the launcher is idle** (`pnpm status`); the command doesn't check that. Setup and checks share `limits.runMinutes`, and the commands get no GitHub token in their environment, though like `setup` this is not a sandbox.
+
+The rule matching is our reading of Claude Code's `Bash(...)` rules, not its own code. It reports any joined, piped or redirected command as not covered, although Claude Code may allow one whose every part is allowed.
+
+**The output names real repos. Never commit it**, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002). It goes to stdout only.
 
 **Try it in a terminal**
 
