@@ -56,6 +56,8 @@ export interface OpenThread {
   reviewId?: number;
   /** A link the launcher built from the repo, the PR number and the comment ID: never from any text. */
   url?: string;
+  /** The first comment is a `[non-blocking]` finding marked as belonging outside the PR (#176). Its text isn't kept. */
+  outOfScope?: true;
 }
 
 /** A thread the launcher may work: one that belongs to a verdict review in the ledger. */
@@ -63,6 +65,7 @@ export interface ReviewerThread {
   id: string;
   commentId: number;
   url: string;
+  outOfScope?: true;
 }
 
 export interface PrState {
@@ -130,9 +133,10 @@ export interface TicketState {
  * `sync` (#66) merges the default branch into a PR whose head conflicts with it. It is a Claude run like `fix`, on the PR's
  * head branch, and it always leads to a new review.
  *
- * `followup` (#85) is the launcher's own record of the one ticket it opens for the review findings an approved PR still
- * has open. A record without `followUp.issue` says "about to open", written before the ticket is created; one with it says
- * "opened". It is its own command so no check that looks for a hand-back or a run ever sees it.
+ * `followup` (#85, #176) is the launcher's own record of moving the review findings an approved PR still has open to the
+ * project's rolling list (before #176, to a ticket of their own). A record without `followUp.issue` says "about to move",
+ * written before anything is posted; one with it says "moved". It is its own command so no check that looks for a
+ * hand-back or a run ever sees it.
  *
  * `preview` (#96) is the launcher's own record of one preview attempt for a PR head: the screenshots and phone update comment,
  * if it posted one, in `commentIds`, and the head in `headSha`. `done` or `failed`, never `cancelled`: one record per head ends
@@ -145,8 +149,13 @@ export interface FollowUpRecord {
   pr: number;
   /** The node IDs of the threads the ticket covers. */
   threads: string[];
-  /** The ticket, once it exists. */
+  /** The issue the threads are moved to, once it is done. */
   issue?: number;
+  /**
+   * The findings go to the project's rolling list (#176). Absent on a record from before that, whose issue is a ticket of
+   * its own for this PR.
+   */
+  list?: true;
 }
 export type RunOutcome = "done" | "question" | "failed" | "timeout" | "cancelled";
 
@@ -191,7 +200,7 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
  * - `checks-failing`, `checks-stuck`: an approved head whose checks fail, or stay pending for over an hour;
  * - `conflict-no-reviews`, `conflict-left`: a conflicting PR with no review left to check a `sync`, or one a `sync` left
  *   conflicting;
- * - `followup-failed`, `followup-new`: the follow-up ticket couldn't be finished, or threads opened after it was made;
+ * - `followup-failed`, `followup-new`: the findings couldn't be moved, or threads opened after they were;
  * - `phone-check` (#100): the merge of an approved head waits for a person to comment `/checked` on the PR.
  */
 export const HANDBACK_KINDS = [

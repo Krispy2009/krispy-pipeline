@@ -34,6 +34,8 @@ export interface FakeThread {
   id?: string;
   commentId?: number;
   reviewId?: number;
+  /** The first comment's text (#176). Left out, the answer has none. */
+  body?: string;
 }
 
 /** Which write the next call of that kind fails with (#85): `issue-lost` creates the issue and then loses the answer. */
@@ -251,6 +253,7 @@ export class FakeGitHub implements GitHubClient {
         nodes: [
           {
             databaseId: thread.commentId ?? 8000 + start + offset,
+            ...(thread.body === undefined ? {} : { body: thread.body }),
             pullRequestReview: thread.reviewId === undefined ? null : { databaseId: thread.reviewId },
           },
         ],
@@ -278,10 +281,12 @@ export class FakeGitHub implements GitHubClient {
     if (rest === "/issues") {
       // GitHub filters by label; an issue with none (a follow-up ticket, #85) isn't listed for one.
       const label = query.get("labels")?.toLowerCase();
+      const state = query.get("state") ?? "open";
+      const inState = repo.issues.filter((i) => state === "all" || ((i as { state?: string }).state ?? "open") === state);
       const wanted =
         label === undefined
-          ? repo.issues
-          : repo.issues.filter((i) => ((i as { labels?: { name: string }[] }).labels ?? []).some((l) => l.name.toLowerCase() === label));
+          ? inState
+          : inState.filter((i) => ((i as { labels?: { name: string }[] }).labels ?? []).some((l) => l.name.toLowerCase() === label));
       return page(wanted, query);
     }
     if (rest === "/issues/comments") {

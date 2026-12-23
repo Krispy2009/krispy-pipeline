@@ -27,6 +27,10 @@ export class FakeTracker implements Tracker {
   readonly states = new Map<number, TicketState>();
   readonly trace: string[];
   readonly comments: { number: number; body: string }[] = [];
+  /** The IDs `comment` gave out, in the order of `comments`. */
+  private readonly commentIds: number[] = [];
+  /** The rolling lists of findings `openIssue` made (#176). `findFindingsList` answers with the lowest open one. */
+  readonly lists: { number: number; open: boolean }[] = [];
   readonly labels: { number: number; label: string }[] = [];
   readonly writes: string[] = [];
   readonly merges: { number: number; options: MergeOptions }[] = [];
@@ -42,15 +46,25 @@ export class FakeTracker implements Tracker {
   readonly labelledBys = new Map<number, LabelledBy | Error>();
   /** The repos `openTickets` was asked about, in order. */
   readonly listed: string[] = [];
-  /** The follow-up tickets `openIssue` made (#85), and the PR each is for, read from the marker in its body. */
-  readonly openedIssues: { number: number; pr: number | undefined; title: string; body: string }[] = [];
-  /** What `findOpenedIssue` answers per PR. `openIssue` adds to it, as the real tracker's search would find it. */
+  /** Every issue `openIssue` made besides the digest: the lists of findings (#176). */
+  readonly openedIssues: { number: number; title: string; body: string }[] = [];
+  /** What `findOpenedIssue` answers per PR: the follow-up tickets from before #176. */
   readonly existingIssues = new Map<number, number>();
   /** Every reply left in a thread, and every thread resolved, in order (#85). */
   readonly threadReplies: { pr: number; commentId: number; body: string }[] = [];
   readonly resolvedThreads: string[] = [];
   /** The next write of that kind rejects, once. `issue-lost` makes the ticket and then loses the answer. */
-  readonly failNext: { issue?: Error; issueLost?: Error; reply?: Error; resolve?: Error; find?: Error } = {};
+  readonly failNext: {
+    issue?: Error;
+    issueLost?: Error;
+    reply?: Error;
+    resolve?: Error;
+    find?: Error;
+    findList?: Error;
+    findMoved?: Error;
+    comment?: Error;
+    commentLost?: Error;
+  } = {};
   private nextIssueNumber = 900;
   reads = 0;
   failNextRead = false;
@@ -102,10 +116,31 @@ export class FakeTracker implements Tracker {
     if (found instanceof Error) throw found;
     return found;
   }
+  private takeFailure(kind: keyof FakeTracker["failNext"]): void {
+    const error = this.failNext[kind];
+    if (error === undefined) return;
+    delete this.failNext[kind];
+    throw error;
+  }
   async comment(_repo: string, number: number, body: string): Promise<number> {
     this.writes.push("comment");
+    this.takeFailure("comment");
     this.comments.push({ number, body });
-    return this.nextId++;
+    const id = this.nextId++;
+    this.commentIds.push(id);
+    this.takeFailure("commentLost");
+    return id;
+  }
+  async findFindingsList(): Promise<number | undefined> {
+    this.trace.push("findFindingsList");
+    this.takeFailure("findList");
+    return this.lists.filter((list) => list.open).map((list) => list.number).sort((a, b) => a - b)[0];
+  }
+  async findMovedComment(_repo: string, issue: number, pr: number): Promise<number | undefined> {
+    this.trace.push("findMovedComment");
+    this.takeFailure("findMoved");
+    const index = this.comments.findIndex((comment) => comment.number === issue && comment.body.split("\n").includes(`<!-- krispy:moved pr=${pr} -->`));
+    return index === -1 ? undefined : this.commentIds[index];
   }
   async addLabel(_repo: string, number: number, label: string): Promise<void> {
     this.writes.push("label");
@@ -118,29 +153,16 @@ export class FakeTracker implements Tracker {
       return this.digest.issue;
     }
     this.writes.push("issue");
-    if (this.failNext.issue !== undefined) {
-      const error = this.failNext.issue;
-      delete this.failNext.issue;
-      throw error;
-    }
+    this.takeFailure("issue");
     const number = this.nextIssueNumber++;
-    const pr = /<!-- krispy:followup pr=(\d+) -->/.exec(body)?.[1];
-    this.openedIssues.push({ number, pr: pr === undefined ? undefined : Number(pr), title, body });
-    if (pr !== undefined) this.existingIssues.set(Number(pr), number);
-    if (this.failNext.issueLost !== undefined) {
-      const error = this.failNext.issueLost;
-      delete this.failNext.issueLost;
-      throw error;
-    }
+    this.openedIssues.push({ number, title, body });
+    this.lists.push({ number, open: true });
+    this.takeFailure("issueLost");
     return number;
   }
   async findOpenedIssue(_repo: string, pr: number): Promise<number | undefined> {
     this.trace.push("findOpenedIssue");
-    if (this.failNext.find !== undefined) {
-      const error = this.failNext.find;
-      delete this.failNext.find;
-      throw error;
-    }
+    this.takeFailure("find");
     return this.existingIssues.get(pr);
   }
   /** The digest issue as GitHub would show it (#175): `openIssue` makes it, `editIssueBody` changes its body. */

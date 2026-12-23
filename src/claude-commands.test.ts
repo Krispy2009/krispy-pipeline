@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
+import { isOutOfScope, OUT_OF_SCOPE_MARKER } from "./markers.js";
 import { MAX_PLAN_SCREENS, planScreens } from "./preview/plan-screens.js";
 import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
@@ -308,9 +309,9 @@ describe("the commands in claude/", () => {
       expect(description).not.toContain("ask before deferring any");
     });
 
-    it("defers only on an answer, and says which left-open findings the follow-up ticket won't hold (#108)", () => {
+    it("defers only on an answer, and says which left-open findings the list won't hold (#108)", () => {
       expect(section(5)).toMatch(/Deferred with your agreement:[^\n]*only in a run restarted with `answers=`/);
-      expect(section(5)).toMatch(/A body finding left open has no thread, so its line also says it won't be in the follow-up ticket/);
+      expect(section(5)).toMatch(/A body finding left open has no thread, so its line also says it won't be in the findings list/);
       expect(section(6)).toMatch(/what you left open and why \(name any that had no thread/);
     });
 
@@ -670,6 +671,25 @@ describe("the commands in claude/", () => {
       expect(text).toMatch(/Work \*\*only\*\* the unresolved threads whose first comment's `pullRequestReview.databaseId` is one of those IDs/);
       expect(text).toContain("⏭️ Left open: <reason>");
       expect(text).toMatch(/The ask-first rule for a `\[blocking\]` finding doesn't change/);
+    });
+  });
+
+  describe("findings marked as outside the PR (#176)", () => {
+    const read = (file: string): string => readFileSync(join(root, file), "utf8");
+
+    it("has the reviewer end an out-of-scope non-blocking finding with exactly the line the launcher reads", () => {
+      const text = read("claude/agents/pr-reviewer.md");
+      const shown = /\*\*Mark a finding that belongs outside this PR\.\*\*[^]*?```\n\s*(<!--[^\n]*-->)\n/.exec(text)?.[1] ?? "";
+      expect(isOutOfScope(`**[non-blocking]** 🟡 Later.\n\n${shown}`)).toBe(true);
+      expect(text).toMatch(/Never put it on a `\[blocking\]` finding/);
+      expect(text).toMatch(/when you aren't sure: an unmarked finding gets the fix run/);
+    });
+
+    it("has the fixer fix small in-scope findings, and leave a marked one open", () => {
+      const text = read("claude/commands/fix-review.md");
+      expect(text).toContain("**Fix a small in-scope `[non-blocking]` finding, polish included.**");
+      expect(text).toContain(`\`${OUT_OF_SCOPE_MARKER}\``);
+      expect(text).toMatch(/A thread without that line is judged on its merits/);
     });
   });
 
@@ -1165,6 +1185,7 @@ describe("the commands in claude/", () => {
       "<!-- krispy:result=blocked -->",
       "<!-- krispy:result=pr pr=<number> -->",
       "<!-- krispy:result=question -->",
+      "<!-- krispy:scope=outside -->",
       "<!-- krispy:verdict=<verdict> sha=<head> -->",
       "<!-- krispy:verdict=approve sha=<sha> -->",
       "<!-- krispy:verdict=approve|changes sha=<headRefOid> -->",

@@ -1,72 +1,70 @@
 import type { ReviewerThread } from "./state.js";
 
 /**
- * The follow-up ticket the launcher opens for the review findings an approved PR still has open (#85), and the reply it
- * leaves on each thread. Pure: no I/O.
+ * Where the launcher puts the review findings an approved PR still has open (#85, #176): one rolling issue per project,
+ * with one comment per PR, and the reply it leaves on each thread. Pure: no I/O.
  *
  * Fixed words only. A finding's text is untrusted (ADR 0003), so nothing from a thread, a review or the PR's description
- * is ever copied here: the ticket holds the repo, the PR number, and a link to each thread, all of which the launcher
- * built itself from validated values. Whoever picks the ticket up reads the findings by following the links.
+ * is ever copied here: the issue and its comments hold the repo, the PR number, and a link to each thread, all of which
+ * the launcher built itself from validated values. Whoever picks an item up reads the finding by following the link.
  */
 
-/** The line that ends the ticket's body. `findOpenedIssue` looks for it, with the token's own user ID, to find the ticket again. */
+/** The line that ends the rolling issue's body. With the token's own user ID, it is how the issue is found again. */
+export const FINDINGS_MARKER = "<!-- krispy:findings -->";
+
+export const FINDINGS_TITLE = "Review findings left for later";
+
+/**
+ * True when the **last non-empty line** of `body` is the findings marker, so an issue that only quotes it elsewhere is
+ * still a ticket. Such an issue never starts a step, whoever wrote it: this can only refuse work.
+ */
+export function isFindingsList(body: string | null | undefined): boolean {
+  const last = (body ?? "").trimEnd().split("\n").at(-1) ?? "";
+  return last.trim() === FINDINGS_MARKER;
+}
+
+export function findingsListBody(): string {
+  return [
+    "## 👀 Read this first",
+    "",
+    "**💡 What this is**",
+    "A running list of review findings that approved PRs left open. Each PR adds one comment with links to its findings.",
+    "",
+    "**🔄 What changes for you**",
+    "- Nothing here is built by itself, even with a trigger label. Make a ticket from an item when it is worth one.",
+    "- Close this issue when you have dealt with it. The next leftovers start a new one.",
+    "",
+    "The launcher wrote this in fixed words. The findings themselves are in the linked threads.",
+    "",
+    FINDINGS_MARKER,
+  ].join("\n");
+}
+
+/** The line that ends a PR's comment on the rolling issue. It stops a restart from adding the same PR twice. */
+export function movedMarker(pr: number): string {
+  return `<!-- krispy:moved pr=${pr} -->`;
+}
+
+export function movedComment(repo: string, pr: number, threads: readonly ReviewerThread[]): string {
+  const count = threads.length === 1 ? "one finding" : `${threads.length} findings`;
+  return [
+    `**PR https://github.com/${repo}/pull/${pr}** was approved with ${count} left open:`,
+    "",
+    ...threads.map((thread) => `- ${thread.url}`),
+    "",
+    movedMarker(pr),
+  ].join("\n");
+}
+
+/**
+ * The line that ended the body of the one-ticket-per-PR follow-up (#85). Nothing writes it any more, but a PR that was
+ * partway through when this changed is finished with the ticket it already has.
+ */
 export function followUpMarker(pr: number): string {
   return `<!-- krispy:followup pr=${pr} -->`;
 }
 
-export function followUpTitle(pr: number): string {
-  return `Settle the review findings left open on PR #${pr}`;
-}
-
-/** The ticket body, in the shape of `.github/ISSUE_TEMPLATE/agent-task.md`: a section for a person, then the contract. */
-export function followUpBody(repo: string, pr: number, threads: readonly ReviewerThread[]): string {
-  const prLink = `https://github.com/${repo}/pull/${pr}`;
-  const count = threads.length === 1 ? "one finding" : `${threads.length} findings`;
-  return [
-    "## 👀 Read this first",
-    "",
-    "**💡 What's going on**",
-    `The reviewer approved PR #${pr} but left ${count} open, and ${threads.length === 1 ? "it was" : "they were"} not settled. This ticket holds ${threads.length === 1 ? "it" : "them"} so the PR can merge without losing ${threads.length === 1 ? "it" : "them"}.`,
-    "",
-    "**🔄 What changes for you**",
-    "",
-    "| | |",
-    "|---|---|",
-    "| The PR | Merges, with these findings tracked here |",
-    "| This ticket | Holds each one until it is fixed or rejected |",
-    "",
-    "**🗣️ Worth talking about**",
-    "- The launcher wrote this ticket in fixed words. The findings themselves are in the linked threads.",
-    "- It has no trigger label, so nothing starts by itself. Add the label when you want it built.",
-    "",
-    "---",
-    "",
-    "## Current thinking",
-    "",
-    `**Problem:** The reviewer's findings on ${prLink} were still open when it was approved.`,
-    "",
-    "**Why now:** They are written down here so they aren't lost with the merged PR.",
-    "",
-    "**Approach:** Read each linked thread, then fix the finding in a new PR, or reject it with a reason on this ticket.",
-    "",
-    "## Acceptance",
-    "",
-    ...threads.map((thread) => `- [ ] The finding in ${thread.url} is fixed, or rejected with a reason`),
-    "",
-    "## Blockers",
-    "",
-    "None",
-    "",
-    "## Out of scope",
-    "",
-    "- Anything the linked threads don't raise",
-    "",
-    followUpMarker(pr),
-    "",
-  ].join("\n");
-}
-
-/** What the launcher says in a thread it moved to the ticket. The reviewer reads `🎫 Moved to #<n>` and doesn't raise it again. */
+/** What the launcher says in a thread it moved. The reviewer reads `🎫 Moved to #<n>` and doesn't raise it again. */
 export function threadReply(issue: number): string {
   return `🎫 Moved to #${issue}. This finding is tracked there, so this thread is resolved.`;
 }

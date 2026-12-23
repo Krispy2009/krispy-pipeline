@@ -4674,6 +4674,54 @@ describe("findings left open on an approval (#85)", () => {
     });
   });
 
+  describe("findings marked as outside the PR (#176)", () => {
+    const marked = (thread: OpenThread): OpenThread => ({ ...thread, outOfScope: true });
+
+    it("every reviewer thread marked → moved with no extra fix", () => {
+      expect(act(withThreads([marked(A), marked(B)]))).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }, { id: "PRRT_b" }] });
+    });
+
+    it("one unmarked thread → the extra fix once, then the move", () => {
+      expect(act(withThreads([marked(A), B]))).toMatchObject(FIX);
+      expect(act(withThreads([marked(A), B]), [...reviewed(1), fixOf("done")])).toMatchObject({ action: "followup" });
+    });
+
+    it.each([
+      ["a person's review", PERSON],
+      ["no review", LOOSE],
+    ])("a marked thread of %s is never moved, and doesn't change whether the fix runs", (_name, other) => {
+      expect(act(withThreads([marked(other)]))).toMatchObject({ action: "handback", reason: expect.stringContaining("unresolved") });
+      expect(act(withThreads([A, marked(other)]))).toMatchObject(FIX);
+      const moved = act(withThreads([marked(A), other]));
+      expect(moved).toMatchObject({ action: "followup", threads: [{ id: "PRRT_a" }] });
+      expect(moved.threads).toHaveLength(1);
+    });
+
+    it("a marked thread of a review the ledger doesn't list is never moved", () => {
+      const state = withPr([review(1, "approve", SHA_A), review(9, "approve", SHA_A)], {
+        unresolvedThreads: 1,
+        openThreads: [marked(thread("PRRT_f", 701, 9))],
+      });
+      expect(decide(finished(), state, reviewed(1), config)).toMatchObject({ action: "handback" });
+    });
+
+    it("a new unmarked thread after a move that used no fix still gets the one fix, a marked one is handed back", () => {
+      const moved = run("followup", { followUp: { pr: PR, threads: ["PRRT_a"], issue: 91, list: true } });
+      expect(act(withThreads([B]), [...reviewed(1), moved])).toMatchObject(FIX);
+      expect(act(withThreads([marked(B)]), [...reviewed(1), moved])).toMatchObject({ action: "handback", handback: { kind: "followup-new", pr: PR } });
+      expect(act(withThreads([B]), [...reviewed(1), moved, fixOf("done")])).toMatchObject({ action: "handback", handback: { kind: "followup-new", pr: PR } });
+    });
+
+    it("an extra fix that didn't finish on this head still waits, marked or not", () => {
+      expect(act(withThreads([marked(A)]), [...reviewed(1), fixOf("failed")])).toMatchObject({ action: "ignore" });
+    });
+
+    it("the rolling list never starts a step, even with the trigger label", () => {
+      const state = withThreads([A], {}, { body: "page\n<!-- krispy:findings -->" });
+      expect(act(state)).toMatchObject({ action: "ignore", reason: expect.stringContaining("findings") });
+    });
+  });
+
   describe("a restart, a /retry and a sweep", () => {
     const retrying = withThreads([A], {}, { comments: [planComment(500, PLAN1), approval, retryCmd()] });
     it("/retry after a failed extra fix → the fix again", () => {

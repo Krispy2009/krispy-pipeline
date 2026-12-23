@@ -193,7 +193,7 @@ const STEP_WORDS: Readonly<Record<RunCommand, string>> = {
   ready: "ready step",
   remind: "reminder",
   reply: "reply",
-  followup: "follow-up ticket",
+  followup: "findings list",
   preview: "preview",
 };
 
@@ -217,7 +217,7 @@ const HANDBACK_WORDS: Readonly<Record<HandbackKind | "merge-refused", string>> =
   "checks-stuck": "the checks are stuck",
   "conflict-no-reviews": "it conflicts and no review is left",
   "conflict-left": "it still conflicts",
-  "followup-failed": "the follow-up ticket couldn't be made",
+  "followup-failed": "the left-over findings couldn't be moved",
   "followup-new": "new findings came in",
   interrupted: "a step was cut off",
   "phone-check": "it needs a check on a phone",

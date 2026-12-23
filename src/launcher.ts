@@ -24,7 +24,7 @@ import {
 import { createDeduper } from "./dedupe.js";
 import { createDigestUpdater } from "./digest-updater.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
-import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
+import { FINDINGS_TITLE, findingsListBody, movedComment, threadReply } from "./follow-up.js";
 import { handbackFields } from "./handback.js";
 import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
@@ -44,7 +44,7 @@ import {
   type RunRequest,
   type RunResult,
 } from "./runner.js";
-import type { Claim, FailureCode, FollowUpRecord, History, RunRecord, TicketState } from "./state.js";
+import type { Claim, FailureCode, FollowUpRecord, History, ReviewerThread, RunRecord, TicketState } from "./state.js";
 import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
 import { waitFor } from "./usage-pause.js";
 
@@ -127,8 +127,16 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     : undefined;
   // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
   const merging = new Set<string>();
-  // Follow-up tickets in progress, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
+  // Findings being moved, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
   const ticketing = new Set<string>();
+  // The rolling list of findings (#176) is found, made and commented on one PR at a time per repo, so two PRs that
+  // finish together can't each open one. A link never rejects, so one failure doesn't stop the next.
+  const listTurns = new Map<string, Promise<unknown>>();
+  function inListTurn<T>(repo: string, work: () => Promise<T>): Promise<T> {
+    const next = (listTurns.get(repo) ?? Promise.resolve()).then(work);
+    listTurns.set(repo, next.catch(() => undefined));
+    return next;
+  }
   // Tickets (repo:issue) with a preview queued or running (#96). The sweep leaves them alone: the preview decides what follows.
   const previewing = new Set<string>();
   // Tickets (repo:issue) with a `pickup` queued or running. Its own plan comment can be polled before its ledger record
@@ -1324,18 +1332,71 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
-  // ---- The follow-up ticket (#85) ----
+  // ---- Left-over review findings (#85, #176) ----
 
   /**
-   * The launcher's step for an approved PR whose reviewer threads are still open after the one extra fix (or with no review
-   * left to check one): one ticket for the PR, a reply with its link in each thread, and each thread resolved, then the
-   * merge gate as it was. Everything is read again before it writes anything, and decided again, so a `/stop`, a removed
-   * label or a push that came meanwhile starts nothing.
+   * Adds one comment for `pr` to the repo's rolling list, opening the list when there is no open one. Run one PR at a time
+   * (`inListTurn`). `pending` says an earlier try got as far as "about to move", so the comment may be there already; after
+   * an answer that was lost it is looked for too. A step that can't be done or checked comes back as fixed words.
+   */
+  async function addToList(
+    repo: string,
+    issue: number,
+    pr: number,
+    threads: readonly ReviewerThread[],
+    pending: boolean,
+  ): Promise<{ list: number; commentId: number } | { failed: string }> {
+    const unsure =
+      "the launcher couldn't look at the list of left-over review findings, so it can't tell whether this PR's are on it. Check the list, then settle the open threads yourself";
+    const attempt = async <T>(what: string, work: () => Promise<T>): Promise<{ value: T } | undefined> => {
+      try {
+        return { value: await work() };
+      } catch (error) {
+        log.warn(`couldn't ${what}`, { repo, issue, pr, error });
+        return undefined;
+      }
+    };
+
+    const found = await attempt("look for the findings list", () => tracker.findFindingsList(repo));
+    if (found === undefined) return { failed: unsure };
+    let list = found.value;
+    if (list === undefined) {
+      const opened = await attempt("be sure the findings list was created", () => tracker.openIssue(repo, FINDINGS_TITLE, findingsListBody()));
+      if (opened !== undefined) list = opened.value;
+      else {
+        const again = await attempt("look for the findings list", () => tracker.findFindingsList(repo));
+        if (again === undefined) return { failed: unsure };
+        list = again.value;
+      }
+    }
+    if (list === undefined) return { failed: "the list of left-over review findings couldn't be created, and none was found. Settle the open threads yourself" };
+
+    const target = list;
+    const look = () => attempt("look for this PR's comment on the findings list", () => tracker.findMovedComment(repo, target, pr));
+    if (pending) {
+      const there = await look();
+      if (there === undefined) return { failed: unsure };
+      if (there.value !== undefined) return { list, commentId: there.value };
+    }
+    const posted = await attempt("be sure the findings were added to the list", () => tracker.comment(repo, target, movedComment(repo, pr, threads)));
+    if (posted !== undefined) return { list, commentId: posted.value };
+    const there = await look();
+    if (there === undefined) return { failed: unsure };
+    if (there.value !== undefined) return { list, commentId: there.value };
+    return { failed: `this PR's review findings couldn't be added to the list, #${list}. Settle the open threads yourself` };
+  }
+
+  /**
+   * The launcher's step for an approved PR whose reviewer threads are still open after the one extra fix (or with no fix
+   * owed): one comment for the PR on the project's rolling list, a reply with the list's link in each thread, and each
+   * thread resolved, then the merge gate as it was. Everything is read again before it writes anything, and decided again,
+   * so a `/stop`, a removed label or a push that came meanwhile starts nothing.
    *
-   * Never two tickets. "About to open" is recorded before the ticket is made and "opened" after, and with only the first on
-   * record, or after an answer that was lost, the ticket is looked for (by its marker and the token's own user ID) and never
-   * created again. If it can't be made or found, or a thread can't be replied to or resolved, a person is told once and the PR
-   * doesn't merge. Nothing from a finding is copied anywhere: the ticket is written from fixed words (ADR 0003).
+   * Never twice. "About to move" is recorded before anything is posted and "moved" after, and with only the first on
+   * record, or after an answer that was lost, the PR's comment is looked for (by its marker and the token's own user ID)
+   * before one is posted. A record from the one-ticket-per-PR flow finishes with its ticket. If the list can't be found or
+   * written, or a thread can't be replied to or resolved, a person is told once and the PR doesn't merge. Nothing from a
+   * finding is copied anywhere: the list and its comments are fixed words (ADR 0003).
    */
   async function followUp(project: Project, decision: Decision): Promise<void> {
     const repo = project.repo.toLowerCase();
@@ -1343,83 +1404,70 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     if (issue === undefined || pr === undefined || sha === undefined) throw new Error("a follow-up decision needs an issue, a PR and a head");
     const key = `${repo}:${pr}`;
     if (ticketing.has(key)) {
-      log.info("a follow-up ticket for this PR is already in progress", { mark: "ignore", repo, issue, pr });
+      log.info("this PR's findings are already being moved", { mark: "ignore", repo, issue, pr });
       return;
     }
     ticketing.add(key);
     try {
       const state = await tracker.read(repo, issue);
       if (state.pr?.number !== pr || state.pr.headSha !== sha) {
-        log.info("not opening a follow-up ticket: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
+        log.info("not moving the findings: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
       }
       const history = await ledger.load();
       const again = checkFollowUp(repo, state, history, project);
       if (again.action !== "followup" || again.threads === undefined) {
-        log.info(`not opening a follow-up ticket: ${again.reason}`, { mark: "ignore", repo, issue, pr });
+        log.info(`not moving the findings: ${again.reason}`, { mark: "ignore", repo, issue, pr });
         return;
       }
       const threads = again.threads;
       const told = async (reason: string): Promise<void> => {
-        log.warn(`the follow-up ticket couldn't be finished; handing the PR back: ${reason}`, { mark: "handback", repo, issue, pr });
+        log.warn(`the findings couldn't be moved; handing the PR back: ${reason}`, { mark: "handback", repo, issue, pr });
         await handback(project, { action: "handback", reason, issue, pr, ...handbackFields({ kind: "followup-failed", pr }) }, state);
       };
-      const write = (followUp: FollowUpRecord): RunRecord => ({
+      const write = (followUp: FollowUpRecord, commentIds: number[] = []): RunRecord => ({
         repo,
         issue,
         command: "followup",
         outcome: "done",
-        commentIds: [],
+        commentIds,
         startedAt: iso(),
         finishedAt: iso(),
         followUp,
       });
-
-      // A lookup that throws (GitHub unreachable) can't say whether the ticket exists, so it is handed back at once, not
-      // retried: a later round would find "about to open" on record and look again, and with the sweep off nothing would.
-      const lookupFailed =
-        "the launcher couldn't look for the follow-up ticket for the open review findings, so it can't tell whether one was made. Check whether the PR already has one, then settle the open threads yourself";
-      const find = async (): Promise<{ found: number | undefined } | undefined> => {
-        try {
-          return { found: await tracker.findOpenedIssue(repo, pr) };
-        } catch (error) {
-          log.error("couldn't look for the follow-up ticket", { repo, issue, pr, error });
-          return undefined;
-        }
-      };
+      const ids = threads.map((thread) => thread.id);
 
       let ticket = again.followUpIssue;
       if (ticket === undefined) {
-        const recorded = history.some((run) => run.command === "followup" && run.repo === repo && run.issue === issue && run.followUp?.pr === pr);
-        let looked: { found: number | undefined } | undefined;
-        if (recorded) {
-          // A launcher died, or an answer was lost, between "about to open" and "opened": it may exist.
-          looked = await find();
-          if (looked === undefined) {
-            await told(lookupFailed);
+        const last = history
+          .filter((run) => run.command === "followup" && run.repo === repo && run.issue === issue && run.followUp?.pr === pr)
+          .at(-1)?.followUp;
+        // Cut off in the one-ticket-per-PR flow (#85): if its ticket was made, finish with it.
+        if (last !== undefined && last.list !== true) {
+          try {
+            ticket = await tracker.findOpenedIssue(repo, pr);
+          } catch (error) {
+            log.error("couldn't look for the follow-up ticket", { repo, issue, pr, error });
+            await told(
+              "the launcher couldn't look for the follow-up ticket for the open review findings, so it can't tell whether one was made. Check whether the PR already has one, then settle the open threads yourself",
+            );
             return;
           }
-          ticket = looked.found;
-        } else {
-          await ledger.append(write({ pr, threads: threads.map((thread) => thread.id) }));
-          try {
-            ticket = await tracker.openIssue(repo, followUpTitle(pr), followUpBody(repo, pr, threads));
-          } catch (error) {
-            log.warn("couldn't be sure the follow-up ticket was created; looking for it", { repo, issue, pr, error });
-            looked = await find();
-            if (looked === undefined) {
-              await told(lookupFailed);
-              return;
-            }
-            ticket = looked.found;
-          }
+          if (ticket !== undefined) await ledger.append(write({ pr, threads: ids, issue: ticket }));
         }
         if (ticket === undefined) {
-          await told("the ticket for the open review findings couldn't be created, and none was found. Nothing was opened twice, so look at the open threads and settle them yourself");
-          return;
+          // A lookup that fails is handed back at once, not retried: with the sweep off nothing would look again.
+          const pending = last?.list === true;
+          if (!pending) await ledger.append(write({ pr, threads: ids, list: true }));
+          const moved = await inListTurn(repo, () => addToList(repo, issue, pr, threads, pending));
+          if ("failed" in moved) {
+            await told(moved.failed);
+            return;
+          }
+          ticket = moved.list;
+          await ledger.append(write({ pr, threads: ids, issue: ticket, list: true }, [moved.commentId]));
         }
-        await ledger.append(write({ pr, threads: threads.map((thread) => thread.id), issue: ticket }));
-        log.info(`follow-up ticket #${ticket} opened for the open review findings`, { mark: "followup", repo, issue, pr });
+        log.info(`the open review findings are moved to #${ticket}`, { mark: "followup", repo, issue, pr });
         touchDigest(project);
       }
 
@@ -1428,8 +1476,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
           await tracker.replyToThread(repo, pr, thread.commentId, threadReply(ticket));
           await tracker.resolveThread(repo, thread.id);
         } catch (error) {
-          log.error("couldn't move a review thread to the follow-up ticket", { repo, issue, pr, error });
-          await told(`a review thread couldn't be moved to the follow-up ticket #${ticket}, so the PR isn't merged automatically`);
+          log.error("couldn't settle a moved review thread", { repo, issue, pr, error });
+          await told(`a review thread couldn't be moved to #${ticket}, so the PR isn't merged automatically`);
           return;
         }
       }

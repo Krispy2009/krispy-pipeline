@@ -14,7 +14,7 @@ issue + label agent:build
   → build, checks, self-check against the ticket, draft PR
   → the PR's checks finish (waited for up to 20 minutes)
   → reviewer pass ⇄ builder fixes   (max 5 reviews)
-  → approved, but findings still open → one extra fix, then one follow-up ticket
+  → approved, but findings still open → one extra fix (none if all are outside the PR), then the rolling list
   → approved + checks green + no open thread → launcher merges (pinned to the approved head)
 ```
 
@@ -56,7 +56,7 @@ Every ticket, plan, PR description and review opens with **👀 Read this first*
 
 The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.
 
-The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head once its checks have finished (see "The review waits for checks"), and `/fix-review` works a `changes` verdict (at most `maxPrRounds` reviews, 5 by default) → the launcher merges an approved, green PR, after one extra fix and a follow-up ticket for any reviewer findings still open (see "Review threads"), or after one fix of its failing checks (see "Failing checks on an approved head"). `Closes #N` in the PR closes the issue.
+The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head once its checks have finished (see "The review waits for checks"), and `/fix-review` works a `changes` verdict (at most `maxPrRounds` reviews, 5 by default) → the launcher merges an approved, green PR, after one extra fix (where a finding belongs in the PR) and a move of any reviewer findings still open to the project's rolling list (see "Review threads"), or after one fix of its failing checks (see "Failing checks on an approved head"). `Closes #N` in the PR closes the issue.
 
 **The review waits for checks ([ADR 0015](docs/decisions/0015-review-waits-for-checks.md)).** While a new head's checks are `pending`, no review starts. The checks-finished event or the sweep starts it once they end, and the reviewer makes each failing check a blocking finding, so a failure is fixed like any other. A head with no checks (`unknown`) is reviewed at once. The wait is capped at **20 minutes**, counted from the end of the latest `build`, `fix` or `sync` run, and **only the sweep applies the cap**: it looks every `sweepMinutes`, so expect up to about 25, and with `sweepMinutes: 0` there is no cap. A review started after the cap is logged as a `sweep rescue`. After a push by hand the latest run may be old, so the sweep may review before the checks end. Run `./scripts/update.sh` after upgrading, so the reviewer gets the new rule.
 
@@ -330,7 +330,7 @@ A merged ticket isn't listed. The last line says how old the newest information 
 - what is waiting for you, longest first;
 - what is running and queued;
 - what merged in the last 7 days, with the ticket's title and the PR's "What this does" text;
-- what is worth a look: failed runs, and merges whose open findings moved to another ticket.
+- what is worth a look: failed runs, and merges whose open findings moved to the rolling list.
 
 The launcher creates the issue the first time something happens. **Pin it once.** It edits the text, so anything you type there is overwritten, and an edit is silent: GitHub doesn't notify anyone about it.
 
@@ -363,12 +363,15 @@ ADR 0010 merges a PR only when none of its review threads is unresolved. The rev
 
 - On a follow-up review, it resolves each of its earlier threads that the new commits fix, or whose `Pushed back:` reply holds up. A `[blocking]` thread it finds still open stays open and is raised again.
 - An approval resolves only those. Its `[non-blocking]` threads that nobody settled stay open, and the reviewer opens one for each follow-up the plan or PR description promises without an issue link.
-- **What the launcher does with them.** An approved, green PR whose only open threads are the reviewer's gets exactly one extra `fix` run per PR, told which reviews to work. A push from it gets a follow-up review. If reviewer threads are still open after that, the launcher opens exactly one follow-up issue. It has no trigger label, links the PR and every thread, and has an Acceptance list. Each thread gets a reply linking the issue and is resolved, and the PR merges through the usual gate. A restart or a repeated event opens no second issue.
-- **If it can't.** When the issue can't be created or a thread can't be resolved, the PR isn't merged and one hand-back says so. `/stop` or removing the trigger label stops the extra fix and the issue.
+- **The reviewer marks scope (#176).** A `[non-blocking]` finding that belongs outside the PR ends with `<!-- krispy:scope=outside -->`. It counts only in the first comment of a thread that started in a verdict review the launcher's own `review` run posted. A missing or unreadable marker means "in scope".
+- **What the launcher does with them.** An approved, green PR whose only open threads are the reviewer's gets exactly one extra `fix` run per PR, told which reviews to work, **unless every one of those threads is marked**, when there is nothing for it to do. A push from it gets a follow-up review. What is still open after that goes on the project's **rolling list**, one issue per project, with one comment per PR that links each thread. The list and its comments are fixed words, and no finding text is copied. Each thread gets a reply linking the list and is resolved, and the PR merges through the usual gate. A restart or a repeated event adds no second comment.
+- **The rolling list.** It has no trigger label, and it never starts a step even if someone adds one. Make a ticket from an item when it is worth one. Close the list when you've dealt with it, and the next leftovers start a new one. The launcher finds it by a marker at the end of its body and its own numeric user ID.
+- **If it can't.** When the list can't be found, made or commented on, or a thread can't be resolved, the PR isn't merged and one hand-back says so. `/stop` or removing the trigger label stops the extra fix and the move.
+- **Upgrading and rolling back (#176).** Follow-up issues already opened stay as they are, and a PR partway through the old flow finishes with its ticket. An older launcher reads a finished list record as an old follow-up ticket, so that PR still finishes. With only the "about to move" record it hands the PR back.
 - "Its own" means a thread that started in one of its verdict reviews. In `byo-token` mode you, the builder and the reviewer all post as one user, so the user ID alone can't tell them apart.
 - No other run may resolve a thread: `pickup`, `build` and `fix` runs are denied the `resolveReviewThread` call, and `/fix-review` is told never to.
 - Any other thread, yours included, is never resolved by an agent. A new review comment from you stops the merge until you resolve it.
-- A reply you add inside one of the reviewer's threads doesn't hold the merge: the launcher can still move that thread to a follow-up ticket. To hold the merge, start a new comment of your own.
+- A reply you add inside one of the reviewer's threads doesn't hold the merge: the launcher can still move that thread to the rolling list. To hold the merge, start a new comment of your own.
 - **The review cap.** `maxPrRounds` defaults to 5. The launcher stops there, and tells each `review` and `fix` run the number with a `cap=<n>` word in the prompt, so the agents stop at the same place. A command run by hand has no such word and uses 5 (a test keeps that equal to the default).
 - **Upgrading (#121).** `planApproval`, `decisions` and `tracker: linear` were read by nothing and are now refused: one left in any project file stops the launcher at start, and the error names the file and the key. Delete those lines (a person still approves every plan). Then run `scripts/update.sh`, which relinks the commands, rebuilds and restarts the launcher; until then the agents keep using 5.
 

@@ -6,8 +6,8 @@ import type { TicketState } from "./state.js";
  * interface, so GitHub-specific code stays behind it. No GitHub types here.
  *
  * Everything it returns is untrusted data: who wrote a comment is a numeric ID, and what a comment says is text.
- * Writes are limited to what the launcher itself does: a comment, a label, its own merge step (ADR 0010), and the follow-up
- * ticket with the replies and resolves that go with it (#85), and the digest issue it creates and edits the body of
+ * Writes are limited to what the launcher itself does: a comment, a label, its own merge step (ADR 0010), the list of
+ * left-over findings with the replies and resolves that go with it (#85, #176), and the digest issue it creates and edits the body of
  * (#175, ADR 0019). Agents
  * never get a `Tracker`, so they never get `merge`. Nothing here closes an issue: `Closes #N` on the merge does that.
  */
@@ -42,7 +42,7 @@ export interface Tracker {
   addLabel(repo: string, number: number, label: string): Promise<void>;
   /**
    * Creates an issue with no labels, so nothing starts on it by itself, and returns its number. The launcher's own write:
-   * the follow-up ticket for the findings an approved PR left open (#85), in fixed words (ADR 0003), and the digest issue
+   * the rolling list of findings approved PRs left open (#85, #176), in fixed words (ADR 0003), and the digest issue
    * (#175), which also shows titles and PR text made harmless (ADR 0019).
    */
   openIssue(repo: string, title: string, body: string): Promise<number>;
@@ -52,6 +52,17 @@ export interface Tracker {
    * second ticket is never created. `undefined` means none was found, and the caller never creates one then.
    */
   findOpenedIssue(repo: string, pr: number): Promise<number | undefined>;
+  /**
+   * The repo's open rolling list of findings (#176): its author is the token's own numeric user ID and the last line of
+   * its body is the findings marker. The lowest number if there are several. `undefined` means there is no open one.
+   * Throws when it couldn't look at every open issue, so a second one is never created on a guess.
+   */
+  findFindingsList(repo: string): Promise<number | undefined>;
+  /**
+   * The ID of the comment on `issue` that already lists `pr`'s findings (#176), if there is one: by the token's own numeric
+   * user ID, with the PR's marker as a whole line.
+   */
+  findMovedComment(repo: string, issue: number, pr: number): Promise<number | undefined>;
   /**
    * The repo's digest issue (#175), open or closed: its author is the token's own numeric user ID and the last line of its
    * body is the digest marker. `undefined` means there is none. Throws when it couldn't look at every issue, so one is

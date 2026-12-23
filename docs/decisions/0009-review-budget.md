@@ -31,6 +31,12 @@ Reviews that approved used to resolve the reviewer's own `[non-blocking]` thread
 - A person's thread is never touched, whoever wrote what is around it.
 - **A `fix` leaves an out-of-scope `[non-blocking]` finding open without asking, on any verdict** (amended 2026-12-22, #108). It still asks about a `[blocking]` finding it can neither fix nor push back on.
 
+## Amendment, 2026-12-23 (#176): findings outside the PR skip the extra fix, and leftovers go on one list
+
+- **The reviewer marks scope.** A `[non-blocking]` finding that belongs outside the PR ends with `<!-- krispy:scope=outside -->`. `[blocking]` and its meaning don't change.
+- **A `fix` fixes small in-scope `[non-blocking]` findings, polish included.** It leaves open only what really belongs outside the PR.
+- What happens to open threads is in [0010](0010-launcher-merges.md): no extra `fix` when every open reviewer thread is marked, and one rolling list per project in place of a follow-up ticket per PR. This replaces "one follow-up ticket" in the #85 amendment above.
+
 ## Amendment, 2026-12-21 (#113): a push-back gets one review of its own
 
 A `fix` of a `changes` verdict may disagree with every finding and push nothing. That used to go straight to a person (0010, #81), though the reviewer is the one who can judge a push-back. Now:

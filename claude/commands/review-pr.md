@@ -21,7 +21,7 @@ Each PR gets at most **`<cap>` agent reviews**. Follow-ups only review what chan
 
 - Verdict `changes` on a review before number `<cap>`: suggest `/fix-review <pr>`.
 - Verdict `changes` on review number `<cap>`: suggest `/fix-review <pr>` for these findings, and say the next review is mine, not the agent's.
-- Verdict `approve`: tell me it's ready for my review. Don't mark the PR ready yourself. If it left `[non-blocking]` threads open, say so: they get one more fix run or a follow-up ticket before the launcher merges, and a person's own threads still block the merge.
+- Verdict `approve`: tell me it's ready for my review. Don't mark the PR ready yourself. If it left `[non-blocking]` threads open, say so: before the launcher merges they get one more fix run (skipped when all are marked as outside the PR) or move to the project's list of left-over findings, and a person's own threads still block the merge.
 - `capped`: tell me the `<cap>` agent reviews are used up and the PR is mine to review, with the latest review link. Don't run the reviewer another way.
 - `unchanged`: tell me nothing was pushed since the last review, with its link.
 

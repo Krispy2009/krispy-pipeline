@@ -3,8 +3,8 @@ import { isDigestBody } from "../digest-marker.js";
 import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
 import { GitHubApiError, GitHubGraphQLError, RateLimitedError, stripControl } from "../github/errors.js";
-import { followUpMarker } from "../follow-up.js";
-import { lastMarker } from "../markers.js";
+import { followUpMarker, isFindingsList, movedMarker } from "../follow-up.js";
+import { isOutOfScope, lastMarker } from "../markers.js";
 import type { ChecksState, CommentState, OpenThread, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
 import type { DigestIssue, LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
@@ -96,6 +96,8 @@ const threadsSchema = z.object({
                       z
                         .object({
                           databaseId: z.number().int().positive().nullable(),
+                          // Read only for the scope marker (#176). Missing is "in scope", so the fix runs.
+                          body: z.string().nullable().optional(),
                           pullRequestReview: z.object({ databaseId: z.number().int().positive().nullable() }).nullable(),
                         })
                         .nullable(),
@@ -128,7 +130,7 @@ const summarySchema = z.object({ title: z.string(), state: z.enum(["open", "clos
 const commitPullSchema = pullSchema.extend({ body: z.string().nullable().optional() });
 
 const THREADS_QUERY =
-  "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved comments(first:1){nodes{databaseId pullRequestReview{databaseId}}}}pageInfo{hasNextPage endCursor}}}}}";
+  "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved comments(first:1){nodes{databaseId body pullRequestReview{databaseId}}}}pageInfo{hasNextPage endCursor}}}}}";
 const RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
 const READY_MUTATION =
   "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}";
@@ -328,6 +330,31 @@ export class GitHubTracker implements Tracker {
     return found.length === 0 ? undefined : Math.min(...found);
   }
 
+  async findFindingsList(repo: string): Promise<number | undefined> {
+    const { data: self } = await this.#client.get("/user", userSelfSchema);
+    // Oldest first, so the first match is the lowest number. Only open ones: a closed list is finished with.
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { data } = await this.#client.get(
+        `/repos/${repo}/issues?state=open&sort=created&direction=asc&per_page=${PER_PAGE}&page=${page}`,
+        z.array(listedWithBodySchema),
+      );
+      for (const issue of data) {
+        // The numeric author ID as well as the marker: anyone can write the marker (ADR 0003).
+        if (issue.pull_request !== undefined || issue.user?.id !== self.id) continue;
+        if (isFindingsList(issue.body)) return issue.number;
+      }
+      if (data.length < PER_PAGE) return undefined;
+    }
+    throw new Error(`more than ${MAX_PAGES * PER_PAGE} open issues and no findings list among them; refusing to say there is none`);
+  }
+
+  async findMovedComment(repo: string, issue: number, pr: number): Promise<number | undefined> {
+    const { data: self } = await this.#client.get("/user", userSelfSchema);
+    const marker = movedMarker(pr);
+    const comments = await this.#all(`/repos/${repo}/issues/${issue}/comments`, commentSchema);
+    return comments.find((comment) => comment.user?.id === self.id && (comment.body ?? "").split(/\r?\n/).some((line) => line.trim() === marker))?.id;
+  }
+
   async findDigest(repo: string): Promise<DigestIssue | undefined> {
     const { data: self } = await this.#client.get("/user", userSelfSchema);
     // Most recently updated first: the launcher edits the digest often, so it is near the front however old it is.
@@ -511,6 +538,7 @@ export class GitHubTracker implements Tracker {
           id: node.id,
           ...(commentId === undefined ? {} : { commentId, url: `https://github.com/${repo}/pull/${number}#discussion_r${commentId}` }),
           ...(reviewId === undefined ? {} : { reviewId }),
+          ...(isOutOfScope(first?.body ?? "") ? { outOfScope: true as const } : {}),
         });
       }
       if (!threads.pageInfo.hasNextPage) return open;

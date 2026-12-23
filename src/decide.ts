@@ -2,6 +2,7 @@ import { mayPassOnRetry } from "./auto-retry.js";
 import { nearMiss, parseCommand, type CommandName } from "./commands.js";
 import type { Project } from "./config.js";
 import { isDigestBody } from "./digest-marker.js";
+import { isFindingsList } from "./follow-up.js";
 import type { LauncherEvent } from "./events.js";
 import { handbackFields, handedBack, runHandbackFields } from "./handback.js";
 import { lastMarker, parseMarkers } from "./markers.js";
@@ -176,6 +177,7 @@ type Comment = TicketState["comments"][number];
 const ignore = (reason: string): Decision => ({ action: "ignore", reason });
 
 const DIGEST_REASON = "this is the digest issue, which never starts a step";
+const FINDINGS_REASON = "this is the list of left-over review findings, which never starts a step";
 
 export function decide(
   event: DecideEvent,
@@ -185,6 +187,8 @@ export function decide(
 ): Decision {
   // The digest issue (#175) is never a ticket, whatever is on it and whether or not the setting is still on.
   if (isDigestBody(state.body)) return ignore(DIGEST_REASON);
+  // Nor is the rolling list of findings (#176), even with the trigger label on it.
+  if (isFindingsList(state.body)) return ignore(FINDINGS_REASON);
   const runs = history.filter((run) => run.repo === event.repo && run.issue === state.issue);
   switch (event.type) {
     case "labelled":
@@ -760,6 +764,7 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
   const drop = (reason: string): Resume => ({ action: "drop", reason });
   if (state.issue !== claim.issue) return drop("the claim is for another ticket");
   if (isDigestBody(state.body)) return drop(DIGEST_REASON);
+  if (isFindingsList(state.body)) return drop(FINDINGS_REASON);
   if (!state.open) return drop("the issue is closed");
   const runs = history.filter((run) => run.repo === claim.repo && run.issue === state.issue);
   const answerCommentIds = claim.command === "review" ? [] : standingAnswers(claim.answerCommentIds ?? [], state, runs, config);
@@ -1866,7 +1871,9 @@ function reviewerThreads(pr: PrState, runs: readonly RunRecord[], config: Decide
   const mine: ReviewerThread[] = [];
   for (const thread of pr.openThreads) {
     if (thread.reviewId === undefined || thread.commentId === undefined || thread.url === undefined) continue;
-    if (reviews.has(thread.reviewId)) mine.push({ id: thread.id, commentId: thread.commentId, url: thread.url });
+    if (!reviews.has(thread.reviewId)) continue;
+    // The scope mark (#176) is carried only past the check above, so a person's thread can't use it.
+    mine.push({ id: thread.id, commentId: thread.commentId, url: thread.url, ...(thread.outOfScope ? { outOfScope: true as const } : {}) });
   }
   return mine;
 }
@@ -1914,13 +1921,13 @@ function extraFixAllowed(state: TicketState, runs: readonly RunRecord[], config:
 
 /**
  * What an approved, green PR is owed when the reviewer's own threads are still open: one `fix`, never more than one per
- * PR, then, for what is still open (the fix pushed nothing, the next approval left some, or no review is left to check a
- * fix), one follow-up ticket for the PR (`followup`). A person's thread is never in this list, so it is never worked,
- * resolved or ticketed, and it still blocks the merge through the gate. `undefined` means this doesn't apply and the
- * gate's own answer stands.
+ * PR and none when every thread is marked as outside the PR (#176), then, for what is still open (all marked, the fix
+ * pushed nothing, the next approval left some, or no review is left to check a fix), one move to the project's rolling
+ * list (`followup`). A person's thread is never in this list, so it is never worked, resolved or moved, and it still
+ * blocks the merge through the gate. `undefined` means this doesn't apply and the gate's own answer stands.
  *
- * Every other merge condition must hold first. A failure of the launcher's own (the ticket can't be created, a thread
- * can't be resolved) is handed back once under its own marker, so it never hides another hand-back.
+ * Every other merge condition must hold first. A failure of the launcher's own (the list can't be found or made, a
+ * thread can't be resolved) is handed back once under its own marker, so it never hides another hand-back.
  */
 function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   const mine = reviewerThreads(pr, runs, config);
@@ -1930,44 +1937,45 @@ function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], conf
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
 
   const record = latestFollowUp(runs, pr.number);
-  if (record !== undefined) {
-    const covered = mine.filter((thread) => record.threads.includes(thread.id));
-    if (covered.length > 0) {
-      if (handedBack(runs, { kind: "followup-failed", pr: pr.number })) return ignore("the follow-up ticket for this PR couldn't be finished and a person was told");
-      return {
-        action: "followup",
-        reason: record.issue === undefined ? "the follow-up ticket for the open findings is being opened" : `the open findings are moved to #${record.issue}`,
-        ...target,
-        threads: covered,
-        ...(record.issue === undefined ? {} : { followUpIssue: record.issue }),
-      };
-    }
-    // Open reviewer threads that the ticket doesn't hold: told once, because one ticket per PR is all this opens.
-    const about: HandbackSubject = { kind: "followup-new", pr: pr.number };
-    if (handedBack(runs, about)) return ignore("findings opened after the follow-up ticket were already handed back");
-    const where = record.issue === undefined ? "the follow-up ticket" : `follow-up ticket #${record.issue}`;
+  const covered = record === undefined ? [] : mine.filter((thread) => record.threads.includes(thread.id));
+  if (record !== undefined && covered.length > 0) {
+    if (handedBack(runs, { kind: "followup-failed", pr: pr.number })) return ignore("this PR's findings couldn't be moved and a person was told");
     return {
-      action: "handback",
-      reason: `${mine.length} review thread${mine.length === 1 ? " was" : "s were"} opened after ${where} was made, so ${mine.length === 1 ? "it isn't" : "they aren't"} in it. One ticket is opened for each PR, so it won't be merged automatically`,
-      issue: state.issue,
-      pr: pr.number,
-      ...handbackFields(about),
+      action: "followup",
+      reason: record.issue === undefined ? "the open findings are being moved" : `the open findings are moved to #${record.issue}`,
+      ...target,
+      threads: covered,
+      ...(record.issue === undefined ? {} : { followUpIssue: record.issue }),
     };
   }
 
   const extra = extraFixesOf(pr, runs, config);
-  if (extra.length === 0) {
-    if (trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
-      return { action: "fix", reason: "the PR is approved but the reviewer's threads are still open", ...target };
-    }
-  } else {
-    // Only an extra fix that ran on this head holds the ticket back. One that ended badly on an older head was told to a
-    // person already, and the new head was reviewed and approved since, so the one extra fix is spent and a ticket is owed.
-    const here = extra.filter((run) => run.headSha === pr.headSha).at(-1);
-    if (here !== undefined && here.outcome !== "done") {
-      // Its failure, question or stop was told to a person already, and a /retry starts it again.
-      return ignore("the extra fix of this PR didn't finish; it waits for a /retry, an /answer, or for the threads to be resolved");
-    }
+  // Only an extra fix that ran on this head holds the move back. One that ended badly on an older head was told to a
+  // person already, and the new head was reviewed and approved since, so the one extra fix is spent and a move is owed.
+  const here = extra.filter((run) => run.headSha === pr.headSha).at(-1);
+  if (here !== undefined && here.outcome !== "done") {
+    // Its failure, question or stop was told to a person already, and a /retry starts it again.
+    return ignore("the extra fix of this PR didn't finish; it waits for a /retry, an /answer, or for the threads to be resolved");
+  }
+  // The extra fix is for findings that belong in this PR: with every one marked as outside it (#176), there is nothing
+  // for a run to do. An unmarked thread that opens after a move still gets the fix, if it was never used.
+  const fixable = mine.some((thread) => thread.outOfScope !== true);
+  if (extra.length === 0 && fixable && trustedVerdicts(pr, runs, config).length < config.limits.maxPrRounds) {
+    return { action: "fix", reason: "the PR is approved but the reviewer's threads are still open", ...target };
+  }
+
+  if (record !== undefined) {
+    // Open reviewer threads that weren't moved: told once, because one move per PR is all this makes.
+    const about: HandbackSubject = { kind: "followup-new", pr: pr.number };
+    if (handedBack(runs, about)) return ignore("findings opened after the move were already handed back");
+    const where = record.issue === undefined ? "the findings were moved" : `the findings were moved to #${record.issue}`;
+    return {
+      action: "handback",
+      reason: `${mine.length} review thread${mine.length === 1 ? " was" : "s were"} opened after ${where}, so ${mine.length === 1 ? "it isn't" : "they aren't"} listed there. Findings are moved once for each PR, so it won't be merged automatically`,
+      issue: state.issue,
+      pr: pr.number,
+      ...handbackFields(about),
+    };
   }
   return { action: "followup", reason: "the reviewer's threads are still open after the approval", ...target, threads: mine };
 }

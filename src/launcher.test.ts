@@ -2844,15 +2844,143 @@ describe("launcher", () => {
         expect(r.runner.requests[0]?.reviewIds).toEqual([6001]);
         expect(r.runner.requests[0]?.branch).toEqual({ kind: "existing", name: HEAD_REF });
         expect(r.tracker.openedIssues).toHaveLength(1);
-        const [ticketing] = r.tracker.openedIssues;
-        expect(ticketing?.body).toContain(thread(1).url);
-        expect(ticketing?.body).toContain(thread(2).url);
+        const [list] = r.tracker.openedIssues;
+        expect(r.tracker.comments).toEqual([{ number: list?.number, body: expect.stringContaining(thread(1).url) }]);
+        expect(r.tracker.comments[0]?.body).toContain(thread(2).url);
         expect(r.tracker.threadReplies.map((x) => x.commentId)).toEqual([8001, 8002]);
-        expect(r.tracker.threadReplies.every((x) => x.body.includes(`#${ticketing?.number}`))).toBe(true);
+        expect(r.tracker.threadReplies.every((x) => x.body.includes(`#${list?.number}`))).toBe(true);
         expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1", "PRRT_kw2"]);
         expect(r.tracker.merges).toHaveLength(1);
         expect(handbacks(r)).toEqual([]);
-        expect(r.ledger.runs.filter((run) => run.command === "followup").map((run) => run.followUp?.issue)).toEqual([undefined, ticketing?.number]);
+        const records = r.ledger.runs.filter((run) => run.command === "followup");
+        expect(records.map((run) => run.followUp?.issue)).toEqual([undefined, list?.number]);
+        expect(records.map((run) => run.followUp?.list)).toEqual([true, true]);
+        expect(records[1]?.commentIds).toHaveLength(1);
+      });
+
+      it("with every thread marked out of scope, no fix starts and the findings are moved (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true }), thread(2, { outOfScope: true })));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1", "PRRT_kw2"]);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it("with one unmarked thread, the extra fix runs once, then both are moved (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true }), thread(2)));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(checksEvent(2));
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1", "PRRT_kw2"]);
+        expect(r.tracker.comments).toHaveLength(1);
+      });
+
+      /** A second ticket (#8, PR #31), approved with one marked thread, beside ticket #7. */
+      function second(r: Rig): void {
+        const other = structuredClone(approved(withThreads(thread(3, { outOfScope: true }))));
+        other.issue = 8;
+        other.pr!.number = 31;
+        other.pr!.headRef = "krispy/8-other";
+        r.tracker.states.set(8, other);
+        r.ledger.runs.push(...base.map((run) => ({ ...run, issue: 8 })));
+      }
+      const checksFor = (n: number, issue: number): LauncherEvent => ({ ...checksEvent(n), issue }) as unknown as LauncherEvent;
+
+      it.each([
+        ["one after the other", false],
+        ["at the same time", true],
+      ])("findings from two PRs go to the same issue, one comment each, %s (#176)", async (_name, together) => {
+        const r = await open(withThreads(thread(1, { outOfScope: true })));
+        second(r);
+        r.tracker.ticketFor = async (_repo, event) => (event as unknown as { issue: number }).issue;
+        await r.sources[0]?.emit(checksFor(1, 7));
+        if (!together) await settle(r.launcher);
+        await r.sources[0]?.emit(checksFor(2, 8));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        const list = r.tracker.openedIssues[0]?.number;
+        expect(r.tracker.comments.map((comment) => comment.number)).toEqual([list, list]);
+        expect(r.tracker.comments.map((comment) => comment.body.split("\n").at(-1)).sort()).toEqual([
+          "<!-- krispy:moved pr=30 -->",
+          "<!-- krispy:moved pr=31 -->",
+        ]);
+        expect(r.tracker.merges).toHaveLength(2);
+      });
+
+      it("when the rolling issue was closed, a new one is opened (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true })));
+        r.tracker.lists.push({ number: 444, open: false });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        expect(r.tracker.comments[0]?.number).toBe(r.tracker.openedIssues[0]?.number);
+      });
+
+      it("a restart between posting the comment and recording it adds no second comment (#176)", async () => {
+        const r = await open(withThreads(thread(1)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"], list: true } },
+        ]);
+        r.tracker.lists.push({ number: 444, open: true });
+        await r.tracker.comment(REPO, 444, "links\n<!-- krispy:moved pr=30 -->");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.openedIssues).toEqual([]);
+        expect(r.tracker.threadReplies[0]?.body).toContain("#444");
+        expect(r.tracker.merges).toHaveLength(1);
+        expect(r.ledger.runs.filter((run) => run.command === "followup").at(-1)?.commentIds).toHaveLength(1);
+      });
+
+      it("a comment whose answer was lost is found, not posted again (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true })));
+        r.tracker.failNext.commentLost = new Error("socket hang up");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.merges).toHaveLength(1);
+      });
+
+      it.each([
+        ["the list can't be looked for", "findList"],
+        ["the comment can't be posted", "comment"],
+      ] as const)("when %s, the PR isn't merged and one hand-back says so (#176)", async (_name, kind) => {
+        const r = await open(withThreads(thread(1, { outOfScope: true })));
+        r.tracker.failNext[kind] = new Error("nope");
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        await r.launcher.sweep();
+        await settle(r.launcher);
+        expect(r.tracker.merges).toEqual([]);
+        expect(r.tracker.resolvedThreads).toEqual([]);
+        expect(handbacks(r)).toHaveLength(1);
+      });
+
+      it("a person's open thread still stops the merge with every reviewer thread marked (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true }), thread(2, { reviewId: 4242, outOfScope: true })));
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.runner.requests).toEqual([]);
+        expect(r.tracker.resolvedThreads).toEqual(["PRRT_kw1"]);
+        expect(r.tracker.comments[0]?.body).not.toContain(thread(2).url);
+        expect(r.tracker.merges).toEqual([]);
+      });
+
+      it("a pending record from the old flow with no ticket made goes to the list, and the PR finishes (#176)", async () => {
+        const r = await open(withThreads(thread(1)), [
+          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
+          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"] } },
+        ]);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(r.tracker.openedIssues).toHaveLength(1);
+        expect(r.tracker.comments).toHaveLength(1);
+        expect(r.tracker.merges).toHaveLength(1);
+        expect(handbacks(r)).toEqual([]);
       });
 
       it("a repeated event and a later sweep open no second ticket", async () => {
@@ -2881,25 +3009,15 @@ describe("launcher", () => {
         expect(r.tracker.merges).toHaveLength(1);
       });
 
-      it("cut off before the POST: 'about to open' on record and no ticket on GitHub → one hand-back, and no ticket made", async () => {
-        const r = await open(withThreads(thread(1)), [
-          { repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A },
-          { repo: REPO, issue: 7, command: "followup", outcome: "done", commentIds: [], followUp: { pr: 30, threads: ["PRRT_kw1"] } },
-        ]);
-        await r.sources[0]?.emit(checksEvent(1));
-        await settle(r.launcher);
-        await r.launcher.sweep();
-        await settle(r.launcher);
-        expect(r.tracker.openedIssues).toEqual([]);
-        expect(r.tracker.merges).toEqual([]);
-        expect(handbacks(r)).toHaveLength(1);
-        expect(r.tracker.comments).toHaveLength(1);
-      });
-
-      it("a lookup that throws after the ticket couldn't be made is handed back at once, with no second ticket", async () => {
+      it("a lookup that throws after the list couldn't be made is handed back at once, with no second list", async () => {
         const r = await open(withThreads(thread(1)), [{ repo: REPO, issue: 7, command: "fix", outcome: "done", commentIds: [], headSha: SHA_A }]);
         r.tracker.failNext.issue = new Error("unreachable");
-        r.tracker.failNext.find = new Error("unreachable");
+        const find = r.tracker.findFindingsList.bind(r.tracker);
+        let looks = 0;
+        r.tracker.findFindingsList = async () => {
+          if (++looks === 2) throw new Error("unreachable");
+          return find();
+        };
         await r.sources[0]?.emit(checksEvent(1));
         await settle(r.launcher);
         expect(handbacks(r)).toHaveLength(1);
@@ -2974,13 +3092,14 @@ describe("launcher", () => {
         expect(handbacks(r)).toHaveLength(1);
         // The hand-back records its kind (#122), and the old marker beside it.
         expect(handbacks(r)[0]).toEqual(expect.objectContaining({ failedRunId: expect.stringMatching(/^followup:\d+$/), handback: { kind: "followup-failed", pr: expect.any(Number) } }));
-        expect(r.tracker.comments).toHaveLength(1);
+        const toPr = (): number => r.tracker.comments.filter((comment) => comment.number === 30 || comment.number === 7).length;
+        expect(toPr()).toBe(1);
         await r.launcher.sweep();
         await settle(r.launcher);
         await r.sources[0]?.emit(checksEvent(2));
         await settle(r.launcher);
         expect(r.tracker.merges).toEqual([]);
-        expect(r.tracker.comments).toHaveLength(1);
+        expect(toPr()).toBe(1);
         expect(r.tracker.openedIssues.length).toBeLessThanOrEqual(1);
       });
 

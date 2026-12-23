@@ -1,8 +1,34 @@
 import { describe, expect, it } from "vitest";
-import { lastMarker, parseMarkers } from "./markers.js";
+import { isOutOfScope, lastMarker, OUT_OF_SCOPE_MARKER, parseMarkers } from "./markers.js";
 
 const SHA = "a".repeat(40);
 const PLAN = "p12-202611290648";
+
+describe("isOutOfScope (#176)", () => {
+  const finding = (tag: string, ...lines: string[]): string => [`**[${tag}]** 🟡 Make this configurable.`, ...lines].join("\n");
+
+  it("is true for a non-blocking finding with the marker as a whole line", () => {
+    expect(isOutOfScope(finding("non-blocking", "", OUT_OF_SCOPE_MARKER))).toBe(true);
+    expect(isOutOfScope(finding("non-blocking", `  ${OUT_OF_SCOPE_MARKER}  `).replace(/\n/g, "\r\n"))).toBe(true);
+  });
+
+  it.each([
+    ["no marker", finding("non-blocking")],
+    ["a blocking finding", finding("blocking", OUT_OF_SCOPE_MARKER)],
+    ["no tag", `Make this configurable.\n${OUT_OF_SCOPE_MARKER}`],
+    ["the marker inline", finding("non-blocking", `see ${OUT_OF_SCOPE_MARKER} here`)],
+    ["the marker quoted", finding("non-blocking", `> ${OUT_OF_SCOPE_MARKER}`)],
+    ["the marker in a code fence", finding("non-blocking", "```", OUT_OF_SCOPE_MARKER, "```")],
+    ["a malformed marker", finding("non-blocking", "<!-- krispy:scope=inside -->")],
+    ["nothing at all", ""],
+  ])("is false for %s", (_name, body) => {
+    expect(isOutOfScope(body)).toBe(false);
+  });
+
+  it("is not a marker a run or a verdict could be read from", () => {
+    expect(parseMarkers(OUT_OF_SCOPE_MARKER)).toEqual([]);
+  });
+});
 
 describe("parseMarkers", () => {
   it.each([
