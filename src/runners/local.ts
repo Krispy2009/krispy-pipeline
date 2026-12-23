@@ -687,10 +687,16 @@ type Classified = { outcome: RunResult["outcome"]; marker: Marker | null; failur
  * answered by a comment, so it would only come back. The two reasons that are about the run as a whole come first: Claude
  * Code couldn't be started, and a usage limit, where waiting is the fix. A run that was refused something and still ended
  * `done` stays `done`.
+ *
+ * One question stays a question (#165): a `pickup` that exited cleanly with `result=question`. `pickup.md` forbids that
+ * marker for a question about a refused command, so the marker says the question is about something else. `blocked` is
+ * not part of this, and neither is any other command.
  */
 function classify(command: RunRequest["command"], exit: Execution): Classified {
   const ended = classifyEnding(command, exit);
   if (ended.outcome === "done" || exit.summary.refusals.length === 0) return ended;
+  // `outcome` is `question` only for a clean exit; the marker's value keeps `blocked` out.
+  if (command === "pickup" && ended.outcome === "question" && ended.marker?.kind === "result" && ended.marker.value === "question") return ended;
   if (ended.failureCode === "could-not-start" || ended.failureCode === "usage-limit") return ended;
   return { outcome: "failed", marker: ended.marker, failureCode: "tool-refused" };
 }

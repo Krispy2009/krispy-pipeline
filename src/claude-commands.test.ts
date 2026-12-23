@@ -231,6 +231,21 @@ describe("the commands in claude/", () => {
     }
   });
 
+  it("pickup may ask a real question after a refusal, never one about it (#165)", () => {
+    const paragraph = (file: string): string =>
+      readFileSync(join(root, "claude/commands", file), "utf8")
+        .split("\n")
+        .find((line) => line.startsWith("Run **one command per Bash call**")) ?? "";
+    const pickup = paragraph("pickup.md");
+    expect(pickup).toMatch(/refused and that stops the plan, stop and name it in your final message, with no `result=question` marker/);
+    expect(pickup).toMatch(/a real question that has nothing to do with the refusal, post it and end with `<!-- krispy:result=question -->`/);
+    expect(pickup).toMatch(/don't post a question about the refused command and don't offer `\/answer` for it/);
+    // The other steps keep the old rule: a refusal there never ends in a question.
+    for (const file of ["build.md", "fix-review.md", "sync-pr.md"]) {
+      expect(paragraph(file), file).toMatch(/don't end with a `result=question` marker/);
+    }
+  });
+
   describe("fix-review (#29)", () => {
     const fixReview = readFileSync(join(root, "claude/commands/fix-review.md"), "utf8");
     /** The text of one numbered section, from its heading to the next. */

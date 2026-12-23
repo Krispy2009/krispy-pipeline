@@ -78,8 +78,12 @@ class ScriptedRunner implements Runner {
     this.requests.push(request);
     const outcome = await this.inner.run(request, signal);
     const repo = this.github.repo(REPO);
-    if (request.command === "pickup") {
-      repo.comments.push(ghComment(5001, REPO, 7, HUMAN, `## Plan ${PLAN}\n\n<!-- krispy:plan id=${PLAN} -->`, AT));
+    if (request.command === "pickup" && outcome.marker?.kind === "result" && outcome.marker.value === "question") {
+      repo.comments.push(ghComment(5001, REPO, 7, HUMAN, "Which name?\n\n<!-- krispy:result=question -->", AT));
+    } else if (request.command === "pickup") {
+      // A restarted plan run posts a second comment; the first run's ID is 5001.
+      const id = request.answerCommentIds === undefined ? 5001 : 5003;
+      repo.comments.push(ghComment(id, REPO, 7, HUMAN, `## Plan ${PLAN}\n\n<!-- krispy:plan id=${PLAN} -->`, AT));
     } else if (request.command === "build") {
       // `/build` opens a draft (ADR 0010: the launcher's merge step marks it ready).
       repo.pulls.push(ghPull(30, REPO, "krispy/7-widgets", SHA_A, HUMAN, true));
@@ -124,57 +128,63 @@ const labelled: LauncherEvent = {
   labelledAt: AT,
 };
 
+/** A launcher with the real tracker, queue, ledger and `LocalRunner`, on a fake GitHub with one open issue. */
+async function startRig() {
+  const github = new FakeGitHub();
+  github.repo(REPO).issues.push(ghIssue(7, "Add widgets"));
+  const project: Project = projectSchema.parse({
+    id: "widgets",
+    repo: REPO,
+    auth: "byo-token",
+    commandUserIds: [HUMAN],
+    workdir: fixture.workdir,
+    allowedTools: ALLOWED,
+  });
+  const tokens: TokenProvider = { getToken: async () => TOKEN };
+  const local = new LocalRunner({
+    tokens,
+    claudeBin: FAKE_CLAUDE,
+    checkOrigin: () => true,
+    env: {
+      PATH: process.env.PATH ?? "",
+      HOME: fixture.root,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      FAKE_CLAUDE_SCENARIO: join(dir, "scenario.json"),
+      FAKE_CLAUDE_RECORD: join(dir, "record.json"),
+    },
+  });
+  const runner = new ScriptedRunner(local, github);
+  const source = new FakeSource();
+  const ledger = createLedger(join(dir, "state", "runs.json"));
+  launcher = createLauncher({
+    sources: [source],
+    tracker: new GitHubTracker(github),
+    runner,
+    ledger,
+    active: createActiveStore(join(dir, "state", "active.json")),
+    projects: [project],
+    log: createLogger({ write: (line) => void logs.push(line) }),
+  });
+  await launcher.start();
+  const done = async (command: RunRecord["command"]): Promise<RunRecord> => {
+    let found: RunRecord | undefined;
+    await vi.waitFor(async () => {
+      found = (await ledger.load()).find((run) => run.command === command);
+      expect(found).toBeDefined();
+    }, { timeout: 15_000, interval: 50 });
+    return found as RunRecord;
+  };
+  return { github, runner, source, ledger, done };
+}
+
 describe("end to end", () => {
   it("drives one ticket from label to merged", async () => {
-    const github = new FakeGitHub();
-    github.repo(REPO).issues.push(ghIssue(7, "Add widgets"));
-    const project: Project = projectSchema.parse({
-      id: "widgets",
-      repo: REPO,
-      auth: "byo-token",
-      commandUserIds: [HUMAN],
-      workdir: fixture.workdir,
-      allowedTools: ALLOWED,
-    });
-    const tokens: TokenProvider = { getToken: async () => TOKEN };
-    const local = new LocalRunner({
-      tokens,
-      claudeBin: FAKE_CLAUDE,
-      checkOrigin: () => true,
-      env: {
-        PATH: process.env.PATH ?? "",
-        HOME: fixture.root,
-        GIT_CONFIG_GLOBAL: "/dev/null",
-        GIT_CONFIG_NOSYSTEM: "1",
-        GIT_AUTHOR_NAME: "Test",
-        GIT_AUTHOR_EMAIL: "test@example.com",
-        GIT_COMMITTER_NAME: "Test",
-        GIT_COMMITTER_EMAIL: "test@example.com",
-        FAKE_CLAUDE_SCENARIO: join(dir, "scenario.json"),
-        FAKE_CLAUDE_RECORD: join(dir, "record.json"),
-      },
-    });
-    const runner = new ScriptedRunner(local, github);
-    const source = new FakeSource();
-    const ledger = createLedger(join(dir, "state", "runs.json"));
-    launcher = createLauncher({
-      sources: [source],
-      tracker: new GitHubTracker(github),
-      runner,
-      ledger,
-      active: createActiveStore(join(dir, "state", "active.json")),
-      projects: [project],
-      log: createLogger({ write: (line) => void logs.push(line) }),
-    });
-    await launcher.start();
-    const done = async (command: RunRecord["command"]): Promise<RunRecord> => {
-      let found: RunRecord | undefined;
-      await vi.waitFor(async () => {
-        found = (await ledger.load()).find((run) => run.command === command);
-        expect(found).toBeDefined();
-      }, { timeout: 15_000, interval: 50 });
-      return found as RunRecord;
-    };
+    const { github, runner, source, ledger, done } = await startRig();
 
     // 1. The label starts /pickup, which posts the plan.
     await source.emit(labelled);
@@ -215,5 +225,56 @@ describe("end to end", () => {
     expect((await ledger.load()).map((run) => run.command)).toEqual(["pickup", "build", "review", "merge"]);
     expect(JSON.stringify(github.writes)).not.toContain("agent:ready");
     expect(logs.join("\n")).not.toContain(TOKEN);
+  }, 60_000);
+
+  it("a plan question asked after a refused command is answered with /answer (#165)", async () => {
+    const refusals = [{ tool_name: "Bash", tool_use_id: "t9", tool_input: { command: "git ls-tree HEAD" } }];
+    const asks = {
+      events: [
+        init,
+        ...posted(5001, "gh issue comment 7 --body-file plan.md", `https://github.com/${REPO}/issues/7#issuecomment-5001`),
+        { type: "result", is_error: false, result: "Which name?\n<!-- krispy:result=question -->", session_id: SESSION, permission_denials: refusals },
+      ],
+    };
+    const plans = {
+      events: [
+        init,
+        ...posted(5003, "gh issue comment 7 --body-file plan.md", `https://github.com/${REPO}/issues/7#issuecomment-5003`),
+        result(`Plan posted.\n<!-- krispy:plan id=${PLAN} -->`),
+      ],
+    };
+    await writeFile(join(dir, "scenario.json"), JSON.stringify({ byPrompt: { "/pickup 7": asks, "/pickup 7 answers=5002": plans } }));
+    const { github, runner, source, ledger, done } = await startRig();
+
+    await source.emit(labelled);
+    const asked = await done("pickup");
+    expect(asked).toMatchObject({ outcome: "question", commentIds: [5001] });
+    expect(asked).not.toHaveProperty("failureCode");
+
+    github.repo(REPO).comments.push(ghComment(5002, REPO, 7, HUMAN, "/answer the first name", "2026-12-04T10:05:00Z"));
+    await source.emit({
+      type: "comment",
+      repo: REPO,
+      id: "comment:5002:2026-12-04T10:05:00Z",
+      issue: 7,
+      commentId: 5002,
+      authorId: HUMAN,
+      body: "/answer the first name",
+      updatedAt: "2026-12-04T10:05:00Z",
+    });
+    await vi.waitFor(async () => {
+      expect((await ledger.load()).filter((run) => run.command === "pickup")).toHaveLength(2);
+    }, { timeout: 15_000, interval: 50 });
+
+    expect(runner.requests.map((q) => [q.command, q.answerCommentIds])).toEqual([
+      ["pickup", undefined],
+      ["pickup", [5002]],
+    ]);
+    expect((await ledger.load()).map((run) => [run.command, run.outcome])).toEqual([
+      ["pickup", "question"],
+      ["pickup", "done"],
+    ]);
+    // No hand-back and no reply: the launcher wrote nothing to GitHub itself.
+    expect(github.writes).toEqual([]);
   }, 60_000);
 });
