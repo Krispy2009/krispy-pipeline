@@ -103,6 +103,8 @@ preview:
   nativeAreas:
     - { name: Maps, paths: ["src/maps/**", "src/screens/Map*.tsx"] }
     - { name: Payments, paths: ["src/payments/**"] }
+  holdForPhoneCheck: false                    # true: a PR that asks for a phone check (or whose preview failed) isn't merged
+                                              # until you comment exactly /checked on the PR
   minutes: 20                                 # time limit for the whole preview
 # Optional (#119): the model each step runs on. Leave the block out, or any key, and that step uses the default shown here.
 # A value is a model alias or ID: letters, digits, `.`, `-`, `[` and `]`. The launcher passes it as `--model`, and the run

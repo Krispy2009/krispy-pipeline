@@ -54,6 +54,11 @@ export const previewSchema = z.strictObject({
   phone: phoneSchema.optional(),
   /** Parts of the app that need a real phone to check. A PR that touches one asks for a phone check. */
   nativeAreas: z.array(areaSchema).default([]),
+  /**
+   * Hold the merge until a person comments `/checked` when the preview asked for a phone check, or when it failed and so
+   * can't say whether one is needed (#100). Off by default.
+   */
+  holdForPhoneCheck: z.boolean().default(false),
   /** The limit for the whole preview, in minutes. */
   minutes: z.number().int().positive().max(240).default(20),
 });

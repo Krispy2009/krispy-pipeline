@@ -162,7 +162,8 @@ export class LocalPreviewer implements Previewer {
       if (aborted()) return { outcome: "cancelled" };
 
       const { malformed = false, overLimit = false } = request.planScreens ?? {};
-      return { outcome: "done", comment: previewComment({ sha: headSha, screenshots, phone, areas, plan: { malformed, overLimit } }) };
+      const comment = previewComment({ sha: headSha, screenshots, phone, areas, plan: { malformed, overLimit } });
+      return { outcome: "done", comment, phoneCheck: areas.length > 0 };
     } finally {
       if (worktree !== undefined) await removePreviewWorktree(project.workdir, pr, baseEnv).catch(() => undefined);
       await rm(scratch, { recursive: true, force: true }).catch(() => undefined);

@@ -480,11 +480,12 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       });
       return true;
     }
-    if (name === "answer") {
+    // A `/checked` (#100) is held like an `/answer`: until the step is recorded, the ledger can't say the run didn't post it.
+    if (name === "answer" || (name === "checked" && project.preview?.holdForPhoneCheck === true)) {
       const list = heldAnswers.get(ticket) ?? [];
       list.push({ project, event });
       heldAnswers.set(ticket, list);
-      log.info("holding the /answer until the step running on this ticket is recorded", { repo: event.repo, issue, event: event.id });
+      log.info(`holding the /${name} until the step running on this ticket is recorded`, { repo: event.repo, issue, event: event.id });
       return true;
     }
     return false;
@@ -1233,6 +1234,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const startedAt = iso();
     log.info("preview started", { mark: "preview", repo, issue, pr });
     let comment: string | undefined;
+    let phoneCheck: boolean | undefined;
     if (previewer === undefined) {
       log.warn("the project has a preview block but this launcher has no previewer; the preview is recorded as failed", { repo, issue, pr });
     } else {
@@ -1242,7 +1244,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         const result = await previewer.preview(request, abort.signal);
         // Not recorded: the sweep decides it again after a restart.
         if (result.outcome === "cancelled" || stopping !== undefined) return;
-        if (result.outcome === "done") comment = result.comment;
+        if (result.outcome === "done") ({ comment, phoneCheck } = result);
       } catch (error) {
         log.error("the previewer threw; the preview is recorded as failed", { repo, issue, pr, error });
       }
@@ -1264,6 +1266,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       headSha: sha,
       startedAt,
       finishedAt: iso(),
+      // Only when the comment is on the PR: without it nobody was asked, and the answer stays unknown (#100).
+      ...(commentIds.length === 0 || phoneCheck === undefined ? {} : { phoneCheck }),
     };
     await recordPosted(record);
     log.info(`preview finished: ${record.outcome}`, { mark: record.outcome, repo, issue, pr });

@@ -5661,6 +5661,128 @@ describe("a new head is reviewed once its checks have finished (#111)", () => {
   });
 });
 
+describe("holding the merge for a phone check (#100)", () => {
+  const preview = { web: { command: "x", outputDir: "dist", screens: [{ name: "Home", path: "/" }], viewport: { width: 390, height: 844 }, chromium: "/c" }, nativeAreas: [], minutes: 20 };
+  const off: DecideConfig = { ...config, preview: { ...preview, holdForPhoneCheck: false } };
+  const on: DecideConfig = { ...config, preview: { ...preview, holdForPhoneCheck: true } };
+
+  /** The preview of `sha` posted comment `id` and asked (`true`), didn't ask (`false`) or failed (`undefined`). */
+  const previewRun = (phoneCheck: boolean | undefined, id = 700, sha = SHA_A): RunRecord =>
+    phoneCheck === undefined
+      ? run("preview", { headSha: sha, outcome: "failed" })
+      : run("preview", { headSha: sha, commentIds: [id], phoneCheck });
+  const told = (id = 800, sha = SHA_A): RunRecord => run("handback", { commentIds: [id], handback: { kind: "phone-check", pr: PR, headSha: sha } });
+  const history = (...extra: RunRecord[]): History => [...reviewed(1), ...extra];
+  const state = (comments: CommentState[] = [], over: Partial<PrState> = {}, ticketOver: Partial<TicketState> = {}): TicketState =>
+    withPr([review(1, "approve", SHA_A)], { comments, ...over }, ticketOver);
+  const at = (s: TicketState, h: History, cfg: DecideConfig = on, event: DecideEvent = checksEvent(SHA_A)): Decision => decide(event, s, h, cfg);
+  const checked = (id = 900, body = "/checked", author = HUMAN): CommentState => comment(id, body, author);
+  const typed = (id = 900): DecideEvent => commentEvent(id, { issue: PR, body: "/checked" });
+  const WAITING = { action: "handback", issue: ISSUE, pr: PR, handback: { kind: "phone-check", pr: PR, headSha: SHA_A } };
+
+  it.each<[string, DecideConfig]>([
+    ["absent", config],
+    ["a preview block without it", off],
+  ])("with the setting %s, merging is unchanged", (_name, cfg) => {
+    for (const asked of [true, false, undefined]) expect(at(state(), history(previewRun(asked)), cfg).action).toBe("merge");
+  });
+
+  it("waits when a phone check was asked for, and says how to confirm", () => {
+    const decision = at(state(), history(previewRun(true)));
+    expect(decision).toMatchObject(WAITING);
+    expect(decision.comment).toContain("`/checked`");
+    expect(decision.comment).toContain("The preview asked");
+    expect(decision).not.toHaveProperty("sha");
+  });
+
+  it("merges without a confirmation when none was asked for", () => {
+    expect(at(state(), history(previewRun(false))).action).toBe("merge");
+  });
+
+  it("waits after a failed preview, and says nobody knows whether a check is needed", () => {
+    const decision = at(state(), history(previewRun(undefined)));
+    expect(decision).toMatchObject(WAITING);
+    expect(decision.comment).toContain("may have failed");
+    expect(at(state([checked()]), history(previewRun(undefined), told())).action).toBe("merge");
+  });
+
+  it("waits on a preview recorded before the answer was", () => {
+    expect(at(state(), history(run("preview", { headSha: SHA_A, commentIds: [700] })))).toMatchObject(WAITING);
+  });
+
+  it("says it once per head", () => {
+    expect(at(state(), history(previewRun(true), told())).action).toBe("ignore");
+  });
+
+  it("merges once confirmed, from the comment event, the checks and the sweep", () => {
+    const h = history(previewRun(true), told());
+    const sweepEvent: DecideEvent = { type: "sweep", repo: REPO, id: "sweep:1", issue: ISSUE, now: Date.parse("2026-12-30T00:00:00Z") };
+    for (const event of [typed(), checksEvent(SHA_A), sweepEvent]) expect(at(state([checked()]), h, on, event).action).toBe("merge");
+  });
+
+  it("counts a confirmation typed after the preview comment, before anything was waiting", () => {
+    expect(at(state([checked()]), history(previewRun(true))).action).toBe("merge");
+  });
+
+  it("doesn't merge a confirmed PR that fails another condition", () => {
+    const h = history(previewRun(true));
+    for (const over of [{ checks: "failing" as const }, { conflict: "unknown" as const }, { unresolvedThreads: 1 }]) {
+      expect(at(state([checked()], over), h).action).not.toBe("merge");
+    }
+    const stopped = state([checked()], {}, { comments: [planComment(500, PLAN1), approval, comment(950, "/stop")] });
+    expect(at(stopped, h).action).not.toBe("merge");
+  });
+
+  it.each<[string, CommentState]>([
+    ["from an ID that isn't allowlisted", checked(900, "/checked", STRANGER)],
+    ["with words after it", checked(900, "/checked it is broken")],
+    ["posted before the preview comment", checked(600)],
+  ])("ignores a confirmation %s", (_name, confirmation) => {
+    expect(at(state([confirmation]), history(previewRun(true))).action).toBe("handback");
+  });
+
+  it("ignores a confirmation a launcher run posted, and one already answered as mistyped", () => {
+    const posted = history(previewRun(true), run("fix", { commentIds: [900], headSha: SHA_C }));
+    expect(at(state([checked()]), posted).action).toBe("handback");
+    const answered = history(previewRun(true), run("reply", { commentIds: [901], retryCommentId: 900 }));
+    expect(at(state([checked()]), answered).action).toBe("handback");
+  });
+
+  it("takes a deleted confirmation back", () => {
+    expect(at(state([checked()]), history(previewRun(true))).action).toBe("merge");
+    expect(at(state([]), history(previewRun(true))).action).toBe("handback");
+  });
+
+  it("doesn't count a confirmation for an older head, also one typed before the new head's preview", () => {
+    const s = (...comments: CommentState[]): TicketState =>
+      withPr([review(1, "approve", SHA_A), review(2, "approve", SHA_B)], { headSha: SHA_B, comments });
+    const before = [...builtLedger, reviewRun([1], SHA_A), previewRun(true, 700, SHA_A), reviewRun([2], SHA_B)];
+    const after = [...before, previewRun(true, 950, SHA_B)];
+    expect(decide(checksEvent(SHA_B), s(checked(900)), after, on)).toMatchObject({ action: "handback", handback: { headSha: SHA_B } });
+    expect(decide(checksEvent(SHA_B), s(checked(960)), after, on).action).toBe("merge");
+  });
+
+  it("gives the reviewer's open threads their fix while a check is owed", () => {
+    const s = state([], { unresolvedThreads: 1, openThreads: [{ id: "PRRT_a", commentId: 501, reviewId: 1, url: "u" }] });
+    expect(at(s, history(previewRun(true))).action).toBe("fix");
+  });
+
+  it("still tells a person about their own open thread", () => {
+    const s = state([], { unresolvedThreads: 1, openThreads: [{ id: "PRRT_p" }] });
+    expect(at(s, history(previewRun(true))).handback).toMatchObject({ kind: "merge-gate" });
+  });
+
+  it("answers a /checked on the issue once, and a mistyped one on the PR", () => {
+    const onIssue = state([], {}, { comments: [planComment(500, PLAN1), approval, checked()] });
+    const issueEvent = commentEvent(900, { body: "/checked" });
+    expect(at(onIssue, history(previewRun(true)), on, issueEvent)).toMatchObject({ action: "reply", retryCommentId: 900 });
+    expect(at(onIssue, history(previewRun(true)), off, issueEvent).action).toBe("ignore");
+    const mistyped = state([checked(900, "/checked!")]);
+    expect(at(mistyped, history(previewRun(true)), on, typed())).toMatchObject({ action: "reply", pr: PR });
+    expect(at(mistyped, history(previewRun(true)), off, typed()).action).toBe("ignore");
+  });
+});
+
 describe("the approved plan the preview reads screens from (#98)", () => {
   const body = (state: TicketState, history: History = builtLedger): string | undefined => approvedPlanBody(state, history, config, REPO);
   const approved = planned([approval]);

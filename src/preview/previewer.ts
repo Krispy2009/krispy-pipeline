@@ -21,9 +21,12 @@ export interface PreviewRequest {
 }
 
 export type PreviewResult =
-  /** The comment to post, in fixed words (see `comment.ts`). */
-  | { outcome: "done"; comment: string }
-  /** Nothing usable was made: no comment, and the merge doesn't wait on it. */
+  /** The comment to post, in fixed words (see `comment.ts`), and whether it asks for a phone check (#100). */
+  | { outcome: "done"; comment: string; phoneCheck: boolean }
+  /**
+   * Nothing usable was made: no comment. The merge doesn't wait on it, unless the project holds for a phone check (#100),
+   * where nobody knows whether one is needed.
+   */
   | { outcome: "failed" }
   /** The launcher is stopping. Nothing is recorded, so the sweep asks again after a restart. */
   | { outcome: "cancelled" };

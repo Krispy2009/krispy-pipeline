@@ -220,6 +220,12 @@ describe("preview block (#96)", () => {
     expect(preview?.phone).toBeUndefined();
   });
 
+  it("holds for a phone check only when told to (#100)", () => {
+    expect(projectSchema.parse({ ...base, preview: { web } }).preview?.holdForPhoneCheck).toBe(false);
+    expect(projectSchema.parse({ ...base, preview: { web, holdForPhoneCheck: true } }).preview?.holdForPhoneCheck).toBe(true);
+    expect(projectSchema.safeParse({ ...base, preview: { web, holdForPhoneCheck: "yes" } }).success).toBe(false);
+  });
+
   const bad: [string, unknown][] = [
     ["an unknown key", { web, extra: 1 }],
     ["no screens", { web: { ...web, screens: [] } }],

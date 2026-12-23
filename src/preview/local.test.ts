@@ -198,6 +198,13 @@ describe("LocalPreviewer", () => {
     expect(untouched).not.toContain("Please check this on a phone");
   });
 
+  it("says whether it asked for a phone check (#100)", async () => {
+    const asks = async (paths: string[]): Promise<unknown> =>
+      harness().previewer.preview(request(projectWith({ web: webConfig, nativeAreas: [{ name: "Features", paths }] })), signal());
+    expect(await asks(["feature.txt"])).toMatchObject({ outcome: "done", phoneCheck: true });
+    expect(await asks(["src/maps/**"])).toMatchObject({ outcome: "done", phoneCheck: false });
+  });
+
   it("puts a screenshot per configured screen on the PR, under the head's own path", async () => {
     const h = harness();
     const text = await comment(h, projectWith({ web: webConfig }));
