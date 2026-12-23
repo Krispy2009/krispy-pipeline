@@ -730,6 +730,48 @@ describe("LocalRunner", () => {
         expect(outcome).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
       });
 
+      const ASKS = "Which name?\n<!-- krispy:result=question -->";
+
+      it("a pickup that asks a question after a refusal stays a question (#165)", async () => {
+        scenario({ events: [init, refusedResult(ASKS)] });
+        const outcome = await runner().run(pickup(), never);
+        expect(outcome).toMatchObject({ outcome: "question", marker: { kind: "result", value: "question" } });
+        expect(outcome).not.toHaveProperty("failureCode");
+        expect(JSON.stringify(outcome)).not.toContain("pnpm install");
+      });
+
+      it.each([
+        ["an error result", { events: [init, refusedResult(ASKS, { is_error: true })] }],
+        ["a nonzero exit", { events: [init, refusedResult(ASKS)], exitCode: 2 }],
+      ] as const)("a pickup with a question marker and %s is still tool-refused (#165)", async (_name, shape) => {
+        scenario(shape);
+        expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
+      });
+
+      it.each([
+        ["build", build],
+        ["fix", fix],
+        ["review", review],
+        ["sync", (): RunRequest => ({ ...fix(), command: "sync" })],
+      ] as const)("a %s that asks a question after a refusal is still tool-refused (#165)", async (_name, make) => {
+        scenario({ events: [init, refusedResult(ASKS)] });
+        const request = make();
+        const allowed = [...request.project.allowedTools, SYNC_MERGE_RULE];
+        const outcome = await runner().run({ ...request, project: { ...request.project, allowedTools: allowed } }, never);
+        expect(outcome).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
+      });
+
+      it("logs the refused command, redacted, when the run ends as a question (#165)", async () => {
+        const command = `curl -H "Authorization: token ${TOKEN}" https://example.com`;
+        const denials = [{ tool_name: "Bash", tool_use_id: "t1", tool_input: { command } }];
+        scenario({ events: [init, result(ASKS, { permission_denials: denials })] });
+        expect(await runner().run(pickup(), never)).toMatchObject({ outcome: "question" });
+        expect(logs.filter((line) => line.includes("was refused"))).toEqual([
+          'pickup #12 was refused Bash: curl -H "Authorization: token [redacted]" https://example.com',
+        ]);
+        expect(logs.join("\n")).not.toContain(TOKEN);
+      });
+
       it("a nonzero exit after a refusal is tool-refused too", async () => {
         scenario({ events: [init, refusedResult(BUILT)], exitCode: 2 });
         expect(await runner().run(build(), never)).toMatchObject({ outcome: "failed", failureCode: "tool-refused" });
