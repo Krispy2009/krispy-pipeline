@@ -255,6 +255,29 @@ describe("main", () => {
     expect(parts.tracker).toBeDefined();
   });
 
+  // `main.ts` is the only link between `readSlots` and the launcher (#174).
+  it.each([
+    [1, 1],
+    [2, 2],
+  ])("readSlots: %s reaches the launcher: %s plan(s) run at once", async (readSlots, running) => {
+    await writeFile(join(dir, "launcher.yaml"), `readSlots: ${readSlots}\nsweepMinutes: 0\n`);
+    const h = harness();
+    h.parts.tracker.states.set(8, { issue: 8, open: true, bodyHash: "0123456789ab", labels: ["agent:build"], comments: [] });
+    const wait = gate();
+    h.parts.runner.replies.set("pickup", async () => {
+      await wait.promise;
+      return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+    });
+    const launcher = await main(h.deps);
+    await h.parts.source.emit(labelled);
+    await h.parts.source.emit({ ...labelled, issue: 8, id: `labelled:8:agent:build:${AT}` });
+    await vi.waitFor(() => expect(h.parts.runner.running).toBe(running));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(h.parts.runner.running).toBe(running);
+    wait.open();
+    await launcher.stop();
+  });
+
   // `main.ts` is the only link between `sweepMinutes` and the launcher's `sweepMs` (#82).
   it("sweepMinutes reaches the launcher in minutes: a round at start, the next one that many minutes after it", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
