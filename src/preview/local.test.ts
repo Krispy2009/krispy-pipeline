@@ -50,7 +50,7 @@ const phoneConfig = () => ({
 
 interface Harness {
   previewer: LocalPreviewer;
-  execs: { bin: string; args: readonly string[]; env: NodeJS.ProcessEnv; cwd: string }[];
+  execs: { bin: string; args: readonly string[]; env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number }[];
   published: PublishInput[];
   /** What the staging folder held at the moment of publishing. */
   staged: { entries: string[]; pkg: string; app: string; eas: string; bundle: boolean; resolvesExpo: boolean }[];
@@ -70,7 +70,21 @@ function resolvesFrom(dir: string, request: string): boolean {
 }
 
 function harness(
-  options: { current?: string; publish?: () => Promise<{ groupId: string }>; failExport?: boolean; failUpload?: boolean; stageRoot?: string } = {},
+  options: {
+    current?: string;
+    publish?: (input: PublishInput) => Promise<{ groupId: string }>;
+    failExport?: boolean;
+    failUpload?: boolean;
+    stageRoot?: string;
+    /** The PR's fingerprint hash for one platform; otherwise `current`. */
+    hashes?: Partial<Record<"ios" | "android", string>>;
+    /** What happens to one platform's phone bundle. */
+    bundle?: Partial<Record<"ios" | "android", "fail" | "timeout" | "throw">>;
+    /** Extra keys of the resolved app config. */
+    appConfig?: Record<string, unknown>;
+    now?: () => number;
+    onExec?: (args: readonly string[]) => void;
+  } = {},
 ): Harness {
   const execs: Harness["execs"] = [];
   const published: PublishInput[] = [];
@@ -79,7 +93,9 @@ function harness(
   const logs: string[] = [];
   const tokenReads = { count: 0 };
   const fake: Exec = async (bin, args, o) => {
-    execs.push({ bin, args, env: o.env, cwd: o.cwd });
+    execs.push({ bin, args, env: o.env, cwd: o.cwd, timeoutMs: o.timeoutMs });
+    options.onExec?.(args);
+    const platform = args[args.indexOf("--platform") + 1] as "ios" | "android";
     const shot = args.find((arg) => arg.startsWith("--screenshot="));
     if (shot !== undefined) {
       writeFileSync(shot.slice("--screenshot=".length), "png");
@@ -91,9 +107,17 @@ function harness(
       writeFileSync(join(o.cwd, "dist", "index.html"), "<h1>app</h1>");
       return { code: 0, stdout: "", stderr: "" };
     }
-    if (args[0] === "@expo/fingerprint") return { code: 0, stdout: `warming up\n${options.current ?? JSON.stringify({ hash: hash("a"), sources: [] })}`, stderr: "" };
-    if (args[1] === "config") return { code: 0, stdout: JSON.stringify({ name: "Widgets", slug: "widgets" }), stderr: "" };
+    if (args[0] === "@expo/fingerprint") {
+      const own = options.hashes?.[platform];
+      const current = own === undefined ? options.current : JSON.stringify({ hash: hash(own), sources: [] });
+      return { code: 0, stdout: `warming up\n${current ?? JSON.stringify({ hash: hash("a"), sources: [] })}`, stderr: "" };
+    }
+    if (args[1] === "config") return { code: 0, stdout: JSON.stringify({ name: "Widgets", slug: "widgets", ...options.appConfig }), stderr: "" };
     if (args[1] === "export") {
+      const fault = options.bundle?.[platform];
+      if (fault === "throw") throw new Error("disk full");
+      if (fault === "timeout") return { code: null, stdout: "", stderr: "", stopped: "timeout" };
+      if (fault === "fail") return { code: 1, stdout: "", stderr: "" };
       const out = args[args.indexOf("--output-dir") + 1] ?? "";
       mkdirSync(join(out, "_expo"), { recursive: true });
       writeFileSync(join(out, "_expo", "bundle.js"), "bundle");
@@ -116,7 +140,7 @@ function harness(
         bundle: existsSync(join(input.cwd, "dist", "_expo", "bundle.js")),
         resolvesExpo: resolvesFrom(input.cwd, "expo/fingerprint"),
       });
-      return (options.publish ?? (async () => ({ groupId: GROUP })))();
+      return (options.publish ?? (async () => ({ groupId: GROUP })))(input);
     },
   };
   const images: ImageHost = {
@@ -139,6 +163,7 @@ function harness(
     makeExec: () => fake,
     env: { PATH: process.env.PATH ?? "", GH_TOKEN, EXPO_TOKEN, GITHUB_TOKEN: GH_TOKEN, LANG: "C" },
     log: (line) => logs.push(line),
+    ...(options.now === undefined ? {} : { now: options.now }),
   });
   return { previewer, execs, published, staged, uploads, logs, tokenReads };
 }
@@ -322,5 +347,117 @@ describe("LocalPreviewer", () => {
   it("fails for a project with no preview block", async () => {
     const project = projectSchema.parse({ id: "widgets", repo: "acme/widgets", workdir: fixture.workdir, auth: "byo-token", commandUserIds: [1001] });
     expect(await harness().previewer.preview(request(project), signal())).toEqual({ outcome: "failed" });
+  });
+});
+
+describe("LocalPreviewer with two platforms (#99)", () => {
+  const ANDROID_GROUP = "223e4567-e89b-12d3-a456-426614174000";
+  const link = (group: string): string => `https://expo.dev/accounts/acme/projects/widgets/updates/${group}`;
+  const project = (): Project =>
+    projectWith({
+      web: webConfig,
+      phone: {
+        platforms: [
+          { platform: "ios", installedFingerprint: join(state, "ios.json") },
+          { platform: "android", installedFingerprint: join(state, "android.json") },
+        ],
+        easBin: "/usr/local/bin/eas",
+        account: "acme",
+        project: "widgets",
+      },
+    });
+  const publish = async (input: PublishInput): Promise<{ groupId: string }> => ({ groupId: input.platform === "ios" ? GROUP : ANDROID_GROUP });
+  const saveBoth = (): void => {
+    for (const name of ["ios", "android"]) writeFileSync(join(state, `${name}.json`), JSON.stringify({ hash: hash("a"), sources: [] }));
+  };
+
+  it("publishes one update per platform when both match", async () => {
+    saveBoth();
+    const h = harness({ publish });
+    const text = await comment(h, project());
+    expect(h.published.map((input) => input.platform)).toEqual(["ios", "android"]);
+    expect(h.published.map((input) => input.branch)).toEqual(["pr-7", "pr-7"]);
+    expect(h.published[0]?.cwd).not.toBe(h.published[1]?.cwd);
+    expect(h.staged.map((stage) => stage.bundle)).toEqual([true, true]);
+    expect(text).toContain(`iPhone dev app: ${link(GROUP)}`);
+    expect(text).toContain(`Android dev app: ${link(ANDROID_GROUP)}`);
+  });
+
+  it.each([
+    ["ios", "android", "Android", GROUP],
+    ["android", "ios", "iPhone", ANDROID_GROUP],
+  ] as const)("publishes only the platform that matches: %s, not %s", async (matching, differing, label, group) => {
+    saveBoth();
+    const h = harness({ publish, hashes: { [differing]: "b" } });
+    const text = await comment(h, project());
+    expect(h.published.map((input) => input.platform)).toEqual([matching]);
+    expect(text).toContain(link(group));
+    expect(text).toContain(`A new ${label} build is needed.** The native parts changed (the native configuration)`);
+  });
+
+  const faults: [string, Parameters<typeof harness>[0], () => void][] = [
+    ["an unreadable saved fingerprint", { publish }, () => rmSync(join(state, "ios.json"))],
+    ["a failed bundle", { publish, bundle: { ios: "fail" } }, () => undefined],
+    ["a failed publish", { publish: (input) => (input.platform === "ios" ? Promise.reject(new PublishError("no")) : publish(input)) }, () => undefined],
+    ["a runtime version policy", { publish, appConfig: { ios: { runtimeVersion: { policy: "appVersion" } } } }, () => undefined],
+    ["an unexpected error", { publish, bundle: { ios: "throw" } }, () => undefined],
+    ["running out of time", { publish, bundle: { ios: "timeout" } }, () => undefined],
+  ];
+  it.each(faults)("a failure on one platform leaves the other's result: %s", async (_name, options, breakIt) => {
+    saveBoth();
+    breakIt();
+    const h = harness(options);
+    const text = await comment(h, project());
+    expect(text).toContain("No iPhone update.");
+    expect(text).toContain(link(ANDROID_GROUP));
+    expect(h.logs.join("\n")).toContain("(ios)");
+  });
+
+  it("gives the first platform half of the time left, and the second all of the rest", async () => {
+    saveBoth();
+    const h = harness({ publish, now: () => 1_000 });
+    await comment(h, project());
+    const limits = h.execs.filter((call) => call.args[0] === "@expo/fingerprint").map((call) => call.timeoutMs);
+    expect(limits).toEqual([10 * 60_000, 20 * 60_000]);
+    expect(h.published.map((input) => input.timeoutMs)).toEqual([10 * 60_000, 20 * 60_000]);
+  });
+
+  it("removes the first staging folder before anything runs for the second platform", async () => {
+    saveBoth();
+    const stages: string[][] = [];
+    const h = harness({
+      publish,
+      onExec: (args) => {
+        if (args.includes("android")) stages.push(readdirSync(state).filter((name) => name.startsWith("krispy-stage-")));
+      },
+    });
+    await comment(h, project());
+    expect(stages.length).toBeGreaterThan(0);
+    expect(stages.flat()).toEqual([]);
+  });
+
+  it("keeps the Expo token out of every process, log and comment, with two platforms", async () => {
+    saveBoth();
+    const h = harness({
+      publish: async () => {
+        throw new PublishError(`failed ${EXPO_TOKEN}`);
+      },
+    });
+    const text = await comment(h, project());
+    expect(h.published).toHaveLength(2);
+    for (const call of h.execs) {
+      expect(call.env.EXPO_TOKEN).toBeUndefined();
+      expect(JSON.stringify(call.args)).not.toContain(EXPO_TOKEN);
+    }
+    expect(text).not.toContain(EXPO_TOKEN);
+    expect(h.logs.join("\n")).not.toContain(EXPO_TOKEN);
+  });
+
+  it("reads no token when neither platform matches", async () => {
+    saveBoth();
+    const h = harness({ publish, hashes: { ios: "b", android: "c" } });
+    await comment(h, project());
+    expect(h.tokenReads.count).toBe(0);
+    expect(h.published).toEqual([]);
   });
 });

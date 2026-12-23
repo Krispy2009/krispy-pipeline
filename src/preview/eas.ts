@@ -6,8 +6,10 @@ import type { Exec } from "./exec.js";
  * and a test pins that. The real client runs the project's own `eas` binary (an absolute path from the private config) with
  * the Expo token in that one process's environment, nowhere else, and never in an argument.
  *
- * The flags and the JSON `eas update` prints are from memory of the Expo CLI and were not checked against its documentation
- * (the run that wrote this couldn't open it): the manual trial in the PR is what checks them. They are confined to this file.
+ * The flags and the `group` field of the JSON `eas update` prints were first written from memory, then compared (#99) with
+ * the source of `expo/eas-cli` on its default branch, not with a run of an installed `eas`: the manual trial is still what
+ * checks them. They are confined to this file. A project with two platforms calls this once per platform (#99), because
+ * `eas` sends all platforms of one call in a single publish, so one bad platform would lose both.
  */
 
 export interface PublishInput {

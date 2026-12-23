@@ -43,4 +43,20 @@ describe("stagedConfig", () => {
   ])("publishes nothing when the runtime version is a policy at the %s", (_where, config) => {
     expect(stagedConfig(config, undefined)).toEqual({ kind: "runtime-policy" });
   });
+
+  const two = { ...resolved, android: { package: "com.acme.widgets", runtimeVersion: { policy: "appVersion" } } };
+
+  it("ignores the other platform's policy and leaves its block out when given a platform (#99)", () => {
+    const staged = stagedConfig(two, undefined, "ios");
+    expect(staged.kind).toBe("ok");
+    if (staged.kind !== "ok") return;
+    expect(staged.app).toHaveProperty("ios");
+    expect(staged.app).not.toHaveProperty("android");
+    expect(stagedConfig(two, undefined, "android")).toEqual({ kind: "runtime-policy" });
+    expect(stagedConfig(two, undefined)).toEqual({ kind: "runtime-policy" });
+  });
+
+  it("still refuses a top-level policy when given a platform (#99)", () => {
+    expect(stagedConfig({ ...resolved, runtimeVersion: { policy: "fingerprint" } }, undefined, "ios")).toEqual({ kind: "runtime-policy" });
+  });
 });
