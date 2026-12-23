@@ -80,9 +80,9 @@ mergeMethod: merge         # merge | squash | rebase: how the launcher merges an
 # Optional (#96): show each PR of a phone app visually. Leave the whole block out and the project runs exactly as before.
 # After the PR's checks pass, the launcher exports the web build, screenshots the screens below (and up to 5 more that the
 # approved plan names) and posts them on the PR.
-# With `phone`, it also compares the PR's native fingerprint with the one saved for the dev build on your phone: a match
-# publishes ONE EAS Update to the branch pr-<number> and posts its link; a difference publishes nothing and says a new build
-# is needed. The launcher never starts an EAS build. `nativeAreas` are parts that need a real phone: a PR that touches one
+# With `phone`, it also compares the PR's native fingerprint, for each platform, with the one saved for that dev build: a match
+# publishes one EAS Update for that platform to the branch pr-<number> and posts its link; a difference publishes nothing for
+# it and says a new build is needed. The launcher never starts an EAS build. `nativeAreas` are parts that need a real phone: a PR that touches one
 # asks for a phone check, and names it. The Expo token is read from the OS keyring (entry `expo:<project id>` under service
 # `krispy-pipeline`), used only by the launcher's publish step, and never put in an agent's environment.
 preview:
@@ -95,8 +95,12 @@ preview:
       - { name: Home, path: / }
       - { name: Settings, path: /settings }
   phone:                                      # optional: leave out for screenshots only
-    platform: ios                             # ios | android: one platform per project
-    installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint.json   # saved when the dev build was made
+    platforms:                                # one or both of ios and android, each with its own file, saved when its dev build was made
+      - { platform: ios, installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint-ios.json }
+      - { platform: android, installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint-android.json }
+    # For one platform you can write it without the list:
+    #   platform: ios
+    #   installedFingerprint: /home/me/.config/krispy-pipeline/widgets-fingerprint.json
     easBin: /usr/local/bin/eas                # absolute path, so a PR's own copy is never run
     account: acme                             # the Expo account and project slug, only to build the update's link
     project: widgets

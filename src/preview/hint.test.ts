@@ -28,6 +28,23 @@ describe("previewHint", () => {
     for (const secret of ["/usr/bin/chromium", "/bin/eas", "/f.json", "acme", "src/maps", "expo export"]) expect(text).not.toContain(secret);
   });
 
+  it("is the same for a project with two phone types (#99)", () => {
+    const two = previewSchema.parse({
+      web: { chromium: "/usr/bin/chromium", screens: preview.web.screens },
+      phone: {
+        platforms: [
+          { platform: "ios", installedFingerprint: "/ios.json" },
+          { platform: "android", installedFingerprint: "/android.json" },
+        ],
+        easBin: "/bin/eas",
+        account: "acme",
+        project: "widgets",
+      },
+      nativeAreas: preview.nativeAreas,
+    });
+    expect(previewHint(two)).toEqual(previewHint(preview));
+  });
+
   it("says no phone update when the project has no phone block", () => {
     expect(previewHint({ ...preview, phone: undefined }).phoneUpdate).toBe(false);
   });
