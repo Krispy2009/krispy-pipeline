@@ -1,17 +1,23 @@
 /**
  * The one comment a preview posts on the PR (#96), in fixed words. The only values that come from outside the sentences are
- * names the private config validated (screen and area names), package names that passed the npm-name pattern, links the
- * launcher built itself, and a short SHA. Nothing a PR, a run or a tool printed is copied in (ADR 0003).
+ * names the private config validated (screen and area names), screen names from an approved plan that passed the same check
+ * (#98), package names that passed the npm-name pattern, links the launcher built itself, and a short SHA. Nothing else a
+ * PR, a run or a tool printed is copied in (ADR 0003).
  */
+
+import { MAX_PLAN_SCREENS } from "./plan-screens.js";
 
 export interface ScreenshotLink {
   name: string;
   /** A link the launcher built to the committed image. */
   url: string;
+  /** The approved plan named this screen (#98). */
+  fromPlan?: true;
 }
 
 export type ScreenshotsResult =
-  | { kind: "shown"; shots: ScreenshotLink[] }
+  /** `extraFailed`: a screen the plan named couldn't be taken (#98). */
+  | { kind: "shown"; shots: ScreenshotLink[]; extraFailed?: boolean }
   /** The web part didn't produce them, so the comment says so and which stage failed. */
   | { kind: "missing"; why: "export" | "browser" | "upload" | "time" };
 
@@ -29,6 +35,8 @@ export interface PreviewReport {
   phone: PhoneResult;
   /** Names of the configured native areas the PR touches. */
   areas: string[];
+  /** What was wrong with the plan's list of extra screens (#98). */
+  plan?: { malformed: boolean; overLimit: boolean };
 }
 
 const WHY_SCREENSHOTS: Record<Extract<ScreenshotsResult, { kind: "missing" }>["why"], string> = {
@@ -51,6 +59,10 @@ const list = (names: readonly string[]): string => names.join(", ");
 
 export function previewComment(report: PreviewReport): string {
   const { screenshots, phone, areas } = report;
+  const notes: string[] = [];
+  if (report.plan?.malformed === true) notes.push("Some of the plan's extra screens weren't in the right form, so they were left out.");
+  if (report.plan?.overLimit === true) notes.push(`The plan named more than ${MAX_PLAN_SCREENS} extra screens; only the first ${MAX_PLAN_SCREENS} were used.`);
+  if (screenshots.kind === "shown" && screenshots.extraFailed === true) notes.push("A screen the plan named couldn't be taken.");
   const lines: string[] = ["## 👀 Read this first", ""];
 
   // What a person needs first: is a phone check needed?
@@ -60,6 +72,7 @@ export function previewComment(report: PreviewReport): string {
     // "Enough" only when the screenshots are shown and the phone part found no native change: a check that couldn't run isn't a pass.
     const missing: string[] = [];
     if (screenshots.kind === "missing") missing.push("there are no screenshots");
+    if (notes.length > 0) missing.push("not every screen the plan named is shown");
     if (phone.kind === "new-build") missing.push("a new build is needed");
     if (phone.kind === "not-published") missing.push("the phone update couldn't be checked or published");
     if (missing.length === 0) {
@@ -88,10 +101,14 @@ export function previewComment(report: PreviewReport): string {
   }
 
   lines.push("---", "", `## 🖼️ Web screenshots (\`${report.sha.slice(0, 7)}\`)`, "");
+  for (const note of notes) lines.push(note, "");
   if (screenshots.kind === "missing") {
     lines.push(`No screenshots: ${WHY_SCREENSHOTS[screenshots.why]}.`);
   } else {
-    for (const shot of screenshots.shots) lines.push(`**${shot.name}** ([open](${shot.url}))`, "", `![${shot.name}](${shot.url})`, "");
+    for (const shot of screenshots.shots) {
+      const label = shot.fromPlan === true ? `${shot.name} (named by the plan)` : shot.name;
+      lines.push(`**${label}** ([open](${shot.url}))`, "", `![${label}](${shot.url})`, "");
+    }
   }
   return `${lines.join("\n").trimEnd()}\n`;
 }

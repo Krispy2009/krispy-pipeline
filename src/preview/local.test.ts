@@ -10,6 +10,7 @@ import { makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { PublishError, type EasClient, type PublishInput } from "./eas.js";
 import type { Exec } from "./exec.js";
 import { LocalPreviewer } from "./local.js";
+import { planScreens } from "./plan-screens.js";
 
 const EXPO_TOKEN = "expo-secret-token-1234567890";
 const GH_TOKEN = "gh-secret-token-0987654321";
@@ -203,6 +204,22 @@ describe("LocalPreviewer", () => {
     expect(h.uploads[0]?.map((file) => file.path)).toEqual([`pr-7/${fixture.prSha}/1.png`, `pr-7/${fixture.prSha}/2.png`]);
     expect(text).toContain("![Home]");
     expect(text).toContain("![Settings]");
+  });
+
+  it("shows the configured screens and the plan's, and never repeats a rejected entry (#98)", async () => {
+    const h = harness();
+    const project = projectWith({ web: webConfig });
+    const body = "### 📸 Extra screens\n- Profile: `/profile`\n- Prefs: `/settings`\n- <b>sneaky</b>: `/../etc`";
+    const planned = planScreens(body, project.preview?.web.screens ?? []);
+    const result = await h.previewer.preview({ ...request(project), planScreens: planned }, signal());
+    const text = result.outcome === "done" ? result.comment : "";
+    expect(h.uploads[0]).toHaveLength(3);
+    expect(text).toContain("![Home]");
+    expect(text).toContain("![Settings]");
+    expect(text).toContain("![Profile (named by the plan)]");
+    expect(text).not.toContain("Prefs");
+    expect(text).toContain("weren't in the right form");
+    for (const out of [text, h.logs.join("\n")]) expect(out).not.toMatch(/sneaky|etc/);
   });
 
   it("still reports the phone result when the web export fails", async () => {

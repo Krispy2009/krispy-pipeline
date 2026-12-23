@@ -47,6 +47,25 @@ describe("previewComment", () => {
     expect(text).toContain("([open](https://x.example/h.png))");
   });
 
+  it("labels a screen the plan named, and leaves a comment without any as it was (#98)", () => {
+    const shots = [{ name: "Profile", url: "https://x.example/p.png", fromPlan: true as const }];
+    const text = previewComment({ ...base, screenshots: { kind: "shown", shots, extraFailed: false } });
+    expect(text).toContain("![Profile (named by the plan)](https://x.example/p.png)");
+    expect(text).toContain("Screenshots and tests are enough");
+    expect(previewComment({ ...base, plan: { malformed: false, overLimit: false } })).toBe(previewComment(base));
+  });
+
+  it.each([
+    ["weren't in the right form", { ...base, plan: { malformed: true, overLimit: false } }],
+    ["more than 5 extra screens", { ...base, plan: { malformed: false, overLimit: true } }],
+    ["couldn't be taken", { ...base, screenshots: { kind: "shown" as const, shots: [], extraFailed: true } }],
+  ])("says that screens %s, and doesn't call the screenshots enough", (words, report) => {
+    const text = previewComment(report);
+    expect(text).toContain(words);
+    expect(text).toContain("Not checked in full");
+    expect(text).not.toContain("Screenshots and tests are enough");
+  });
+
   it("says which stage failed when there are no screenshots", () => {
     expect(previewComment({ ...base, screenshots: { kind: "missing", why: "export" } })).toContain("No screenshots: the web build couldn't be made.");
   });

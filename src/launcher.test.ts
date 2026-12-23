@@ -2334,6 +2334,37 @@ describe("launcher", () => {
         expect(r.tracker.writes).toEqual(["comment", "merge"]);
       });
 
+      const namingPlan = { ...planComment, body: `### 📸 Extra screens\n\n- Profile: \`/profile\`\n\n${planComment.body}` };
+
+      it("passes the screens the approved plan names to the previewer (#98)", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { comments: [namingPlan, approval] });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests[0]?.planScreens).toEqual({ screens: [{ name: "Profile", path: "/profile" }], malformed: false, overLimit: false });
+      });
+
+      it.each([
+        ["whose approval is gone", [namingPlan]],
+        ["approved by an ID that isn't allowlisted", [namingPlan, { ...approval, authorId: 666 }]],
+        ["that no launcher run posted", [planComment, approval, { ...namingPlan, id: 5999 }]],
+      ])("reads no screens from a plan %s (#98)", async (_what, comments) => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer, { comments });
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests).toHaveLength(1);
+        expect(previewer.requests[0]).not.toHaveProperty("planScreens");
+      });
+
+      it("asks for the same preview as before when the approved plan names no screens (#98)", async () => {
+        const previewer = new FakePreviewer();
+        const r = await previewRig(previewer);
+        await r.sources[0]?.emit(checksEvent(1));
+        await settle(r.launcher);
+        expect(previewer.requests[0]).not.toHaveProperty("planScreens");
+      });
+
       it("previews a green head whose verdict asks for changes, and never merges it", async () => {
         const previewer = new FakePreviewer();
         const r = await previewRig(previewer, { pr: prState({ reviews: [verdictReview(6001, "changes")] }) });

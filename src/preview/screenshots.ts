@@ -102,7 +102,12 @@ export interface Screenshot {
   name: string;
   /** The PNG's path in `outDir`: `<index>.png`, never named from config text. */
   file: string;
+  /** The plan named this screen (#98), not the config. */
+  fromPlan?: true;
 }
+
+/** The longest one of the plan's screens may take, so it can't use up the time the phone update needs. */
+export const EXTRA_SCREEN_MS = 60_000;
 
 export interface TakeOptions {
   exec: Exec;
@@ -114,6 +119,8 @@ export interface TakeOptions {
   /** A fresh folder for the browser's profile, so it never uses the launcher user's own profile or one left by another PR. */
   profileDir: string;
   screens: PreviewConfig["web"]["screens"];
+  /** The plan's extra screens (#98), taken after the configured ones. One that fails is left out, not the whole set. */
+  extraScreens?: PreviewConfig["web"]["screens"];
   viewport: PreviewConfig["web"]["viewport"];
   /** A scrubbed environment: no token of any kind. */
   env: NodeJS.ProcessEnv;
@@ -123,19 +130,25 @@ export interface TakeOptions {
   now: () => number;
 }
 
-export type TakeResult = { kind: "ok"; shots: Screenshot[] } | { kind: "failed"; why: "export" | "browser" | "time" };
+export type TakeResult =
+  /** `extraFailed`: a screen the plan named isn't among the shots. */
+  { kind: "ok"; shots: Screenshot[]; extraFailed: boolean } | { kind: "failed"; why: "export" | "browser" | "time" };
 
-/** One screenshot per screen, or the stage that failed. A screen that can't be taken fails the whole set: a half set misleads. */
+/**
+ * One screenshot per screen, or the stage that failed. A configured screen that can't be taken fails the whole set: a half
+ * set misleads. One of the plan's extra screens (#98) is left out and reported instead, and after one has timed out the
+ * rest of them are skipped.
+ */
 export async function takeScreenshots(options: TakeOptions): Promise<TakeResult> {
   // An export with no `index.html` would be answered with an error page, which the browser would photograph as the screen.
   if ((await resolveInside(options.root, "/index.html").catch(() => undefined)) === undefined) return { kind: "failed", why: "export" };
   const server = await startStaticServer(options.root);
   try {
     const shots: Screenshot[] = [];
-    for (const [index, screen] of options.screens.entries()) {
+    const take = async (screen: { name: string; path: string }, number: number, limit: number): Promise<Screenshot | "browser" | "time"> => {
       const left = options.deadline - options.now();
-      if (left <= 0) return { kind: "failed", why: "time" };
-      const file = join(options.outDir, `${index + 1}.png`);
+      if (left <= 0) return "time";
+      const file = join(options.outDir, `${number}.png`);
       const result = await options.exec(
         options.chromium,
         [
@@ -149,14 +162,29 @@ export async function takeScreenshots(options: TakeOptions): Promise<TakeResult>
           `--screenshot=${file}`,
           `${server.origin}${screen.path}`,
         ],
-        { cwd: options.outDir, env: options.env, timeoutMs: left, signal: options.signal },
+        { cwd: options.outDir, env: options.env, timeoutMs: Math.min(left, limit), signal: options.signal },
       );
-      if (result.stopped === "timeout") return { kind: "failed", why: "time" };
-      if (result.stopped !== undefined || result.code !== 0) return { kind: "failed", why: "browser" };
-      if (!(await stat(file).then((info) => info.isFile() && info.size > 0, () => false))) return { kind: "failed", why: "browser" };
-      shots.push({ name: screen.name, file });
+      if (result.stopped === "timeout") return "time";
+      if (result.stopped !== undefined || result.code !== 0) return "browser";
+      if (!(await stat(file).then((info) => info.isFile() && info.size > 0, () => false))) return "browser";
+      return { name: screen.name, file };
+    };
+    for (const [index, screen] of options.screens.entries()) {
+      const shot = await take(screen, index + 1, Number.POSITIVE_INFINITY);
+      if (typeof shot === "string") return { kind: "failed", why: shot };
+      shots.push(shot);
     }
-    return { kind: "ok", shots };
+    let extraFailed = false;
+    for (const [index, screen] of (options.extraScreens ?? []).entries()) {
+      const shot = await take(screen, options.screens.length + index + 1, EXTRA_SCREEN_MS);
+      if (typeof shot !== "string") {
+        shots.push({ ...shot, fromPlan: true });
+        continue;
+      }
+      extraFailed = true;
+      if (shot === "time") break;
+    }
+    return { kind: "ok", shots, extraFailed };
   } finally {
     await server.close();
   }

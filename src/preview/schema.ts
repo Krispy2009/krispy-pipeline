@@ -23,7 +23,8 @@ const pathGlob = z
 
 const absolutePath = z.string().min(1).refine((path) => path.startsWith("/") && !path.split("/").includes(".."), "must be an absolute path");
 
-const screenSchema = z.strictObject({ name: screenName, path: screenPath });
+/** One screen. A plan's extra screens (#98) are held to the same rules as the configured ones. */
+export const screenSchema = z.strictObject({ name: screenName, path: screenPath });
 
 const webSchema = z.strictObject({
   /** Exports the web build into `outputDir`. Run in the PR's worktree, without the Expo token. */

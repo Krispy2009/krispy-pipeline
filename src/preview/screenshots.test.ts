@@ -120,6 +120,36 @@ describe("takeScreenshots", () => {
     expect(await takeScreenshots({ ...base, exec, root, outDir })).toEqual({ kind: "failed", why: "browser" });
   });
 
+  const extraScreens = [{ name: "Profile", path: "/profile" }, { name: "About", path: "/about" }];
+
+  it("takes the plan's screens after the configured ones, numbered on", async () => {
+    const result = await takeScreenshots({ ...base, exec: browser([]), root, outDir, extraScreens });
+    expect(result).toMatchObject({ kind: "ok", extraFailed: false });
+    if (result.kind !== "ok") return;
+    expect(result.shots.map((shot) => [shot.name, shot.fromPlan ?? false])).toEqual([["Home", false], ["Settings", false], ["Profile", true], ["About", true]]);
+    expect(result.shots.at(-1)?.file).toBe(join(outDir, "4.png"));
+  });
+
+  it("leaves out an extra screen that fails and takes the rest", async () => {
+    const ok = browser([]);
+    const exec: Exec = async (bin, args, o) => (args.at(-1)?.endsWith("/profile") === true ? { code: 1, stdout: "", stderr: "" } : ok(bin, args, o));
+    const result = await takeScreenshots({ ...base, exec, root, outDir, extraScreens });
+    expect(result).toMatchObject({ kind: "ok", extraFailed: true });
+    if (result.kind === "ok") expect(result.shots.map((shot) => shot.name)).toEqual(["Home", "Settings", "About"]);
+  });
+
+  it("gives an extra screen at most a minute, and skips the others after a timeout", async () => {
+    const ok = browser([]);
+    const limits: number[] = [];
+    const exec: Exec = async (bin, args, o) => {
+      limits.push(o.timeoutMs);
+      return args.at(-1)?.endsWith("/profile") === true ? { code: null, stdout: "", stderr: "", stopped: "timeout" } : ok(bin, args, o);
+    };
+    const result = await takeScreenshots({ ...base, deadline: 600_000, exec, root, outDir, extraScreens });
+    expect(result).toMatchObject({ kind: "ok", extraFailed: true });
+    expect(limits).toEqual([600_000, 600_000, 60_000]);
+  });
+
   it("fails when the browser exits cleanly but wrote no image", async () => {
     const exec: Exec = async () => ({ code: 0, stdout: "", stderr: "" });
     expect(await takeScreenshots({ ...base, exec, root, outDir })).toEqual({ kind: "failed", why: "browser" });

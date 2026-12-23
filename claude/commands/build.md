@@ -44,7 +44,7 @@ The launcher does the preview, not you: as soon as the PR's checks are green, wh
 - **A new native dependency or config plugin.** Name the package or plugin. The phone update can't run on the dev build already installed, so a person has to decide on one new build. Say so.
 - **A native area is touched.** Name each area from `nativeAreas` whose files you changed, and say a phone check is needed. If you touched none, say screenshots and tests are enough.
 
-More than one case can apply. Don't claim a phone update was published or a screenshot was taken: the launcher's comment on the PR has the final word, and if it disagrees with yours, it wins. If the plan's **Verified by** names a screenshot or a phone check, list in **How to test** which of the configured screens to look at, or the check to do.
+More than one case can apply. Don't claim a phone update was published or a screenshot was taken: the launcher's comment on the PR has the final word, and if it disagrees with yours, it wins. If the plan's **Verified by** names a screenshot or a phone check, list in **How to test** which of the configured screens, or of the plan's "Extra screens", to look at, or the check to do.
 
 ## 1. Find the plan
 

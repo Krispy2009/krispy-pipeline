@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
+import { MAX_PLAN_SCREENS, planScreens } from "./preview/plan-screens.js";
 import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
 import { bashRuleMatches } from "./testing/tool-rules.js";
@@ -742,6 +743,17 @@ describe("the commands in claude/", () => {
       expect(text).toMatch(/a phone check/);
     });
 
+    it("shows a plan's extra screens in the form the launcher parses, with the launcher's limit (#98)", () => {
+      const text = read("claude/commands/pickup.md");
+      const example = text.split(/^```.*$/m).find((block) => block.includes("- Profile: `/profile`"));
+      expect(planScreens(example ?? "", [])).toEqual({
+        screens: [{ name: "Profile", path: "/profile" }, { name: "Edit profile", path: "/profile/edit" }],
+        malformed: false,
+        overLimit: false,
+      });
+      expect(text).toContain(`At most ${MAX_PLAN_SCREENS} screens.`);
+    });
+
     it("adds no command to the section: the hint is read with Read, so no allowedTools rule is needed", () => {
       expect(section()).not.toMatch(/`(gh|git|pnpm|npx|eas|expo) /);
     });
@@ -1010,6 +1022,7 @@ describe("the commands in claude/", () => {
         "### ✅ Acceptance mapping",
         "### 🪜 Steps",
         "### 🧪 Tests",
+        "### 📸 Extra screens",
         "### ⚖️ Decisions touched / risks",
         "### ❓ Questions",
       ]);

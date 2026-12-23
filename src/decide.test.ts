@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { blockersToRead, checkAutoRetry, checkFollowUp, checkResume, decide, interruptedReason, REVIEW_CHECKS_WAIT_MS, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
+import { approvedPlanBody, blockersToRead, checkAutoRetry, checkFollowUp, checkResume, decide, interruptedReason, REVIEW_CHECKS_WAIT_MS, runFinishedId, usagePauseComment, type Decision, type DecideConfig, type DecideEvent, type RunFinished, type Sweep } from "./decide.js";
 import {
   checksCompletedEventId,
   commentEventId,
@@ -5658,5 +5658,31 @@ describe("a new head is reviewed once its checks have finished (#111)", () => {
     const state = withPr([review(1, "changes", SHA_A), review(2, "changes", SHA_A), review(3, "changes", SHA_B)], { headSha: SHA_C, checks: "pending" });
     const history = [...builtLedger, reviewRun([1, 2]), reviewRun([3], SHA_B)];
     expect(decide(headEvent(SHA_C), state, history, config)).toMatchObject({ action: "handback", handback: { kind: "reviews-used" } });
+  });
+});
+
+describe("the approved plan the preview reads screens from (#98)", () => {
+  const body = (state: TicketState, history: History = builtLedger): string | undefined => approvedPlanBody(state, history, config, REPO);
+  const approved = planned([approval]);
+  const planText = planComment(500, PLAN1).body;
+
+  it("is the latest launcher plan a build ran on, approved by /approve or a 👍", () => {
+    expect(body(approved)).toBe(planText);
+    expect(body(planned(), [...planLedger, run("build", { planId: PLAN1, triggerReactionId: 9 })])).toBe(planText);
+  });
+
+  it.each<[string, TicketState, History?]>([
+    ["no build ran on it", approved, planLedger],
+    ["a newer plan isn't approved yet", planned([approval, planComment(600, PLAN2)]), [...builtLedger, planRun(600, PLAN2)]],
+    ["no launcher run posted the plan, though its author is allowlisted", approved, [run("build", { planId: PLAN1, triggerCommentId: 501 })]],
+    ["the approval was deleted", planned()],
+    ["the approval is from an ID that isn't allowlisted", planned([comment(501, `/approve ${PLAN1}`, STRANGER)])],
+    ["the issue body was edited", planned([approval], { bodyHash: "ffffffffffff" })],
+  ])("is nothing when %s", (_why, state, history) => {
+    expect(body(state, history)).toBeUndefined();
+  });
+
+  it("ignores another repo's records", () => {
+    expect(approvedPlanBody(approved, builtLedger, config, "acme/gadgets")).toBeUndefined();
   });
 });
