@@ -401,8 +401,9 @@ function onCheckedOnIssue(comment: Comment, state: TicketState, runs: readonly R
  * author's numeric ID, that the launcher didn't post it, that it wasn't acted on and that the issue is open. It is never
  * acted on as the command it resembles. It gets one `reply` in fixed words, which never quote the comment, recorded
  * against the comment so an edit or a repeated event isn't answered twice. A ticket that is stopped or has lost its
- * trigger label gets none, as for `/retry`. On the PR conversation only `/retry` and `/answer` are answered, because the
- * other commands don't count there even when they are spelled right.
+ * trigger label gets none, as for `/retry`. On the PR conversation only `/retry` and `/answer` are answered (and
+ * `/checked` where the project holds for a phone check, #100), because the other commands don't count there even when
+ * they are spelled right.
  */
 function onNearMiss(
   name: CommandName,
