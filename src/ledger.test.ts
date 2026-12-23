@@ -211,6 +211,18 @@ describe("ledger", () => {
     expect(await createLedger(file).load()).toEqual([preview]);
   });
 
+  it("round-trips whether a preview asked for a phone check (#100), loads one written without it and refuses another value", async () => {
+    const ledger = createLedger(file);
+    const older = record({ command: "preview", commentIds: [7001], headSha: "a".repeat(40) });
+    const asked = { ...older, phoneCheck: true };
+    const not = { ...older, phoneCheck: false };
+    for (const entry of [older, asked, not]) await ledger.append(entry);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([older, asked, not]);
+    expect(loaded[0]).not.toHaveProperty("phoneCheck");
+    await expect(createLedger(file).append({ ...older, phoneCheck: "yes" as unknown as boolean })).rejects.toBeInstanceOf(LedgerError);
+  });
+
   it("round-trips the fields of a restarted step and of a reply (#63), and loads records written without them", async () => {
     const ledger = createLedger(file);
     const restarted: RunRecord = {

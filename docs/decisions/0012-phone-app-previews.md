@@ -27,6 +27,10 @@ For a project with a phone app (Expo / React Native), green checks say the tests
 - Rolling back to a launcher from before this refuses a ledger that holds a `preview` record, as with `sync` and `followup`.
 - Out of scope, as the ticket says: starting any EAS build, device automation, Expo Go, native screenshots.
 
+## Amendment, 2026-12-23 (#100): a project can hold the merge for a phone check
+
+"A failed preview never holds up the merge" stays true unless the project sets `preview.holdForPhoneCheck` (off by default). With it on, the merge of a head waits for a person's `/checked` when its preview asked for a phone check, and also when the preview failed or nothing records the answer. That is a deliberate exception: nobody knows whether a check was needed. The `preview` record keeps the answer (`phoneCheck`); the launcher never reads it from the comment's text. A failed preview is still one attempt per head, and isn't retried. The gate is in [0010](0010-launcher-merges.md), the command in [0003](0003-trust-by-identity.md).
+
 ## Amendment, 2026-12-23 (#98): the approved plan can add screens
 
 The config list alone misses a change to a screen that isn't on it. A plan can now name more.

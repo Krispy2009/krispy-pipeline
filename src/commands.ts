@@ -5,6 +5,8 @@
  * A command is the first non-empty line of the comment, outside a fenced block. `/approve` is strict (it starts a
  * build): bare, or followed by exactly one plan ID. Anything else after it is not an approval.
  *
+ * `/checked` (#100) is stricter still: it confirms a phone check only when it is the whole comment.
+ *
  * `/answer` carries a decision as free text, on the command's line or below it. Only whether there is any text is read
  * here (`hasText`): the text itself never leaves the comment, because the agent reads the comment, not a copy (#63).
  */
@@ -13,6 +15,7 @@ export type Command =
   | { name: "approve"; planId?: string }
   | { name: "answer"; hasText: boolean }
   | { name: "retry" }
+  | { name: "checked" }
   | { name: "changes" | "stop" };
 
 const APPROVE = /^\/approve(?:[ \t]+(p\d+-\d{12}))?$/;
@@ -25,6 +28,8 @@ export function parseCommand(body: string): Command | undefined {
   const first = lines[at];
   if (first === undefined || FENCE.test(first)) return undefined;
   const line = first.trim();
+  // `/checked` lets a merge go ahead (#100), so it is the whole comment: "/checked" with a note below it confirms nothing.
+  if (body.trim() === "/checked") return { name: "checked" };
   const approve = APPROVE.exec(line);
   if (approve) return approve[1] === undefined ? { name: "approve" } : { name: "approve", planId: approve[1] };
   const other = OTHER.exec(line);
@@ -42,13 +47,13 @@ export function parseCommand(body: string): Command | undefined {
 
 export type CommandName = Command["name"];
 
-const COMMAND_NAMES: readonly CommandName[] = ["approve", "changes", "answer", "stop", "retry"];
+const COMMAND_NAMES: readonly CommandName[] = ["approve", "changes", "answer", "stop", "retry", "checked"];
 
 /** The word after the slash: letters only, then closing punctuation, then a space or the end of the line. */
 const NEAR_MISS = /^\/([A-Za-z]+)[.,!?;:]*(?:[ \t]|$)/;
 
 /** Ordinary words one edit away from a command. A comment that starts with one of them is prose, not a typo. */
-const ORDINARY_WORDS: ReadonlySet<string> = new Set(["shop", "step", "slop", "stow", "top", "atop", "charges", "chances", "retro"]);
+const ORDINARY_WORDS: ReadonlySet<string> = new Set(["shop", "step", "slop", "stow", "top", "atop", "charges", "chances", "retro", "checker"]);
 
 /** Whether `a` and `b` are one edit apart: a letter missing, extra or wrong, or two neighbours swapped. */
 function oneEditApart(a: string, b: string): boolean {

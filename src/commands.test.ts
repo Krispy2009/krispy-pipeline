@@ -20,6 +20,8 @@ describe("parseCommand", () => {
     ["/stop", { name: "stop" }],
     ["/retry", { name: "retry" }],
     ["/retry please", { name: "retry" }],
+    ["/checked", { name: "checked" }],
+    ["\n  /checked  \n", { name: "checked" }],
   ])("reads %j", (body, expected) => {
     expect(parseCommand(body)).toEqual(expected);
   });
@@ -37,6 +39,9 @@ describe("parseCommand", () => {
     ["a longer command name with a dash", "/changes-requested"],
     ["an unknown command", "/merge"],
     ["a command in the middle of a line", "please /approve"],
+    ["a confirmation followed by words (#100)", "/checked it is broken"],
+    ["a confirmation with a note below it (#100)", "/checked\nbut payments are broken"],
+    ["a quoted confirmation (#100)", "> /checked"],
   ])("ignores %s", (_name, body) => {
     expect(parseCommand(body)).toBeUndefined();
   });
@@ -71,6 +76,10 @@ describe("nearMiss (#87)", () => {
     ["/stop.", "stop"],
     ["/stoop", "stop"],
     ["/stop!!", "stop"],
+    ["/checked.", "checked"],
+    ["/checked it is broken", "checked"],
+    ["/checked\nbut payments are broken", "checked"],
+    ["/cheked", "checked"],
   ])("reads %j as a mistyped %s", (body, expected) => {
     expect(nearMiss(body)).toBe(expected);
   });
@@ -102,6 +111,7 @@ describe("nearMiss (#87)", () => {
     ["a command in the middle of a line", "please /approve."],
     ["a URL", "https://example.com/approve."],
     ["punctuation before the slash", "(/approve.)"],
+    ["a word one edit from /checked (#100)", "/checker"],
   ])("says nothing about %s", (_name, body) => {
     expect(nearMiss(body)).toBeUndefined();
   });

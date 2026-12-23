@@ -2301,7 +2301,7 @@ describe("launcher", () => {
       class FakePreviewer implements Previewer {
         readonly requests: PreviewRequest[] = [];
         signals: AbortSignal[] = [];
-        result: () => Promise<PreviewResult> = async () => ({ outcome: "done", comment: PREVIEW_COMMENT });
+        result: () => Promise<PreviewResult> = async () => ({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: false });
         async preview(request: PreviewRequest, signal: AbortSignal): Promise<PreviewResult> {
           this.requests.push(request);
           this.signals.push(signal);
@@ -2501,7 +2501,7 @@ describe("launcher", () => {
         await settle(r.launcher);
         expect(previews(r)).toEqual([]);
         expect(r.tracker.merges).toEqual([]);
-        previewer.result = async () => ({ outcome: "done", comment: PREVIEW_COMMENT });
+        previewer.result = async () => ({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: false });
         r.tracker.open.set(REPO, [7]);
         await r.launcher.sweep();
         await settle(r.launcher);
@@ -2528,12 +2528,121 @@ describe("launcher", () => {
         expect(previews(r)).toEqual([]);
       });
 
+      describe("holding the merge for a phone check (#100)", () => {
+        const holding = (): Project =>
+          project({ preview: { web: { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] }, holdForPhoneCheck: true } });
+        /** After the preview comment (7001) and the waiting message (7002). */
+        const CHECKED = { id: 8001, authorId: HUMAN, body: "/checked" };
+        const typed = (id = CHECKED.id): LauncherEvent => ({
+          type: "comment",
+          repo: REPO,
+          id: `comment:${id}:${AT}`,
+          issue: 30,
+          commentId: id,
+          authorId: HUMAN,
+          body: "/checked",
+          updatedAt: AT,
+        });
+        const waitingFor = (r: Rig): string[] => r.tracker.comments.map((c) => c.body).filter((body) => body.includes("Waiting for you before merging"));
+
+        async function held(result: PreviewResult): Promise<{ r: Rig; previewer: FakePreviewer }> {
+          const previewer = new FakePreviewer();
+          previewer.result = async () => result;
+          const r = await previewRig(previewer, {}, holding());
+          await r.sources[0]?.emit(checksEvent(1));
+          await settle(r.launcher);
+          return { r, previewer };
+        }
+        const confirm = async (r: Rig): Promise<void> => {
+          r.tracker.states.set(7, approved({ comments: [CHECKED] }));
+          r.tracker.prIssues.set(30, 7);
+          await r.sources[0]?.emit(typed());
+          await settle(r.launcher);
+        };
+
+        it("holds the merge, says so once, and merges after /checked", async () => {
+          const { r } = await held({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: true });
+          expect(previews(r)).toEqual([expect.objectContaining({ phoneCheck: true })]);
+          expect(r.tracker.merges).toEqual([]);
+          expect(waitingFor(r)).toHaveLength(1);
+          await r.sources[0]?.emit(checksEvent(2));
+          await settle(r.launcher);
+          expect(waitingFor(r)).toHaveLength(1);
+          await confirm(r);
+          expect(r.tracker.merges).toEqual([{ number: 30, options: { sha: SHA_A, method: "merge" } }]);
+        });
+
+        it("merges without a confirmation when no phone check was asked for", async () => {
+          const { r } = await held({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: false });
+          expect(r.tracker.merges).toHaveLength(1);
+          expect(waitingFor(r)).toEqual([]);
+        });
+
+        it("holds the merge after a failed preview, until /checked", async () => {
+          const { r } = await held({ outcome: "failed" });
+          expect(previews(r)[0]).not.toHaveProperty("phoneCheck");
+          expect(r.tracker.merges).toEqual([]);
+          expect(waitingFor(r)).toHaveLength(1);
+          await confirm(r);
+          expect(r.tracker.merges).toHaveLength(1);
+        });
+
+        it("says it once after a restart, and says it again for a new head", async () => {
+          const { r } = await held({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: true });
+          const again = await rig({ project: holding(), deps: { previewer: new FakePreviewer() } });
+          again.ledger.runs.push(...r.ledger.runs);
+          again.tracker.states.set(7, approved());
+          again.tracker.open.set(REPO, [7]);
+          await again.sources[0]?.emit(checksEvent(3));
+          await again.launcher.sweep();
+          await settle(again.launcher);
+          expect(again.tracker.comments).toEqual([]);
+          expect(again.tracker.merges).toEqual([]);
+
+          const head = "b".repeat(40);
+          const previewer = new FakePreviewer();
+          previewer.result = async () => ({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: true });
+          const next = await rig({ project: holding(), deps: { previewer } });
+          next.ledger.runs.push(...r.ledger.runs, { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6002], headSha: head });
+          next.tracker.states.set(7, approved({ headSha: head, reviews: [verdictReview(6001, "approve"), verdictReview(6002, "approve", head)] }));
+          await next.sources[0]?.emit(checksEvent(4));
+          await settle(next.launcher);
+          expect(waitingFor(next)).toHaveLength(1);
+          expect(next.tracker.merges).toEqual([]);
+        });
+
+        it("holds a /checked typed while a step is running on the ticket until that step is recorded", async () => {
+          const previewer = new FakePreviewer();
+          previewer.result = async () => ({ outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: true });
+          const r = await previewRig(previewer, { pr: prState({ reviews: [] }) }, holding());
+          r.ledger.runs.splice(0, r.ledger.runs.length, ...ledgerBefore().filter((run) => run.command !== "review"));
+          const hold = gate();
+          r.runner.replies.set("review", async () => {
+            await hold.promise;
+            r.tracker.states.set(7, approved({ comments: [CHECKED] }));
+            return { outcome: "done", marker: null, sessionId: null, commentIds: [6001], durationMs: 1 };
+          });
+          r.tracker.prIssues.set(30, 7);
+          await r.sources[0]?.emit(checksEvent(1));
+          for (let i = 0; i < 100 && previewer.requests.length === 0; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+          for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+          r.tracker.states.set(7, approved({ reviews: [], comments: [CHECKED] }));
+          await r.sources[0]?.emit(typed());
+          for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(r.tracker.merges).toEqual([]);
+          hold.open();
+          await settle(r.launcher);
+          expect(r.tracker.merges).toHaveLength(1);
+          expect(waitingFor(r)).toEqual([]);
+        });
+      });
+
       it("the sweep leaves a ticket alone while its preview is running", async () => {
         const previewer = new FakePreviewer();
         const hold = gate();
         previewer.result = async () => {
           await hold.promise;
-          return { outcome: "done", comment: PREVIEW_COMMENT };
+          return { outcome: "done", comment: PREVIEW_COMMENT, phoneCheck: false };
         };
         const r = await previewRig(previewer);
         r.tracker.open.set(REPO, [7]);
@@ -3783,7 +3892,7 @@ describe("interrupted work (#64)", () => {
       const previewer: Previewer = {
         preview: async (request) => {
           requests.push(request);
-          return { outcome: "done", comment: "## 👀 Read this first\n\n**✅ Screenshots and tests are enough.**" };
+          return { outcome: "done", comment: "## 👀 Read this first\n\n**✅ Screenshots and tests are enough.**", phoneCheck: false };
         },
       };
       const withPreview = project({ preview: { web: { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] } } });

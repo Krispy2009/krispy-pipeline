@@ -346,10 +346,18 @@ function onComment(
     // `/stop`, `/approve` and `/changes` count on the issue only: the plan and every `/stop` rule are read from there.
     if (command?.name === "retry" || command?.name === "answer") return onRestart(command, comment, state, runs, config, true);
     if (missed === "retry" || missed === "answer") return onNearMiss(missed, comment, state, runs, config, true);
-    return ignore("only /retry and /answer count on the PR conversation");
+    // `/checked` (#100) is read by the merge gate, so all this does is ask the gate again.
+    if (command?.name === "checked" && holdsForPhoneCheck(config)) return onVerdict(state, runs, config, { allowFix: false });
+    if (missed === "checked" && holdsForPhoneCheck(config)) return onNearMiss(missed, comment, state, runs, config, true);
+    return ignore(`only /retry and /answer${holdsForPhoneCheck(config) ? " and /checked" : ""} count on the PR conversation`);
+  }
+  // Where the project doesn't hold for a phone check there is no `/checked`, mistyped or not (#100).
+  if ((command?.name === "checked" || missed === "checked") && !holdsForPhoneCheck(config)) {
+    return ignore("this project doesn't hold merges for a phone check");
   }
   if (missed !== undefined) return onNearMiss(missed, comment, state, runs, config, false);
   if (command === undefined) return onPossibleHandPostedPlan(comment, state, runs, config);
+  if (command.name === "checked") return onCheckedOnIssue(comment, state, runs, config);
   if (command.name === "approve") return onApprove(command.planId, comment, index, state, runs, config);
   if (command.name === "changes") return onChanges(comment, index, state, runs, config);
   if (command.name === "retry" || command.name === "answer") return onRestart(command, comment, state, runs, config, false);
@@ -373,15 +381,29 @@ const NEAR_MISS_REPLY: Record<CommandName, string> = {
   answer: `${NOT_UNDERSTOOD}. To answer a question, post a new comment that starts with \`/answer\` and gives your decision. ${POST_NEW}`,
   stop: `${NOT_UNDERSTOOD}. To stop the ticket, post a new comment that says exactly \`/stop\`, or remove the trigger label. ${POST_NEW_ONLY}`,
   retry: `${NOT_UNDERSTOOD}. To start the last step again, post a new comment that says exactly \`/retry\`. ${POST_NEW}`,
+  checked: `${NOT_UNDERSTOOD}. To confirm a phone check, post a new comment on the PR that says exactly \`/checked\` and nothing else. ${POST_NEW_ONLY}`,
 };
+
+/** A `/checked` typed on the issue (#100). It counts on the PR only, so say where, once. */
+function onCheckedOnIssue(comment: Comment, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
+  const halted = haltReason(state, runs, config);
+  if (halted !== undefined) return ignore(halted);
+  return {
+    action: "reply",
+    reason: "`/checked` counts on the PR only, so nothing was confirmed. Post it as a new comment on the PR",
+    issue: state.issue,
+    retryCommentId: comment.id,
+  };
+}
 
 /**
  * A comment that isn't a command but looks like a mistyped one (`/approve.`, `/aprove`): the caller has checked the
  * author's numeric ID, that the launcher didn't post it, that it wasn't acted on and that the issue is open. It is never
  * acted on as the command it resembles. It gets one `reply` in fixed words, which never quote the comment, recorded
  * against the comment so an edit or a repeated event isn't answered twice. A ticket that is stopped or has lost its
- * trigger label gets none, as for `/retry`. On the PR conversation only `/retry` and `/answer` are answered, because the
- * other commands don't count there even when they are spelled right.
+ * trigger label gets none, as for `/retry`. On the PR conversation only `/retry` and `/answer` are answered (and
+ * `/checked` where the project holds for a phone check, #100), because the other commands don't count there even when
+ * they are spelled right.
  */
 function onNearMiss(
   name: CommandName,
@@ -1687,8 +1709,12 @@ function onVerdict(
   // them: one that fails for another reason gets no fix and no ticket (#85).
   const threads = reviewerThreadStep(state, runs, config, pr);
   if (threads !== undefined) return threads;
+  // A phone check that is all that is left (#100) is said once per head.
+  const waiting = phoneCheckStep(state, runs, config, pr);
+  if (waiting !== undefined) return waiting;
   // With the reviewer's threads open, say what else stops the merge, not only the threads: they will be dealt with once it holds.
-  const others = (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false }) : gate;
+  const others =
+    (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false, phoneCheck: false }) : gate;
   const shown = others.ok ? gate : others;
   if (!shown.handback) return ignore(shown.reason);
   // Only a hand-back about the merge gate counts: one about the checks, the reviews or a missing verdict is another matter (#81).
@@ -1700,6 +1726,88 @@ function onVerdict(
     action: "handback",
     reason: `the PR is approved and its checks are green, but ${shown.reason}, so it won't be merged automatically`,
     ...target,
+    ...handbackFields(about),
+  };
+}
+
+// ---- The phone check (#100) ----
+
+function holdsForPhoneCheck(config: DecideConfig): boolean {
+  return config.preview?.holdForPhoneCheck === true;
+}
+
+/**
+ * What still holds the merge of this head for a phone check: `asked` (its preview asked for one), `unknown` (nothing on
+ * record says whether one is needed: the preview failed, or is from before the answer was recorded) or `none`.
+ */
+function phoneCheckHold(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): "none" | "asked" | "unknown" {
+  if (!holdsForPhoneCheck(config)) return "none";
+  const preview = runs.filter((run) => run.command === "preview" && run.headSha === pr.headSha).at(-1);
+  const asked = preview?.outcome === "done" ? preview.phoneCheck : undefined;
+  if (asked === false || phoneCheckConfirmed(state, runs, config, pr)) return "none";
+  return asked === true ? "asked" : "unknown";
+}
+
+/**
+ * Whether a person confirmed the phone check of the PR's current head: a `/checked` on the PR conversation, from an
+ * allowlisted numeric ID, that no launcher run posted and that wasn't answered as a mistyped command. It is read from the
+ * PR as it is now, so deleting it takes it back.
+ *
+ * A comment doesn't say which commit it is about, so it counts for the head of the newest launcher comment posted before it
+ * that names one: a preview, or the message that the merge is waiting. Comment IDs grow with time. A `/checked` typed after
+ * a push but before the new head was previewed therefore counts for the old head only.
+ */
+function phoneCheckConfirmed(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
+  const anchors = runs.flatMap((run) => {
+    const head =
+      run.command === "preview"
+        ? run.headSha
+        : run.command === "handback" && run.handback?.kind === "phone-check" && run.handback.pr === pr.number
+          ? run.handback.headSha
+          : undefined;
+    return head === undefined ? [] : run.commentIds.map((id) => ({ id, head }));
+  });
+  const launcher = postedByLauncher(runs);
+  return (pr.comments ?? []).some((comment) => {
+    if (parseCommand(comment.body)?.name !== "checked" || !isHumanCommand(comment, launcher, config)) return false;
+    if (runs.some((run) => run.retryCommentId === comment.id)) return false;
+    const before = anchors.filter((anchor) => anchor.id < comment.id).sort((a, b) => a.id - b.id);
+    return before.at(-1)?.head === pr.headSha;
+  });
+}
+
+/** The fixed words of the waiting message (#100). Nothing from the PR, a comment or a run goes into them. */
+function phoneCheckComment(hold: "asked" | "unknown"): string {
+  const why =
+    hold === "asked"
+      ? "The preview asked for a check on a real phone. Its comment on this PR says which part of the app to try."
+      : "Nothing on record says whether this needs a check on a real phone: the preview may have failed. Try the change on a phone if it could matter.";
+  return [
+    "## 👀 Read this first",
+    "**📱 Waiting for you before merging.** This PR is approved and its checks are green, but it isn't merged yet.",
+    why,
+    "**What to do:** when you are happy, comment exactly `/checked` on this PR. After a new push you may be asked again.",
+  ].join("\n\n");
+}
+
+/**
+ * The one message per head that the merge is waiting for a phone check, when that is the only condition left. `undefined`
+ * when something else holds the merge too, which the usual path says. It carries no `sha`, so it never stands in for another
+ * hand-back of the head.
+ */
+function phoneCheckStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  const hold = phoneCheckHold(state, runs, config, pr);
+  if (hold === "none" || !mergeGate(state, runs, config, { phoneCheck: false }).ok) return undefined;
+  // With no preview attempt on record there is nothing to say yet: the preview comes first.
+  if (!runs.some((run) => run.command === "preview" && run.headSha === pr.headSha)) return undefined;
+  const about: HandbackSubject = { kind: "phone-check", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) return ignore("the merge waits for /checked on the PR; this head was already told");
+  return {
+    action: "handback",
+    reason: "the PR is approved, but its merge waits for a phone check",
+    comment: phoneCheckComment(hold),
+    issue: state.issue,
+    pr: pr.number,
     ...handbackFields(about),
   };
 }
@@ -1811,7 +1919,8 @@ function extraFixAllowed(state: TicketState, runs: readonly RunRecord[], config:
 function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   const mine = reviewerThreads(pr, runs, config);
   if (mine === undefined || mine.length === 0) return undefined;
-  if (!mergeGate(state, runs, config, { threads: false }).ok) return undefined;
+  // The phone check isn't asked for here (#100): a push would void it, so the threads are dealt with first.
+  if (!mergeGate(state, runs, config, { threads: false, phoneCheck: false }).ok) return undefined;
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
 
   const record = latestFollowUp(runs, pr.number);
@@ -2301,14 +2410,15 @@ export function checkMerge(repo: string, state: TicketState, history: History, c
 }
 
 /**
- * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with.
- * Nothing that merges uses it: `checkMerge` and the decision to merge always run the whole gate.
+ * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with, and
+ * `phoneCheck: false` leaves out the phone check (#100), to ask whether it is all that is left. Nothing that merges uses
+ * either: `checkMerge` and the decision to merge always run the whole gate.
  */
 function mergeGate(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
-  options: { threads?: boolean; lastingOnly?: boolean } = {},
+  options: { threads?: boolean; lastingOnly?: boolean; phoneCheck?: boolean } = {},
 ): MergeGate {
   const wait = (reason: string): MergeGate => ({ ok: false, reason, handback: false });
   const back = (reason: string): MergeGate => ({ ok: false, reason, handback: true });
@@ -2344,6 +2454,11 @@ function mergeGate(
   // 6. The build followed the latest launcher plan, approved by a person, and the issue body hasn't changed since.
   const plan = planProblem(state, runs, config);
   if (plan !== undefined) return back(plan);
+  // The phone check, where the project holds for one (#100). Last, so anything else wrong is said first. `lastingOnly` skips
+  // it: a fix pushes a new head, which needs its own check.
+  if (options.lastingOnly !== true && options.phoneCheck !== false && phoneCheckHold(state, runs, config, pr) !== "none") {
+    return wait("approved, but the phone check isn't confirmed");
+  }
   return { ok: true };
 }
 

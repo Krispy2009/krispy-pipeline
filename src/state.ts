@@ -191,7 +191,8 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
  * - `checks-failing`, `checks-stuck`: an approved head whose checks fail, or stay pending for over an hour;
  * - `conflict-no-reviews`, `conflict-left`: a conflicting PR with no review left to check a `sync`, or one a `sync` left
  *   conflicting;
- * - `followup-failed`, `followup-new`: the follow-up ticket couldn't be finished, or threads opened after it was made.
+ * - `followup-failed`, `followup-new`: the follow-up ticket couldn't be finished, or threads opened after it was made;
+ * - `phone-check` (#100): the merge of an approved head waits for a person to comment `/checked` on the PR.
  */
 export const HANDBACK_KINDS = [
   "failed-run",
@@ -208,6 +209,7 @@ export const HANDBACK_KINDS = [
   "followup-failed",
   "followup-new",
   "interrupted",
+  "phone-check",
 ] as const;
 export type HandbackKind = (typeof HANDBACK_KINDS)[number];
 
@@ -328,6 +330,11 @@ export interface RunRecord {
    * hand-back says they were kept. Absent otherwise.
    */
   editsKept?: true;
+  /**
+   * On a `preview` that ended `done`: whether it asked for a phone check (#100). Absent on a failed preview and on one from
+   * before this field, and then nobody knows whether a check is needed.
+   */
+  phoneCheck?: boolean;
   /** On a `merge` that went through: the merge commit GitHub made. */
   mergeCommitSha?: string;
   /** On a `followup` (#85). */

@@ -81,6 +81,8 @@ const common = {
   autoRetry: z.literal(true).optional(),
   // The edits of a run that was cut short (timeout, crash, refused command) were saved for the next one (#124, #153).
   editsKept: z.literal(true).optional(),
+  // Whether a `preview` asked for a phone check (#100).
+  phoneCheck: z.boolean().optional(),
   mergeCommitSha: sha.optional(),
   // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
   followUp: followUpSchema.optional(),

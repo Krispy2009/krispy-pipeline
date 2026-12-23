@@ -220,6 +220,12 @@ describe("preview block (#96)", () => {
     expect(preview?.phone).toBeUndefined();
   });
 
+  it("holds for a phone check only when told to (#100)", () => {
+    expect(projectSchema.parse({ ...base, preview: { web } }).preview?.holdForPhoneCheck).toBe(false);
+    expect(projectSchema.parse({ ...base, preview: { web, holdForPhoneCheck: true } }).preview?.holdForPhoneCheck).toBe(true);
+    expect(projectSchema.safeParse({ ...base, preview: { web, holdForPhoneCheck: "yes" } }).success).toBe(false);
+  });
+
   const shared = { easBin: "/bin/eas", account: "acme", project: "widgets" };
   const ios = { platform: "ios", installedFingerprint: "/ios.json" };
   const android = { platform: "android", installedFingerprint: "/android.json" };
