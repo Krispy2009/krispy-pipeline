@@ -1,6 +1,6 @@
 # 0012 — A phone-app PR gets a preview before it merges
 
-**Status:** Accepted, 2026-12-19. Amended 2026-12-23 (#98): the approved plan can add screens; see the amendment below. Amended 2026-12-23 (#99): a project can preview on iOS and Android; see the second amendment below. Amends [0008](0008-pluggable-sources-and-runners.md) (a third plug point, `Previewer`; the Expo token is read from the keyring), [0010](0010-launcher-merges.md) (the merge waits for one preview attempt) and [0003](0003-trust-by-identity.md) (the preview comment is fixed words and never a command).
+**Status:** Accepted, 2026-12-19. Amended 2026-12-23 (#174): a phone preview runs alone; see the amendment below. Amended 2026-12-23 (#98): the approved plan can add screens; see the amendment below. Amended 2026-12-23 (#99): a project can preview on iOS and Android; see the second amendment below. Amends [0008](0008-pluggable-sources-and-runners.md) (a third plug point, `Previewer`; the Expo token is read from the keyring), [0010](0010-launcher-merges.md) (the merge waits for one preview attempt) and [0003](0003-trust-by-identity.md) (the preview comment is fixed words and never a command).
 
 ## Context
 
@@ -10,7 +10,7 @@ For a project with a phone app (Expo / React Native), green checks say the tests
 
 - **Opt-in per project.** An optional `preview` block in the project config. Without it nothing changes: no previewer is built, no ledger record is written, no hint file is written, the merge doesn't wait.
 - **A third plug point, `Previewer`**, behind an interface the core imports (the core never imports a concrete one). `LocalPreviewer` is the first. It works in its own detached worktree at exactly the PR's head, so it never touches a ticket's worktree or branch, and it never posts, merges or starts an EAS build: the launcher posts what it returns.
-- **When.** As soon as a head has green checks and no conflict, on a ticket that isn't stopped, whatever its verdict is or whether it has one yet: the PRs a person has to look at are the ones sent back or handed over, so approval isn't waited for. `decide()` returns `preview` ahead of a fix, a hand-back and the merge, once per head, so the merge waits for it. The job goes on the same one-slot queue as a run. The preview's result is recorded as a `preview` ledger record (the comment ID, if one was posted, and the head), whatever happened, so a failed preview is one attempt and **never holds up the merge**. A preview the launcher's stop cut short writes no record and is owed again.
+- **When.** As soon as a head has green checks and no conflict, on a ticket that isn't stopped, whatever its verdict is or whether it has one yet: the PRs a person has to look at are the ones sent back or handed over, so approval isn't waited for. `decide()` returns `preview` ahead of a fix, a hand-back and the merge, once per head, so the merge waits for it. The job goes in its project's write lane on the same queue as a run, and runs alone when it can publish to a phone ([0018](0018-lanes.md), see the amendment below). The preview's result is recorded as a `preview` ledger record (the comment ID, if one was posted, and the head), whatever happened, so a failed preview is one attempt and **never holds up the merge**. A preview the launcher's stop cut short writes no record and is owed again.
 - **Three parts, each failing on its own.** Web screenshots of the configured screens (the exported web build is served on the loopback address and the installed Chromium is asked for one screenshot each; no browser is downloaded). A phone update only if the PR's native fingerprint equals the one saved for the dev build on the phone; otherwise nothing is published and the comment says a new build is needed and which package or plugin differs. A phone check is asked for only if the PR touches a configured native area (path globs), and the comment names it.
 - **Never a build.** The EAS client has one method, `publishUpdate`. A new native dependency is a person's decision.
 - **Screenshots live on a branch of the project's own repo** (`krispy-previews`, no parent, no link to the code), written by the launcher with the token it already holds. Anyone who can see the repo can see them; in a public repo they are public. An outside image host would need its own secret and its own ADR.
@@ -20,12 +20,16 @@ For a project with a phone app (Expo / React Native), green checks say the tests
 
 ## Consequences
 
-- The merge of a project with `preview` waits for one preview attempt, up to `preview.minutes` (default 20), and the preview uses the one slot, so other tickets wait behind it.
+- The merge of a project with `preview` waits for one preview attempt, up to `preview.minutes` (default 20), and the preview takes its project's write lane, or every project's when it has a `phone` block, so those steps wait behind it ([0018](0018-lanes.md)).
 - A person can't tell from the ledger how long a preview took beyond its `startedAt` and `finishedAt`. `pnpm stats` leaves `preview` records out, as it does `reply`.
 - **Not a sandbox.** The project's `setup`, its web export, its fingerprint and bundle commands and the PR's code run as the launcher's user, as `setup` already does (0008). The staging folder keeps the token away from the PR's own scripts, not from a dependency the PR added, which is why a change to native dependencies publishes nothing.
 - The Expo CLI details (the `eas update` flags and JSON, the `@expo/fingerprint` command and file shape, the update link) are confined to `src/preview/eas.ts`, `fingerprint.ts` and `local.ts`, and were written from memory of the Expo CLI, not from its documentation. Tests use fakes, so they can't catch a wrong flag: a person has to try the preview against a throwaway Expo project before relying on it, and the PR that introduced this says that hasn't happened yet.
 - Rolling back to a launcher from before this refuses a ledger that holds a `preview` record, as with `sync` and `followup`.
 - Out of scope, as the ticket says: starting any EAS build, device automation, Expo Go, native screenshots.
+
+## Amendment, 2026-12-23 (#174): a phone preview runs alone
+
+Plans and reviews now run beside builds, and projects build at the same time ([0018](0018-lanes.md)). A preview with a `phone` block never runs beside a `build`, `fix`, `sync` or `preview` of any project, so another project's code can't run beside the publish that uses the Expo token. `pickup` and `review` carry on: they run no `setup` and their instructions run no project code.
 
 ## Amendment, 2026-12-23 (#100): a project can hold the merge for a phone check
 

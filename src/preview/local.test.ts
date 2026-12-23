@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { projectSchema, type Project } from "../config.js";
 import type { ImageFile, ImageHost } from "../github/image-host.js";
+import { withCloneLock } from "../runners/clone-lock.js";
 import { previewWorktreePath } from "../runners/worktree.js";
 import { makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
 import { PublishError, type EasClient, type PublishInput } from "./eas.js";
@@ -341,6 +342,22 @@ describe("LocalPreviewer", () => {
     const controller = new AbortController();
     controller.abort();
     expect(await h.previewer.preview(request(projectWith({ web: webConfig })), controller.signal)).toEqual({ outcome: "cancelled" });
+    expect(h.execs).toEqual([]);
+  });
+
+  it("is cancelled, with no worktree, when the launcher stops while it waits for the clone's lock (#174)", async () => {
+    const h = harness();
+    const project = projectWith({ web: webConfig });
+    let release!: () => void;
+    const held = withCloneLock(project.workdir, () => new Promise<void>((resolve) => (release = resolve)));
+    const controller = new AbortController();
+    const running = h.previewer.preview(request(project), controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    controller.abort();
+    release();
+    await held;
+    expect(await running).toEqual({ outcome: "cancelled" });
+    expect(existsSync(previewWorktreePath(project.workdir, 7))).toBe(false);
     expect(h.execs).toEqual([]);
   });
 

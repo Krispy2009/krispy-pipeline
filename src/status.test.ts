@@ -170,6 +170,23 @@ describe("the states", () => {
     expect(byIssue(await json()).get(1)).toMatchObject({ state: "running", step: "fix" });
   });
 
+  it("lists every step running at once, in several projects (#174)", async () => {
+    await write(
+      [],
+      [
+        claim(1, 9, { command: "build", state: "running" }),
+        claim(2, 6, { command: "review", state: "running" }),
+        claim(3, 3, { command: "pickup", state: "running", repo: "acme/gadgets" }),
+      ],
+    );
+    const running = (await json()).tickets.filter((ticket) => ticket.group === "running");
+    expect(running.map((ticket) => [ticket.repo, ticket.issue, ticket.step])).toEqual([
+      [expect.any(String), 1, "build"],
+      [expect.any(String), 2, "review"],
+      ["acme/gadgets", 3, "pickup"],
+    ]);
+  });
+
   it("ignores a claim whose run is already recorded, but not one recorded as cancelled", async () => {
     await write(
       [run("build", 1, 5, { runId: "done-run" }), run("build", 2, 5, { runId: "cut-run", outcome: "cancelled" })],

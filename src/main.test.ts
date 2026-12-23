@@ -88,7 +88,7 @@ describe("main", () => {
     await main(h.deps);
     expect(h.parts.source.deliver).toBeDefined();
     expect(h.contexts[0]?.projects.map((p) => p.id)).toEqual(["widgets"]);
-    expect(h.contexts[0]?.config).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+    expect(h.contexts[0]?.config).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 });
     expect([...h.signals.keys()].sort()).toEqual(["SIGINT", "SIGTERM"]);
     h.signals.get("SIGTERM")?.();
     await vi.waitFor(() => expect(h.exits).toEqual([0]));
@@ -244,7 +244,7 @@ describe("main", () => {
   it("builds the concrete parts from the config without contacting anything", async () => {
     const parts = buildConcrete({
       projects: [(await import("./config.js")).projectSchema.parse({ id: "widgets", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1001], workdir: "/tmp/widgets" })],
-      config: { sources: ["polling"], runner: "local", sweepMinutes: 5 },
+      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 },
       env,
       log: createLogger({ write: () => undefined }),
       onSourceError: () => undefined,
@@ -253,6 +253,29 @@ describe("main", () => {
     expect(parts.sources).toHaveLength(1);
     expect(parts.runner).toBeDefined();
     expect(parts.tracker).toBeDefined();
+  });
+
+  // `main.ts` is the only link between `readSlots` and the launcher (#174).
+  it.each([
+    [1, 1],
+    [2, 2],
+  ])("readSlots: %s reaches the launcher: %s plan(s) run at once", async (readSlots, running) => {
+    await writeFile(join(dir, "launcher.yaml"), `readSlots: ${readSlots}\nsweepMinutes: 0\n`);
+    const h = harness();
+    h.parts.tracker.states.set(8, { issue: 8, open: true, bodyHash: "0123456789ab", labels: ["agent:build"], comments: [] });
+    const wait = gate();
+    h.parts.runner.replies.set("pickup", async () => {
+      await wait.promise;
+      return { outcome: "done", marker: null, sessionId: null, commentIds: [], durationMs: 1 };
+    });
+    const launcher = await main(h.deps);
+    await h.parts.source.emit(labelled);
+    await h.parts.source.emit({ ...labelled, issue: 8, id: `labelled:8:agent:build:${AT}` });
+    await vi.waitFor(() => expect(h.parts.runner.running).toBe(running));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(h.parts.runner.running).toBe(running);
+    wait.open();
+    await launcher.stop();
   });
 
   // `main.ts` is the only link between `sweepMinutes` and the launcher's `sweepMs` (#82).
@@ -273,7 +296,7 @@ describe("main", () => {
   const concrete = async (notify?: string): Promise<Parts> =>
     buildConcrete({
       projects: [(await import("./config.js")).projectSchema.parse({ id: "widgets", repo: "acme/widgets", auth: "byo-token", commandUserIds: [1001], workdir: "/tmp/widgets" })],
-      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, ...(notify === undefined ? {} : { notify }) },
+      config: { sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2, ...(notify === undefined ? {} : { notify }) },
       env,
       log: createLogger({ write: () => undefined }),
       onSourceError: () => undefined,

@@ -4,7 +4,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import { redact, stripControl } from "../github/errors.js";
 import type { ImageFile, ImageHost } from "../github/image-host.js";
 import { scrubbedEnv, type TokenProvider } from "../github/token.js";
-import { changedFiles, createPreviewWorktree, removePreviewWorktree } from "../runners/worktree.js";
+import { changedFiles, createPreviewWorktree, removePreviewWorktree, StoppedWhileWaitingError } from "../runners/worktree.js";
 import { runSetup } from "../runners/setup.js";
 import { touchedAreas } from "./areas.js";
 import { previewComment, type PhoneReport, type PhoneResult, type ScreenshotsResult } from "./comment.js";
@@ -126,8 +126,9 @@ export class LocalPreviewer implements Previewer {
     let worktree: string | undefined;
     try {
       try {
-        worktree = await createPreviewWorktree(project.workdir, pr, headSha, baseEnv);
+        worktree = await createPreviewWorktree(project.workdir, pr, headSha, baseEnv, signal);
       } catch (error) {
+        if (error instanceof StoppedWhileWaitingError) return { outcome: "cancelled" };
         logLine(`preview #${pr}: could not prepare a worktree: ${error instanceof Error ? error.message : "unexpected error"}`);
         return { outcome: "failed" };
       }

@@ -87,6 +87,7 @@ describe("config/launcher.example.yaml", () => {
       sources: ["polling"],
       runner: "local",
       sweepMinutes: 5,
+      readSlots: 2,
     });
   });
 

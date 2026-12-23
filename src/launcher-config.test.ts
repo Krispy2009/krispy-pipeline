@@ -29,15 +29,15 @@ const project = (over: object = {}): Project =>
 
 describe("loadLauncherConfig", () => {
   it("defaults to polling and the local runner when there is no file", () => {
-    expect(loadLauncherConfig(join(dir, "missing.yaml"))).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+    expect(loadLauncherConfig(join(dir, "missing.yaml"))).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 });
   });
 
   it("defaults an empty file too", async () => {
-    expect(await load("")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+    expect(await load("")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 });
   });
 
   it("reads the lists", async () => {
-    expect(await load("sources: [polling]\nrunner: local\n")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5 });
+    expect(await load("sources: [polling]\nrunner: local\n")).toEqual({ sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 });
   });
 
   it("reads sweepMinutes, and 0 turns the sweep off (#65)", async () => {
@@ -50,11 +50,21 @@ describe("loadLauncherConfig", () => {
     await expect(load(`sweepMinutes: ${value}\n`)).rejects.toThrow(/sweepMinutes/);
   });
 
+  it("reads readSlots, 1 to 8 (#174)", async () => {
+    expect((await load("readSlots: 1\n")).readSlots).toBe(1);
+    expect((await load("readSlots: 8\n")).readSlots).toBe(8);
+  });
+
+  it.each(["0", "9", "-1", "1.5", "two", "null", "true"])("rejects readSlots: %s (#174)", async (value) => {
+    await expect(load(`readSlots: ${value}\n`)).rejects.toThrow(/readSlots/);
+  });
+
   it("reads notify and notifyOnMerge (#115)", async () => {
     expect(await load('notify: \'notify-send "$KRISPY_KIND"\'\n')).toEqual({
       sources: ["polling"],
       runner: "local",
       sweepMinutes: 5,
+      readSlots: 2,
       notify: 'notify-send "$KRISPY_KIND"',
     });
     expect(await load("notify: tell-me\nnotifyOnMerge: true\n")).toMatchObject({ notify: "tell-me", notifyOnMerge: true });
@@ -108,7 +118,7 @@ describe("loadLauncherConfig", () => {
 });
 
 describe("checkLauncherConfig", () => {
-  const config: LauncherConfig = { sources: ["polling"], runner: "local", sweepMinutes: 5 };
+  const config: LauncherConfig = { sources: ["polling"], runner: "local", sweepMinutes: 5, readSlots: 2 };
 
   it("accepts byo-token projects that share a label", () => {
     expect(() => checkLauncherConfig(config, [project(), project({ id: "gadgets", repo: "acme/gadgets" })])).not.toThrow();

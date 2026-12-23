@@ -23,3 +23,4 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 | [0015](0015-review-waits-for-checks.md) | A new head is reviewed once its checks have finished | Accepted, amends 0009 |
 | [0016](0016-launcher-runs-from-its-own-copy.md) | The launcher runs from its own copy of the repo | Accepted |
 | [0017](0017-three-github-apps.md) | Three GitHub Apps: a builder, a reviewer and the launcher, with keys in the keyring | Proposed (#125) |
+| [0018](0018-lanes.md) | Plans and reviews run beside builds, with one build at a time per project | Accepted |

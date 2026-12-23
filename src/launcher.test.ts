@@ -161,8 +161,8 @@ describe("launcher", () => {
     expect(r.trace).toContain("ledger.append pickup");
   });
 
-  it("runs one at a time", async () => {
-    const r = await rig();
+  it("runs one at a time with one read slot", async () => {
+    const r = await rig({ deps: { readSlots: 1 } });
     r.tracker.states.set(8, ticket({ issue: 8 }));
     const first = gate();
     r.runner.replies.set("pickup", async () => {
@@ -3417,7 +3417,7 @@ describe("interrupted work (#64)", () => {
     });
 
     it("steps that were only queued are queued again, in order, and the one that was running goes first", async () => {
-      const r = await rig();
+      const r = await rig({ deps: { readSlots: 1 } });
       r.tracker.states.set(8, ticket({ issue: 8 }));
       r.tracker.states.set(9, ticket({ issue: 9 }));
       await crash(r, "pickup", labelled(7));
@@ -3429,7 +3429,7 @@ describe("interrupted work (#64)", () => {
         [9, "queued"],
       ]);
       r.runner.replies.delete("pickup");
-      const again = await boot(r);
+      const again = await boot(r, { readSlots: 1 });
       await vi.waitFor(() => expect(r.ledger.runs).toHaveLength(4));
       await settle(again.launcher);
       expect(r.runner.requests.map((q) => q.ticket)).toEqual([7, 7, 8, 9]);
@@ -3444,12 +3444,12 @@ describe("interrupted work (#64)", () => {
     });
 
     it("a step that was only queued isn't counted as an attempt", async () => {
-      const r = await rig();
+      const r = await rig({ deps: { readSlots: 1 } });
       r.tracker.states.set(8, ticket({ issue: 8 }));
       await crash(r, "pickup", labelled(7));
       await r.sources[0]?.emit(labelled(8));
       // The next start runs 7 and holds there, so 8 is still waiting when the machine goes off a second time.
-      await boot(r);
+      await boot(r, { readSlots: 1 });
       await vi.waitFor(() => expect(r.runner.requests).toHaveLength(2));
       expect(r.active.claims.map((claim) => [claim.issue, claim.state, claim.attempt])).toEqual([
         [7, "running", 2],
@@ -3662,6 +3662,344 @@ describe("interrupted work (#64)", () => {
     });
   });
 
+  describe("lanes (#174)", () => {
+    const GADGETS = "acme/gadgets";
+    const projects = (widgets: object = {}): Project[] => [
+      project(widgets),
+      project({ id: "gadgets", repo: GADGETS, workdir: "/tmp/gadgets" }),
+    ];
+    const approvalOf = (issue: number) => ({ id: 5000 + issue, authorId: HUMAN, body: `/approve ${PLAN}` });
+    const planRecord = (repo: string, issue: number): RunRecord => ({
+      repo,
+      issue,
+      command: "pickup",
+      outcome: "done",
+      commentIds: [5001],
+      planId: PLAN,
+      bodyHash: BODY,
+    });
+    const checksGreen: LauncherEvent = {
+      type: "checks-completed",
+      repo: REPO,
+      id: `checks-completed:${SHA_A}:1:${AT}`,
+      sha: SHA_A,
+      checkSuiteId: 1,
+      appId: 15368,
+      conclusion: "success",
+      updatedAt: AT,
+    };
+    const web = { chromium: "/usr/bin/chromium", screens: [{ name: "Home", path: "/" }] };
+    const phone = { platform: "ios", installedFingerprint: "/tmp/fp.json", easBin: "/usr/local/bin/eas", account: "acme", project: "widgets" };
+
+    /** Approves the plan of `issue` in `repo`, which starts a build. */
+    async function build(r: Rig, issue: number, repo = REPO): Promise<void> {
+      r.tracker.states.set(issue, ticket({ issue, comments: [planComment, approvalOf(issue)] }));
+      r.ledger.runs.push(planRecord(repo, issue));
+      await r.sources[0]?.emit({ ...commentEvent(5000 + issue, approvalOf(issue).body, AT, issue), repo } as LauncherEvent);
+    }
+
+    /** Every run of `commands` stays running until `end` is called for its ticket. */
+    function holding(r: Rig, ...commands: RunnerCommand[]): (issue: number) => Promise<void> {
+      const ends = new Map<number, () => void>();
+      for (const command of commands) {
+        r.runner.replies.set(command, async (request) => {
+          const wait = gate();
+          ends.set(request.ticket, wait.open);
+          await wait.promise;
+          return done;
+        });
+      }
+      return async (issue) => {
+        ends.get(issue)?.();
+        await settle(r.launcher);
+      };
+    }
+    const steps = (r: Rig): [string, number][] => r.runner.requests.map((q) => [q.command, q.ticket]);
+
+    /** Ticket 7 has an approved, green PR that is owed a preview; the previewer is held until `release`. */
+    async function previewing(widgets: object = { phone }) {
+      const requests: PreviewRequest[] = [];
+      const wait = gate();
+      const previewer: Previewer = {
+        preview: async (request) => {
+          requests.push(request);
+          await wait.promise;
+          return { outcome: "done", comment: "## 👀 Read this first", phoneCheck: false };
+        },
+      };
+      const r = await rig({ deps: { previewer, projects: projects({ preview: { web, ...widgets } }) } });
+      const approval = approvalOf(7);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approval], pr: prState({ reviews: [verdictReview(6001, "approve")] }) }));
+      r.ledger.runs.push(
+        planRecord(REPO, 7),
+        { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: approval.id },
+        { repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A },
+      );
+      const release = async (): Promise<void> => {
+        wait.open();
+        await settle(r.launcher);
+      };
+      return { r, requests, release };
+    }
+
+    it("a pickup and a review start while another ticket's build runs", async () => {
+      const r = await rig();
+      const end = holding(r, "build", "pickup", "review");
+      await build(r, 7);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await r.sources[0]?.emit(labelled(8));
+      const approval = approvalOf(9);
+      r.tracker.states.set(9, ticket({ issue: 9, comments: [planComment, approval], pr: prState() }));
+      r.ledger.runs.push(planRecord(REPO, 9), {
+        repo: REPO,
+        issue: 9,
+        command: "build",
+        outcome: "done",
+        commentIds: [],
+        planId: PLAN,
+        triggerCommentId: approval.id,
+      });
+      r.tracker.ticketFor = async (_repo, event) => (event.type === "pr-head-changed" ? 9 : "issue" in event ? event.issue : 7);
+      await r.sources[0]?.emit(headEvent());
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["build", 7], ["pickup", 8], ["review", 9]]);
+      expect(r.runner.peak).toBe(3);
+      for (const issue of [7, 8, 9]) await end(issue);
+    });
+
+    it("runs one build of a project at a time, and builds of two projects together", async () => {
+      const r = await rig({ deps: { projects: projects() } });
+      const end = holding(r, "build");
+      await build(r, 7);
+      await build(r, 8);
+      await build(r, 9, GADGETS);
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["build", 7], ["build", 9]]);
+      await end(7);
+      expect(steps(r)).toEqual([["build", 7], ["build", 9], ["build", 8]]);
+      await end(8);
+      await end(9);
+    });
+
+    it("a screenshot-only preview waits for its project's build and runs beside another project's", async () => {
+      const { r, requests, release } = await previewing({});
+      const end = holding(r, "build");
+      await build(r, 8);
+      await build(r, 9, GADGETS);
+      await r.sources[0]?.emit(checksGreen);
+      await settle(r.launcher);
+      expect(requests).toHaveLength(0);
+      await end(8);
+      expect(requests).toHaveLength(1);
+      await release();
+      await end(9);
+    });
+
+    it("a preview with a phone update waits for every project's build", async () => {
+      const { r, requests, release } = await previewing();
+      const end = holding(r, "build");
+      await build(r, 9, GADGETS);
+      await r.sources[0]?.emit(checksGreen);
+      await settle(r.launcher);
+      expect(requests).toHaveLength(0);
+      await end(9);
+      expect(requests).toHaveLength(1);
+      await release();
+    });
+
+    it("no build of any project starts beside a preview with a phone update, while a pickup does", async () => {
+      const { r, requests, release } = await previewing();
+      const end = holding(r, "build", "pickup");
+      await r.sources[0]?.emit(checksGreen);
+      await settle(r.launcher);
+      expect(requests).toHaveLength(1);
+      await build(r, 9, GADGETS);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await r.sources[0]?.emit(labelled(8));
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([["pickup", 8]]);
+      await release();
+      expect(steps(r)).toEqual([["pickup", 8], ["build", 9]]);
+      await end(8);
+      await end(9);
+    });
+
+    it("a review of a ticket waits for that ticket's preview", async () => {
+      const SHA_NEW = "c".repeat(40);
+      const { r, requests, release } = await previewing({});
+      await r.sources[0]?.emit(checksGreen);
+      await settle(r.launcher);
+      expect(requests).toHaveLength(1);
+      r.tracker.states.set(7, ticket({ comments: [planComment, approvalOf(7)], pr: prState({ headSha: SHA_NEW }) }));
+      await r.sources[0]?.emit(headEvent(30, SHA_NEW));
+      await settle(r.launcher);
+      expect(steps(r)).toEqual([]);
+      await release();
+      expect(steps(r)).toEqual([["review", 7]]);
+    });
+
+    it("after a restart, each of several running claims is recovered as a single one is", async () => {
+      const all = projects();
+      const r = await rig({ deps: { projects: all } });
+      r.runner.replies.set("pickup", never);
+      r.runner.replies.set("build", never);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await r.sources[0]?.emit(labelled(7));
+      await r.sources[0]?.emit(labelled(8));
+      await build(r, 9, GADGETS);
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(3));
+      expect(r.active.claims.map((claim) => claim.state)).toEqual(["running", "running", "running"]);
+      r.runner.replies.clear();
+      const again = await boot(r, { projects: all });
+      await vi.waitFor(() => expect(r.active.claims).toEqual([]));
+      await settle(again.launcher);
+      for (const issue of [7, 8, 9]) {
+        const ran = r.ledger.runs.filter((run) => run.issue === issue && run.runId !== undefined);
+        expect(ran.map((run) => run.outcome)).toEqual(["cancelled", expect.not.stringMatching("cancelled")]);
+      }
+      expect(r.tracker.comments.filter((comment) => comment.body.includes("cut off"))).toEqual([]);
+    });
+
+    it("stopping the launcher stops every running step and keeps each claim", async () => {
+      const r = await rig();
+      r.runner.replies.set("pickup", untilStopped(gate()));
+      r.runner.replies.set("build", untilStopped(gate()));
+      r.runner.replies.set("review", untilStopped(gate()));
+      await build(r, 7);
+      r.tracker.states.set(8, ticket({ issue: 8 }));
+      await r.sources[0]?.emit(labelled(8));
+      const approval = approvalOf(9);
+      r.tracker.states.set(9, ticket({ issue: 9, comments: [planComment, approval], pr: prState() }));
+      r.ledger.runs.push(planRecord(REPO, 9), {
+        repo: REPO,
+        issue: 9,
+        command: "build",
+        outcome: "done",
+        commentIds: [],
+        planId: PLAN,
+        triggerCommentId: approval.id,
+      });
+      r.tracker.ticketFor = async (_repo, event) => (event.type === "pr-head-changed" ? 9 : "issue" in event ? event.issue : 7);
+      await r.sources[0]?.emit(headEvent());
+      await vi.waitFor(() => expect(r.runner.requests).toHaveLength(3));
+      await r.launcher.stop();
+      expect(r.runner.running).toBe(0);
+      expect(r.ledger.runs.filter((run) => run.outcome === "cancelled").map((run) => run.issue).sort()).toEqual([7, 8, 9]);
+      expect(r.active.claims.map((claim) => [claim.issue, claim.state])).toEqual([[7, "queued"], [8, "queued"], [9, "queued"]]);
+    });
+
+    describe("the usage limit across lanes", () => {
+      const MIN = 60_000;
+      const clock = { ms: 0 };
+      const limited: RunResult = { ...done, outcome: "failed", failureCode: "usage-limit" };
+      const flush = async (): Promise<void> => {
+        for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      async function two(): Promise<{ r: Rig; ends: Map<number, (result: RunResult) => void> }> {
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        clock.ms = Date.parse("2026-12-21T12:00:00Z");
+        const r = await rig({ deps: { now: () => clock.ms } });
+        const ends = new Map<number, (result: RunResult) => void>();
+        r.runner.replies.set("pickup", (request) => new Promise((resolve) => ends.set(request.ticket, resolve)));
+        r.tracker.states.set(8, ticket({ issue: 8 }));
+        await r.sources[0]?.emit(labelled(7));
+        await r.sources[0]?.emit(labelled(8));
+        await flush();
+        expect(r.runner.requests).toHaveLength(2);
+        return { r, ends };
+      }
+      async function pass(minutes: number): Promise<void> {
+        clock.ms += minutes * MIN;
+        await vi.advanceTimersByTimeAsync(minutes * MIN);
+        await flush();
+      }
+      const waits = (r: Rig): string[] => r.tracker.comments.filter((c) => c.body.startsWith("⏳")).map((c) => /\d\d:\d\d UTC/.exec(c.body)?.[0] ?? "");
+
+      afterEach(() => {
+        vi.useRealTimers();
+      });
+
+      it("two hits at once are one pause: the wait is lengthened once", async () => {
+        const { r, ends } = await two();
+        ends.get(7)?.(limited);
+        ends.get(8)?.(limited);
+        await flush();
+        expect(waits(r)).toEqual(["12:30 UTC", "12:30 UTC"]);
+        await pass(29);
+        expect(r.runner.requests).toHaveLength(2);
+        await pass(1);
+        expect(r.runner.requests).toHaveLength(4);
+        // The next limit waits 60 minutes, not 120.
+        ends.get(7)?.(limited);
+        ends.get(8)?.(limited);
+        await flush();
+        await pass(59);
+        expect(r.runner.requests).toHaveLength(4);
+        await pass(1);
+        expect(r.runner.requests).toHaveLength(6);
+      });
+
+      it("a run that finishes well during a pause doesn't start the wait over", async () => {
+        const { r, ends } = await two();
+        ends.get(7)?.(limited);
+        await flush();
+        ends.get(8)?.(done);
+        await flush();
+        await pass(30);
+        expect(r.runner.requests).toHaveLength(3);
+        ends.get(7)?.(limited);
+        await flush();
+        await pass(59);
+        expect(r.runner.requests).toHaveLength(3);
+        await pass(1);
+        expect(r.runner.requests).toHaveLength(4);
+      });
+
+      it("a hit that joins a pause just before it ends still runs again, though its comment is still being posted", async () => {
+        const { r, ends } = await two();
+        ends.get(8)?.(limited);
+        await flush();
+        const held = gate();
+        const comment = r.tracker.comment.bind(r.tracker);
+        r.tracker.comment = async (repo, number, body) => {
+          if (number === 7) await held.promise;
+          return comment(repo, number, body);
+        };
+        await pass(29);
+        ends.get(7)?.(limited);
+        await flush();
+        await pass(1);
+        held.open();
+        await flush();
+        expect(r.runner.requests.map((q) => q.ticket).slice(2).sort()).toEqual([7, 8]);
+      });
+
+      it("a hit while the pause is ending starts a new pause, and nothing is lost", async () => {
+        const { r, ends } = await two();
+        ends.get(8)?.(limited);
+        await flush();
+        const held = gate();
+        const read = r.tracker.read.bind(r.tracker);
+        let hold = true;
+        r.tracker.read = async (repo, issue) => {
+          if (hold && issue === 8) {
+            hold = false;
+            await held.promise;
+          }
+          return read(repo, issue);
+        };
+        await pass(30);
+        ends.get(7)?.(limited);
+        await flush();
+        held.open();
+        await flush();
+        expect(r.runner.requests).toHaveLength(2);
+        await pass(60);
+        expect(r.runner.requests.map((q) => q.ticket).slice(2).sort()).toEqual([7, 8]);
+      });
+    });
+  });
+
   describe("a usage limit (#109)", () => {
     const MIN = 60_000;
     const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
@@ -3698,7 +4036,7 @@ describe("interrupted work (#64)", () => {
     });
 
     it("starts no other Claude step until the wait is over, then runs the step that hit the limit first, then the rest", async () => {
-      const r = await paused();
+      const r = await paused({ deps: { readSlots: 1 } });
       const started = gate();
       const release = gate();
       let calls = 0;
@@ -3724,7 +4062,7 @@ describe("interrupted work (#64)", () => {
     });
 
     it("records the run as cancelled with its code, and posts one comment for the pause, not one per queued step", async () => {
-      const r = await paused();
+      const r = await paused({ deps: { readSlots: 1 } });
       const started = gate();
       const release = gate();
       let calls = 0;
@@ -4373,7 +4711,7 @@ describe("interrupted work (#64)", () => {
     });
 
     it("a step still waiting isn't started, or recorded, while a stop waits for a poll to finish", async () => {
-      const r = await rig();
+      const r = await rig({ deps: { readSlots: 1 } });
       r.tracker.states.set(8, ticket({ issue: 8 }));
       const started = gate();
       r.runner.replies.set("pickup", untilStopped(started));
@@ -4398,7 +4736,7 @@ describe("interrupted work (#64)", () => {
     });
 
     it("steps still waiting when the launcher stops keep their place, and run in order after the next start", async () => {
-      const r = await rig();
+      const r = await rig({ deps: { readSlots: 1 } });
       r.tracker.states.set(8, ticket({ issue: 8 }));
       const started = gate();
       r.runner.replies.set("pickup", untilStopped(started));
@@ -4412,7 +4750,7 @@ describe("interrupted work (#64)", () => {
       ]);
       expect(r.ledger.runs.map((run) => [run.issue, run.outcome])).toEqual([[7, "cancelled"]]);
       r.runner.replies.delete("pickup");
-      const again = await boot(r);
+      const again = await boot(r, { readSlots: 1 });
       await vi.waitFor(() => expect(r.ledger.runs).toHaveLength(3));
       await settle(again.launcher);
       expect(r.runner.requests.map((q) => q.ticket)).toEqual([7, 7, 8]);

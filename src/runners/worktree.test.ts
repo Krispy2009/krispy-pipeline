@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { git, makeRepoFixture, type RepoFixture } from "../testing/repo-fixture.js";
@@ -73,6 +73,46 @@ describe("the project check's worktree (#117)", () => {
     expect(await ignoresKrispyDir(repo.workdir, env)).toBe(true);
     await removeCheckWorktree(repo.workdir, env);
     expect(await ignoresKrispyDir(repo.workdir, env)).toBe(true);
+  });
+});
+
+describe("steps of one clone at once (#174)", () => {
+  it("creates and removes several worktrees in parallel, all of them successfully", async () => {
+    const tickets = [1, 2, 3, 4, 5, 6];
+    const made = await Promise.all(tickets.map((ticket) => createWorktree(repo.workdir, ticket, { kind: "new" }, env)));
+    for (const tree of made) expect(existsSync(tree.path)).toBe(true);
+    await Promise.all(tickets.map((ticket) => removeWorktree(repo.workdir, ticket, env)));
+    for (const tree of made) expect(existsSync(tree.path)).toBe(false);
+    expect([...(await localBranches(repo.workdir, env))].filter((name) => name.startsWith("krispy-run/"))).toEqual([]);
+  });
+
+  it("waits out a lock another git holds for a moment", async () => {
+    const lock = join(repo.workdir, ".git", "config.lock");
+    writeFileSync(lock, "");
+    setTimeout(() => rmSync(lock), 120);
+    await rememberBranches(repo.workdir, 12, new Set(["main"]), env);
+    expect(git(repo.workdir, "config", "--local", "--get-all", "krispy.branches-at-start-12")).toContain("main");
+  });
+
+  /** A stand-in `git` that fails with `message` and counts how often it was run. */
+  const failingGit = (message: string): { path: string; calls: () => number } => {
+    const bin = join(repo.root, "bin");
+    mkdirSync(bin, { recursive: true });
+    const log = join(bin, "calls");
+    writeFileSync(join(bin, "git"), `#!/bin/sh\necho call >> '${log}'\necho "${message}" >&2\nexit 1\n`, { mode: 0o755 });
+    return { path: bin, calls: () => readFileSync(log, "utf8").trim().split("\n").length };
+  };
+
+  it("tries a locked ref again a few times, then says why it failed", async () => {
+    const fake = failingGit("error: cannot lock ref 'refs/remotes/origin/main': is at a but expected b");
+    await expect(originUrl(repo.workdir, { ...env, PATH: fake.path })).rejects.toThrow("cannot lock ref");
+    expect(fake.calls()).toBe(6);
+  });
+
+  it("runs any other failure once", async () => {
+    const fake = failingGit("fatal: not a git repository");
+    await expect(originUrl(repo.workdir, { ...env, PATH: fake.path })).rejects.toThrow("not a git repository");
+    expect(fake.calls()).toBe(1);
   });
 });
 
