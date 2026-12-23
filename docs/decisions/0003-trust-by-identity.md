@@ -56,6 +56,16 @@ Two more commands restart a stuck step: `/retry` starts the ticket's latest `pic
 - **Where.** Both can be typed on the issue or on the PR conversation of a pipeline PR. `/approve`, `/changes` and `/stop` stay on the issue only.
 - **A command that starts nothing gets one fixed-words reply**, recorded as a `reply` run, so an edit to the comment isn't answered twice. The reply never quotes the comment.
 
+## Amendment, 2026-12-23 (#100): `/checked` confirms a phone check
+
+For a project with `preview.holdForPhoneCheck`, `/checked` on the PR conversation confirms a phone check. It follows the rules above (allowlisted numeric ID, never a comment a launcher run posted) and these:
+
+- It is the whole comment. Words after it, or below it, confirm nothing.
+- It counts for the head named by the newest launcher preview comment or waiting message before it (by comment ID), and for no other head.
+- It isn't recorded: the merge gate reads it from the PR each time, so deleting it before the merge takes it back.
+- A `/checked` on the issue, or a mistyped one, gets one fixed-words reply. A comment already answered that way never confirms, even if edited.
+- **Known limit in single-identity mode:** a run posts under the human's ID, and the ledger lists its comments only when it ends. A run that wrote `/checked` itself could let a merge through if every other condition became true while it was still running.
+
 ## Amendment, 2026-12-16 (#87): a comment that looks like a mistyped command gets a reply
 
 A command that is spelled slightly wrong (`/approve.`, `/approve please`, `/aprove`) used to be ignored, so a person could think a plan was approved when nothing had started. It now gets **one fixed-words reply**, and still starts or stops nothing. What is accepted as a command doesn't change, and the launcher never guesses what was meant.
