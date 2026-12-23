@@ -111,6 +111,11 @@ export const DENIED_TOOLS: readonly string[] = [
   "Bash(git push * -d*)",
   "Bash(env:*)",
   "Bash(printenv:*)",
+  // `git grep -O<pager>` / `--open-files-in-pager=<pager>` runs <pager> (#173). The first rule takes a dash with a capital `O`
+  // anywhere after it, so the flag alone or bundled (`-nO`). The second takes the long option and its abbreviations. A rule
+  // can't tell a flag from the search text, so some harmless searches are refused too (`git grep -n TODO`). Best effort.
+  "Bash(git grep *-*O*)",
+  "Bash(git grep *--op*)",
 ];
 
 /**
