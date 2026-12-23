@@ -1,6 +1,7 @@
 import { mayPassOnRetry } from "./auto-retry.js";
 import { nearMiss, parseCommand, type CommandName } from "./commands.js";
 import type { Project } from "./config.js";
+import { isDigestBody } from "./digest-marker.js";
 import type { LauncherEvent } from "./events.js";
 import { handbackFields, handedBack, runHandbackFields } from "./handback.js";
 import { lastMarker, parseMarkers } from "./markers.js";
@@ -174,12 +175,16 @@ type Comment = TicketState["comments"][number];
 
 const ignore = (reason: string): Decision => ({ action: "ignore", reason });
 
+const DIGEST_REASON = "this is the digest issue, which never starts a step";
+
 export function decide(
   event: DecideEvent,
   state: TicketState,
   history: History,
   config: DecideConfig,
 ): Decision {
+  // The digest issue (#175) is never a ticket, whatever is on it and whether or not the setting is still on.
+  if (isDigestBody(state.body)) return ignore(DIGEST_REASON);
   const runs = history.filter((run) => run.repo === event.repo && run.issue === state.issue);
   switch (event.type) {
     case "labelled":
@@ -754,6 +759,7 @@ export function interruptedReason(command: Claim["command"], why: "twice" | "pro
 export function checkResume(claim: Claim, state: TicketState, history: History, config: DecideConfig): Resume {
   const drop = (reason: string): Resume => ({ action: "drop", reason });
   if (state.issue !== claim.issue) return drop("the claim is for another ticket");
+  if (isDigestBody(state.body)) return drop(DIGEST_REASON);
   if (!state.open) return drop("the issue is closed");
   const runs = history.filter((run) => run.repo === claim.repo && run.issue === state.issue);
   const answerCommentIds = claim.command === "review" ? [] : standingAnswers(claim.answerCommentIds ?? [], state, runs, config);

@@ -25,6 +25,7 @@ export interface GitHubClient {
   get<T>(path: string, schema: z.ZodType<T>): Promise<GetResult<T>>;
   post<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T>;
   put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T>;
+  patch<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T>;
   /**
    * POSTs to `/graphql`. `schema` validates `data`. A response carrying `errors` throws `GitHubGraphQLError`, even with
    * HTTP 200 and some `data`: a partial answer is never returned as a whole one.
@@ -117,7 +118,7 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
     throw new GitHubApiError(`HTTP ${response.status}${detail}`, request, response.status);
   }
 
-  async function write<T>(method: "POST" | "PUT", path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+  async function write<T>(method: "POST" | "PUT" | "PATCH",path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
     const request = { method, path };
     const { response, token, signal } = await send(request, { "Content-Type": "application/json" }, JSON.stringify(body));
     if (!response.ok) return fail(request, response, token, signal);
@@ -166,6 +167,10 @@ export function createGitHubClient(options: GitHubClientOptions): GitHubClient {
 
     put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
       return write("PUT", path, body, schema);
+    },
+
+    patch<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+      return write("PATCH", path, body, schema);
     },
 
     async graphql<T>(query: string, variables: Record<string, unknown>, schema: z.ZodType<T>): Promise<T> {

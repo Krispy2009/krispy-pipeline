@@ -1,4 +1,5 @@
 import { checkClaim, type ActiveStore, type UnknownClaim } from "../active.js";
+import { isDigestBody } from "../digest-marker.js";
 import type { EventSource, LauncherEvent } from "../events.js";
 import type { Ledger, UnknownRun } from "../ledger.js";
 import type { LeftoverResult, Runner, RunHooks, RunRequest, RunResult } from "../runner.js";
@@ -111,6 +112,11 @@ export class FakeTracker implements Tracker {
     this.labels.push({ number, label });
   }
   async openIssue(_repo: string, title: string, body: string): Promise<number> {
+    if (isDigestBody(body)) {
+      await this.digestCall("openIssue");
+      this.digest = { issue: this.nextIssueNumber++, body };
+      return this.digest.issue;
+    }
     this.writes.push("issue");
     if (this.failNext.issue !== undefined) {
       const error = this.failNext.issue;
@@ -136,6 +142,33 @@ export class FakeTracker implements Tracker {
       throw error;
     }
     return this.existingIssues.get(pr);
+  }
+  /** The digest issue as GitHub would show it (#175): `openIssue` makes it, `editIssueBody` changes its body. */
+  digest: { issue: number; body: string } | undefined;
+  /** Every digest call, in order. `openIssue` of a digest issue is listed too. */
+  readonly digestCalls: string[] = [];
+  /** When set, every digest call answers with it: a rejected promise, or one that never settles. */
+  digestFailure: (() => Promise<never>) | undefined;
+  private async digestCall(name: string): Promise<void> {
+    this.digestCalls.push(name);
+    if (this.digestFailure !== undefined) await this.digestFailure();
+  }
+  async findDigest(): Promise<{ issue: number; body: string } | undefined> {
+    await this.digestCall("findDigest");
+    return this.digest === undefined ? undefined : { ...this.digest };
+  }
+  async editIssueBody(_repo: string, issue: number, body: string): Promise<void> {
+    await this.digestCall("editIssueBody");
+    if (this.digest?.issue !== issue) throw Object.assign(new Error("not found"), { status: 404 });
+    this.digest = { issue, body };
+  }
+  async issueSummary(_repo: string, issue: number): Promise<{ title: string; open: boolean }> {
+    await this.digestCall("issueSummary");
+    return { title: `Ticket ${issue}`, open: this.states.get(issue)?.open ?? true };
+  }
+  async mergedPull(): Promise<{ number: number; body: string } | undefined> {
+    await this.digestCall("mergedPull");
+    return undefined;
   }
   async replyToThread(_repo: string, pr: number, commentId: number, body: string): Promise<void> {
     this.writes.push("reply");

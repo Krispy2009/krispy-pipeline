@@ -72,6 +72,8 @@ const projectShape = {
    * `app` mode must come from it.
    */
   reviewerBotUserId: numericIdSchema.optional(),
+  /** Opt-in: one issue per project that always shows what waits, runs and merged (#175, ADR 0019). */
+  digest: z.boolean().optional(),
   /** The label that starts work on a ticket. */
   triggerLabel: z.string().min(1).default("agent:build"),
   workdir: z.string().min(1).transform(expandHome),

@@ -170,6 +170,14 @@ describe("projectSchema", () => {
   });
 });
 
+describe("digest (#175)", () => {
+  it("is off unless a project turns it on", () => {
+    expect(projectSchema.parse(base)).not.toHaveProperty("digest");
+    expect(projectSchema.parse({ ...base, digest: true }).digest).toBe(true);
+    expect(projectSchema.safeParse({ ...base, digest: "yes" }).success).toBe(false);
+  });
+});
+
 describe("models (#119)", () => {
   it("is absent without the block, so each step takes its default", () => {
     expect(projectSchema.parse(base)).not.toHaveProperty("models");

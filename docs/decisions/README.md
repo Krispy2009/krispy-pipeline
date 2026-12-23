@@ -24,3 +24,4 @@ New decision: copy the shape of an existing ADR, take the next number, and set s
 | [0016](0016-launcher-runs-from-its-own-copy.md) | The launcher runs from its own copy of the repo | Accepted |
 | [0017](0017-three-github-apps.md) | Three GitHub Apps: a builder, a reviewer and the launcher, with keys in the keyring | Proposed (#125) |
 | [0018](0018-lanes.md) | Plans and reviews run beside builds, with one build at a time per project | Accepted |
+| [0019](0019-digest-issue.md) | One digest issue per project, which the launcher edits | Accepted, amends 0003 and 0008 |

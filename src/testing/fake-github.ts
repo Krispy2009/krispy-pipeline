@@ -24,6 +24,8 @@ export interface FakeRepo {
   reactions: Record<number, unknown[]>;
   /** Branch name to its tip, as `GET /branches/{name}` gives it (#66). A branch not listed is a 404. */
   branches: Record<string, string>;
+  /** Commit SHA to the PRs `GET /commits/{sha}/pulls` gives for it (#175). A SHA not listed is a 404. */
+  commitPulls?: Record<string, unknown[]>;
 }
 
 /** A review thread as a test lists it (#85). */
@@ -40,7 +42,7 @@ export type FakeFailure = "issue" | "issue-lost" | "reply" | "resolve" | "resolv
 /** One write the code under test made. Tests assert the whole list, so an unexpected write shows up. */
 export interface FakeWrite {
   /** Absent for POST, so the many existing comment writes read as before. */
-  method?: "PUT";
+  method?: "PUT" | "PATCH";
   path: string;
   body: unknown;
 }
@@ -165,7 +167,20 @@ export class FakeGitHub implements GitHubClient {
     throw new Error(`fake GitHub: unexpected write to ${path}`);
   }
 
-  /** Only the merge endpoint, modelled on GitHub's answers: 405 for a draft or a refusal, 409 for a moved head. */
+  /** Only an issue's body (#175): anything else is a bug in the code under test. */
+  async patch<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
+    this.writes.push({ method: "PATCH", path, body });
+    const [, name = "", rest = ""] = ROUTE.exec(path) ?? [];
+    const match = /^\/issues\/(\d+)$/.exec(rest);
+    const given = typeof body === "object" && body !== null ? Object.keys(body) : [];
+    if (match === null || given.length !== 1 || given[0] !== "body") throw new Error(`fake GitHub: unexpected write to ${path}`);
+    const issue = this.repo(name).issues.find((i) => (i as { number: number }).number === Number(match[1])) as { body?: string } | undefined;
+    if (issue === undefined) throw new GitHubApiError("HTTP 404 (Not Found)", { method: "PATCH", path }, 404);
+    issue.body = String((body as { body: unknown }).body);
+    return schema.parse(issue);
+  }
+
+  /** Only the merge endpoint,modelled on GitHub's answers: 405 for a draft or a refusal, 409 for a moved head. */
   async put<T>(path: string, body: unknown, schema: z.ZodType<T>): Promise<T> {
     this.writes.push({ method: "PUT", path, body });
     const request = { method: "PUT", path };
@@ -284,6 +299,12 @@ export class FakeGitHub implements GitHubClient {
     const pull = /^\/pulls\/(\d+)$/.exec(rest);
     if (pull !== null) {
       const found = repo.pulls.find((p) => (p as { number: number }).number === Number(pull[1]));
+      if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
+      return found;
+    }
+    const commitPulls = /^\/commits\/([0-9a-f]+)\/pulls$/.exec(rest);
+    if (commitPulls !== null) {
+      const found = repo.commitPulls?.[commitPulls[1] ?? ""];
       if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
       return found;
     }

@@ -22,6 +22,7 @@ import {
   type Sweep,
 } from "./decide.js";
 import { createDeduper } from "./dedupe.js";
+import { createDigestUpdater } from "./digest-updater.js";
 import { DeliveryAbandonedError, labelledEventId, type EventSource, type LauncherEvent } from "./events.js";
 import { followUpBody, followUpTitle, threadReply } from "./follow-up.js";
 import { handbackFields } from "./handback.js";
@@ -120,6 +121,10 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   const deduper = createDeduper();
   const abort = new AbortController();
   const queue = createQueue((error, job) => log.error("a queued job crashed", { job: job.key, error }), deps.readSlots);
+  // Only for a project that asked for a digest issue (#175): without one no digest call is ever made.
+  const digest = deps.projects.some((project) => project.digest === true)
+    ? createDigestUpdater({ tracker, ledger, active, log, now: deps.now ?? Date.now })
+    : undefined;
   // Merges in flight, by repo:issue:sha. A run's follow-up and an event can both decide `merge` for the same head.
   const merging = new Set<string>();
   // Follow-up tickets in progress, by repo:pr (#85). A run's follow-up and an event can both decide `followup` for one PR.
@@ -176,6 +181,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   };
 
   const iso = (): string => new Date(now()).toISOString();
+
+  /** Says something about the project may have changed, for its digest issue (#175). Returns at once. */
+  function touchDigest(project: Project): void {
+    if (stopping === undefined && project.digest === true) digest?.touch(project.repo.toLowerCase());
+  }
 
   function handle(event: LauncherEvent): Promise<void> {
     const work = chain.then(() => handleOne(event));
@@ -387,6 +397,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         // already; after a failure the ticket is cleared and what is still held is dropped, not decided again.
         free(false);
         if (command === "pickup") dropHeld(project, issue);
+        touchDigest(project);
       }
     };
     // A step that runs Claude waits while the queue is paused for the usage limit (#109); a preview doesn't.
@@ -995,6 +1006,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.failedRunId === undefined ? {} : { failedRunId: decision.failedRunId }),
       ...(decision.handback === undefined ? {} : { handback: decision.handback }),
     });
+    touchDigest(project);
   }
 
   /**
@@ -1023,6 +1035,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.triggerReactionId === undefined ? {} : { triggerReactionId: decision.triggerReactionId }),
     });
+    touchDigest(project);
   }
 
   /**
@@ -1164,6 +1177,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         ...(result.merged ? { mergeCommitSha: result.commitSha } : {}),
       };
       await ledger.append(record);
+      touchDigest(project);
       if (result.merged) {
         log.info("merged", { mark: "merged", repo, issue, pr, commit: result.commitSha });
         if (deps.notifyOnMerge === true) notify("merged", repo, issue, pr);
@@ -1406,6 +1420,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         }
         await ledger.append(write({ pr, threads: threads.map((thread) => thread.id), issue: ticket }));
         log.info(`follow-up ticket #${ticket} opened for the open review findings`, { mark: "followup", repo, issue, pr });
+        touchDigest(project);
       }
 
       for (const thread of threads) {
@@ -1474,6 +1489,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         }
       }
     }
+    // Also what changed without a step, such as an issue a person closed.
+    for (const project of projects.values()) touchDigest(project);
     if (stopping === undefined) log.info(`sweep: looked at ${looked} open ticket${looked === 1 ? "" : "s"}, rescued ${rescued}`, { mark: "ignore" });
   }
 
@@ -1637,6 +1654,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     await chain;
     // Each one settles within the notifier's own time limit.
     await Promise.all(notifying);
+    // Last: every step is recorded by now. Each of its calls to GitHub has its own time limit.
+    await digest?.stop();
   }
 
   const launcher: Launcher = {
