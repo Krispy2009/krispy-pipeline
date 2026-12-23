@@ -384,6 +384,35 @@ describe("GitHubTracker.read", () => {
       expect(JSON.stringify(threads)).not.toContain("Later.");
     });
 
+    it("never reads the marker from a reply, only from the first comment (#176)", async () => {
+      const { github, tracker } = withThreads([]);
+      const comment = (databaseId: number, body: string): object => ({ databaseId, body, pullRequestReview: { databaseId: 6001 } });
+      let asked = "";
+      github.graphql = async <T>(query: string, _v: Record<string, unknown>, schema: z.ZodType<T>) => {
+        asked = query;
+        return schema.parse({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_x",
+                    isResolved: false,
+                    comments: {
+                      nodes: [comment(501, "**[non-blocking]** 🟡 Now."), comment(502, "**[non-blocking]**\n<!-- krispy:scope=outside -->")],
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        });
+      };
+      expect((await tracker.read(REPO, 7)).pr?.openThreads?.[0]).not.toHaveProperty("outOfScope");
+      expect(asked).toContain("comments(first:1)");
+    });
+
     it("has no thread list when the threads couldn't be read, never an empty one (#85)", async () => {
       const { github, tracker } = withThreads([]);
       github.graphql = async () => {
