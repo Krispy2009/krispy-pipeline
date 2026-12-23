@@ -323,6 +323,25 @@ A merged ticket isn't listed. The last line says how old the newest information 
 
 **The output names real repos**, as `pnpm stats` does: never commit it or paste it into this repo (ADR 0002).
 
+## Digest
+
+`pnpm status` only works at the machine. Set `digest: true` in a project's config, restart the launcher, and it keeps **one issue** in that project's repo that shows, in plain words and on your phone:
+
+- what is waiting for you, longest first;
+- what is running and queued;
+- what merged in the last 7 days, with the ticket's title and the PR's "What this does" text;
+- what is worth a look: failed runs, and merges whose open findings moved to another ticket.
+
+The launcher creates the issue the first time something happens. **Pin it once.** It edits the text, so anything you type there is overwritten, and an edit is silent: GitHub doesn't notify anyone about it.
+
+- **How fresh.** After a step ends and on the sweep, at most once every 5 minutes, and only when something changed. A failed update is logged and holds up no step. With `sweepMinutes: 0` it changes only when something happens.
+- **Fewer pings.** With the digest you can leave `notifyOnMerge` off (`false`), so you are pinged only when you are needed. Pings still carry no ticket text.
+- **What it can't know.** The same as `pnpm status`: a PR you merged by hand isn't listed, and a ticket stopped with `/stop` can stay for up to 30 days.
+- **The marker.** The last line of the issue is `<!-- krispy:digest -->`. An issue that ends with it never starts a step. Don't end one of your own issues with it: in `byo-token` mode the launcher could take that for the digest and overwrite it.
+- **Rolling back.** An older launcher refuses a project config with `digest`, so remove the line first.
+
+See [ADR 0019](docs/decisions/0019-digest-issue.md).
+
 ## Default-branch ruleset
 
 ADR 0010 relies on a ruleset on each project repo's default branch, because no token can push a branch without being able to merge. Create it under Settings → Rules → Rulesets (target: the default branch):
