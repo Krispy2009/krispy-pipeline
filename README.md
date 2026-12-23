@@ -238,7 +238,7 @@ It checks that:
 - the settings load, the launcher would accept them and the id exists;
 - the workdir is a clone whose origin is the repo, and `.krispy/` is ignored in it (the launcher adds that line itself on its first run, so a clone it has never used shows ❌);
 - the GitHub token can be read, and `claude` is on your terminal's `PATH` (the service has its own, so this doesn't prove the service finds it);
-- `allowedTools` passes the runner's checks and holds the merge rule a conflict fix needs;
+- `allowedTools` passes the runner's checks and holds the merge rule a conflict fix needs, and the rule for reading a failed check's log that a fix of failing checks needs;
 - the `setup` commands, then each `checks` command, succeed in a fresh, detached copy of the default branch, which is removed afterwards;
 - each `checks` command, and `git rm`, is allowed by a rule, and names the rule to add if not. A `checks` entry must be one command, and an empty list fails.
 

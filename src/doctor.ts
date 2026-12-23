@@ -163,7 +163,7 @@ export async function runDoctor(argv: readonly string[], deps: DoctorDeps): Prom
     const [first = "", ...more] = project.problem.split("\n");
     report.fail("settings", first);
     report.output("settings", more.join("\n"));
-    for (const name of ["clone", ".krispy/ is ignored", "token", "claude on PATH", "allowedTools", "sync merge rule", "worktree", "setup", "checks"]) {
+    for (const name of ["clone", ".krispy/ is ignored", "token", "claude on PATH", "allowedTools", "sync merge rule", "check log rule", "worktree", "setup", "checks"]) {
       report.skip(name, "the settings didn't load");
     }
     return 1;
@@ -208,6 +208,8 @@ export async function runDoctor(argv: readonly string[], deps: DoctorDeps): Prom
   }
   if (parts.allowsSyncMerge(project.allowedTools)) report.ok("sync merge rule");
   else report.fail("sync merge rule", `add "${parts.syncMergeRule}" to allowedTools`);
+  if (parts.allowsChecksLog(project.allowedTools)) report.ok("check log rule");
+  else report.fail("check log rule", `add "${parts.checksLogRule}" to allowedTools`);
 
   if (cloned) {
     await runCommands(report, project, env, deps);
