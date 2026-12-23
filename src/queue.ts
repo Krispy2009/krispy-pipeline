@@ -31,6 +31,8 @@ export interface Queue {
   readonly paused: boolean;
   /** Drops queued jobs that haven't started and refuses new ones. Running jobs are left to finish. */
   close(): void;
+  /** Resolves when no job with this key is queued or running, so `add` no longer refuses it as a repeat. */
+  left(key: string): Promise<void>;
   /** Resolves when nothing is queued or running. */
   idle(): Promise<void>;
   /** Jobs queued or running. */
@@ -50,6 +52,13 @@ export function createQueue(
   let closed = false;
   let paused = false;
   let waiters: (() => void)[] = [];
+  const leaving = new Map<string, (() => void)[]>();
+
+  const drop = (key: string): void => {
+    keys.delete(key);
+    for (const resolve of leaving.get(key) ?? []) resolve();
+    leaving.delete(key);
+  };
 
   /**
    * The first waiting job that may start. The line is read in order: a job held back by anything but the pause keeps the
@@ -101,7 +110,7 @@ export function createQueue(
       }
     } finally {
       running.delete(job);
-      keys.delete(job.key);
+      drop(job.key);
       pump();
       settle();
     }
@@ -132,8 +141,12 @@ export function createQueue(
     },
     close() {
       closed = true;
-      for (const job of waiting.splice(0)) keys.delete(job.key);
+      for (const job of waiting.splice(0)) drop(job.key);
       settle();
+    },
+    left(key) {
+      if (!keys.has(key)) return Promise.resolve();
+      return new Promise<void>((resolve) => leaving.set(key, [...(leaving.get(key) ?? []), resolve]));
     },
     idle: () => new Promise<void>((resolve) => {
       waiters.push(resolve);

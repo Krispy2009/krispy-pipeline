@@ -43,6 +43,19 @@ const B: Lane = { write: "acme/gadgets" };
 const C: Lane = { write: "acme/gizmos" };
 
 describe("queue", () => {
+  it("says a job has left only once its key may be added again", async () => {
+    const { queue, add, end } = harness();
+    await queue.left("a");
+    add("a", A);
+    let again: boolean | undefined;
+    void queue.left("a").then(() => (again = add("a", A)));
+    await settle();
+    expect(again).toBeUndefined();
+    await end("a");
+    expect(again).toBe(true);
+    await end("a");
+  });
+
   it("runs jobs of one write lane first in, first out, one at a time", async () => {
     const queue = createQueue();
     const trace: string[] = [];

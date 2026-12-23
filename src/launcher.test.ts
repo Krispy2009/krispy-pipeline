@@ -3955,6 +3955,25 @@ describe("interrupted work (#64)", () => {
         expect(r.runner.requests).toHaveLength(4);
       });
 
+      it("a hit that joins a pause just before it ends still runs again, though its comment is still being posted", async () => {
+        const { r, ends } = await two();
+        ends.get(8)?.(limited);
+        await flush();
+        const held = gate();
+        const comment = r.tracker.comment.bind(r.tracker);
+        r.tracker.comment = async (repo, number, body) => {
+          if (number === 7) await held.promise;
+          return comment(repo, number, body);
+        };
+        await pass(29);
+        ends.get(7)?.(limited);
+        await flush();
+        await pass(1);
+        held.open();
+        await flush();
+        expect(r.runner.requests.map((q) => q.ticket).slice(2).sort()).toEqual([7, 8]);
+      });
+
       it("a hit while the pause is ending starts a new pause, and nothing is lost", async () => {
         const { r, ends } = await two();
         ends.get(8)?.(limited);

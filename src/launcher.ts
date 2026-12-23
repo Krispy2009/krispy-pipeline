@@ -908,6 +908,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     const marks = usage.marks.splice(0);
     log.info("the usage-limit wait is over; the steps that hit the limit are checked again and run first", { steps: claims.length });
     try {
+      // A hit that joined the pause late may still be telling its ticket (#174). Until its job has left the queue, the
+      // requeued claim, which has the same key, would be refused as a repeat and nothing would queue it again.
+      await Promise.all(claims.map((claim) => queue.left(claim.key)));
       if (claims.length > 0) await recover(claims, true);
     } catch (error) {
       log.error("couldn't check the steps that waited out the usage limit; their claims stay on file", { error });
