@@ -124,8 +124,18 @@ export function checkParts(env: NodeJS.ProcessEnv): {
   validateAllowedTools: (tools: readonly string[]) => void;
   allowsSyncMerge: (tools: readonly string[]) => boolean;
   syncMergeRule: string;
+  allowsChecksLog: (tools: readonly string[]) => boolean;
+  checksLogRule: string;
 } {
-  return { tokens: new GhCliTokenProvider(undefined, env), scrubbedEnv, validateAllowedTools, allowsSyncMerge, syncMergeRule: SYNC_MERGE_RULE };
+  return {
+    tokens: new GhCliTokenProvider(undefined, env),
+    scrubbedEnv,
+    validateAllowedTools,
+    allowsSyncMerge,
+    syncMergeRule: SYNC_MERGE_RULE,
+    allowsChecksLog,
+    checksLogRule: CHECKS_LOG_RULE,
+  };
 }
 
 /**

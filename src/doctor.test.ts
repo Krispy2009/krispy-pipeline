@@ -9,7 +9,7 @@ import { makeRepoFixture, type RepoFixture } from "./testing/repo-fixture.js";
 
 // Not shaped like a GitHub token, so only masking the exact value can hide it.
 const TOKEN = "sekret-value-0123456789";
-const ALLOWED = ["Read", "Bash(true)", "Bash(git merge --no-edit origin/*)", "Bash(git rm:*)"];
+const ALLOWED = ["Read", "Bash(true)", "Bash(git merge --no-edit origin/*)", "Bash(git rm:*)", "Bash(gh run view:*)"];
 
 let repo: RepoFixture;
 let config: string;
@@ -88,7 +88,7 @@ describe("pnpm check-project (#117)", () => {
   it("prints one line per check and exits 0 when all pass", async () => {
     settings();
     expect(await doctor()).toBe(0);
-    expect(lines()).toHaveLength(12);
+    expect(lines()).toHaveLength(13);
     for (const entry of lines()) expect(entry).toMatch(/^✅ /);
     expect(existsSync(checkWorktreePath(repo.workdir))).toBe(false);
   });
@@ -98,7 +98,7 @@ describe("pnpm check-project (#117)", () => {
     expect(await doctor()).toBe(1);
     expect(line("check `false` runs")).toBe("❌ check `false` runs: failed (exit 1)");
     expect(line("check `true` runs")).toMatch(/^✅/);
-    expect(lines()).toHaveLength(14);
+    expect(lines()).toHaveLength(15);
     expect(existsSync(checkWorktreePath(repo.workdir))).toBe(false);
   });
 
@@ -127,6 +127,12 @@ describe("pnpm check-project (#117)", () => {
     settings({ allowedTools: ALLOWED.filter((rule) => !rule.includes("merge")) });
     expect(await doctor()).toBe(1);
     expect(line("sync merge rule")).toContain('add "Bash(git merge --no-edit origin/*)"');
+  });
+
+  it("reports a missing check log rule", async () => {
+    settings({ allowedTools: ALLOWED.filter((rule) => !rule.includes("gh run view")) });
+    expect(await doctor()).toBe(1);
+    expect(line("check log rule")).toBe('❌ check log rule: add "Bash(gh run view:*)" to allowedTools');
   });
 
   it("reports an unignored .krispy/ and leaves the exclude file alone", async () => {
@@ -167,6 +173,7 @@ describe("pnpm check-project (#117)", () => {
     expect(await doctor()).toBe(1);
     expect(line("settings")).toMatch(/^❌/);
     expect(line("setup")).toBe("⏭️ setup: skipped, the settings didn't load");
+    expect(line("check log rule")).toBe("⏭️ check log rule: skipped, the settings didn't load");
   });
 
   it("reports an unknown id", async () => {
