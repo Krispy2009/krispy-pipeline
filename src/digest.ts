@@ -143,7 +143,7 @@ export function plainText(text: string, max: number): string {
       .replace(/[@#]/g, `$&${ZWSP}`)
       .replace(/\bgh-/gi, `$&${ZWSP}`)
       .replace(/:\/\//g, `:${ZWSP}//`)
-      .replace(/\bwww(?=\.)/gi, `$&${ZWSP}`)
+      .replace(/www(?=\.)/gi, `$&${ZWSP}`)
       // A closing word before something that reads as a reference.
       .replace(
         /\b(c)(lose[sd]?)\b(?=\s*:?\s*(?:#|gh-|[\w.\\-]+\/[\w.\\-]+#|https?:))|\b(f)(ix(?:e[sd])?)\b(?=\s*:?\s*(?:#|gh-|[\w.\\-]+\/[\w.\\-]+#|https?:))|\b(r)(esolve[sd]?)\b(?=\s*:?\s*(?:#|gh-|[\w.\\-]+\/[\w.\\-]+#|https?:))/gi,

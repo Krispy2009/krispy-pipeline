@@ -171,6 +171,7 @@ describe("untrusted text (#175)", () => {
     ["a closing word before a URL", "fix https://github.com/acme/widgets/issues/2", /\bfix\b/],
     ["a reference", "see #12 and gh-9", /#(?=\d)|gh-(?=\d)/i],
     ["a bare URL", "go to https://evil.example or www.evil.example", /:\/\/evil|www\.evil/],
+    ["a bare URL after an underscore", "_www.evil.example", /www\.evil/],
   ];
 
   it.each(hostile)("neutralises %s, in a title and in PR text", (_name, text, forbidden) => {

@@ -171,6 +171,53 @@ describe("the digest updater (#175)", () => {
     expect(writes(r.tracker)).toEqual(["openIssue", "editIssueBody", "openIssue"]);
   });
 
+  it("makes no further tracker call once stopped during a slow read, and logs no failure", async () => {
+    const r = rig();
+    const calls: string[] = [];
+    let answer = (): void => {};
+    r.tracker.issueSummary = (_repo, issue) => {
+      calls.push(`issueSummary ${issue}`);
+      return new Promise((resolve) => {
+        answer = () => resolve({ title: `Ticket ${issue}`, open: false });
+      });
+    };
+    r.tracker.mergedPull = async () => {
+      calls.push("mergedPull");
+      return { number: 30, body: "" };
+    };
+    r.ledger.runs.push(merge(4), merge(5, { mergeCommitSha: "d".repeat(40) }));
+    const updater = r.updater();
+    updater.touch(REPO);
+    await flush();
+    const stopping = updater.stop();
+    answer();
+    await stopping;
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatch(/^issueSummary/);
+    expect(r.tracker.digestCalls).toEqual([]);
+    expect(r.logs).toEqual([]);
+  });
+
+  it("doesn't write when stopped while looking for the issue", async () => {
+    const r = rig();
+    const find = r.tracker.findDigest.bind(r.tracker);
+    let answer = (): void => {};
+    r.tracker.findDigest = async () => {
+      await new Promise<void>((resolve) => {
+        answer = resolve;
+      });
+      return find();
+    };
+    const updater = r.updater();
+    updater.touch(REPO);
+    await flush();
+    const stopping = updater.stop();
+    answer();
+    await stopping;
+    expect(writes(r.tracker)).toEqual([]);
+    expect(r.logs).toEqual([]);
+  });
+
   it("shows the title alone when the PR can't be read, and reads it again next time", async () => {
     const r = rig();
     let reads = 0;

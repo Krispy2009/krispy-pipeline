@@ -8,7 +8,8 @@ import { rateLimitResetOf, type Tracker } from "./tracker.js";
  * Keeps one digest issue per project up to date (#175, ADR 0019). `touch()` only says something may have changed: it
  * returns at once, and the update runs on its own, outside the launcher's event chain and job queue, so it can't hold up
  * or stop a step. One update per project runs at a time, at most once every `DIGEST_INTERVAL_MS`, and the issue is
- * written only when the page differs from what is there. A failure is logged and left until the next `touch()`.
+ * written only when the page differs from what is there. A failure is logged and left until the next `touch()`. `stop()`
+ * ends an update before its next tracker call.
  */
 
 export const DIGEST_INTERVAL_MS = 5 * 60_000;
@@ -25,7 +26,7 @@ export interface DigestUpdaterDeps {
 export interface DigestUpdater {
   /** `repo` is lowercased, as in the ledger. */
   touch(repo: string): void;
-  /** Clears the timers and resolves once the updates in flight are over. */
+  /** Clears the timers and resolves once the tracker calls in flight are over. No further one is made. */
   stop(): Promise<void>;
 }
 
@@ -50,10 +51,17 @@ const isGone = (error: unknown): boolean => {
   return status === 404 || status === 410;
 };
 
+/** Thrown to end an update early once `stop()` was called. It isn't a failure. */
+const STOPPED = Symbol("stopped");
+
 export function createDigestUpdater(deps: DigestUpdaterDeps): DigestUpdater {
   const { tracker, ledger, active, log, now } = deps;
   const projects = new Map<string, Project>();
   let stopped = false;
+
+  function endIfStopped(): void {
+    if (stopped) throw STOPPED;
+  }
 
   function schedule(repo: string, project: Project): void {
     if (stopped || project.running !== undefined || project.timer !== undefined) return;
@@ -72,6 +80,7 @@ export function createDigestUpdater(deps: DigestUpdaterDeps): DigestUpdater {
     project.notBefore = now() + DIGEST_INTERVAL_MS;
     project.running = update(repo, project)
       .catch((error: unknown) => {
+        if (error === STOPPED) return;
         const reset = rateLimitResetOf(error);
         if (reset !== undefined) project.notBefore = Math.max(project.notBefore, reset.getTime());
         log.warn("couldn't update the digest issue; it is tried again when something else happens", { repo, error });
@@ -82,8 +91,9 @@ export function createDigestUpdater(deps: DigestUpdaterDeps): DigestUpdater {
       });
   }
 
-  /** A title or PR text that can't be read is left out. A rate limit ends the update. */
+  /** A title or PR text that can't be read is left out. A rate limit or `stop()` ends the update. */
   async function optional<T>(read: () => Promise<T>): Promise<T | undefined> {
+    endIfStopped();
     try {
       return await read();
     } catch (error) {
@@ -130,7 +140,9 @@ export function createDigestUpdater(deps: DigestUpdaterDeps): DigestUpdater {
     const claims = await active.list();
     const runs = await ledger.load();
     const body = await gather(repo, project, planDigest(repo, runs, claims, new Date(now())));
+    endIfStopped();
     project.found ??= await tracker.findDigest(repo);
+    endIfStopped();
     // Nothing was found, so it is created. After an answer that got lost, the next update looks before creating again.
     if (project.found === undefined) {
       const issue = await tracker.openIssue(repo, DIGEST_TITLE, body);
