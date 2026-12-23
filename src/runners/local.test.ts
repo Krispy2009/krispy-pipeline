@@ -21,6 +21,7 @@ import {
   validateAllowedTools,
   type LocalRunnerOptions,
 } from "./local.js";
+import { withCloneLock } from "./clone-lock.js";
 import { olderPath, SAVED_COPY, SAVED_DIR, SAVED_OLDER_COPY, SAVED_WORK_DAYS, savedPath } from "./saved.js";
 import { removeWorktree, worktreePath } from "./worktree.js";
 
@@ -1346,6 +1347,23 @@ describe("LocalRunner", () => {
       expect(existsSync(recordPath)).toBe(false);
       expect(logs.join("\n")).toContain("worktree");
     });
+  });
+});
+
+describe("LocalRunner waiting for the clone's lock (#174)", () => {
+  it("ends cancelled, with no worktree, when the launcher stops while it waits", async () => {
+    scenario({ events: [init, result(planText)] });
+    let release!: () => void;
+    const held = withCloneLock(repo.workdir, () => new Promise<void>((resolve) => (release = resolve)));
+    const controller = new AbortController();
+    const running = runner().run(pickup(), controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    controller.abort();
+    release();
+    await held;
+    expect((await running).outcome).toBe("cancelled");
+    expect(existsSync(worktreePath(repo.workdir, 12))).toBe(false);
+    expect(existsSync(recordPath)).toBe(false);
   });
 });
 

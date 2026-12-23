@@ -34,6 +34,7 @@ import {
   recordRunBranch,
   removeWorktree,
   rememberBranches,
+  StoppedWhileWaitingError,
   WorktreeError,
 } from "./worktree.js";
 
@@ -338,11 +339,13 @@ export class LocalRunner implements Runner {
     let worktree;
     let branchesBefore;
     try {
-      worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv, log);
+      worktree = await createWorktree(project.workdir, request.ticket, request.branch, baseEnv, log, signal);
       branchesBefore = await localBranches(project.workdir, baseEnv);
       // Kept on disk, so a branch the run makes is found even if the launcher dies before the run ends (#64).
       await rememberBranches(project.workdir, request.ticket, branchesBefore, baseEnv);
     } catch (err) {
+      // Nothing was made, and an earlier run's kept worktree is left as it was.
+      if (err instanceof StoppedWhileWaitingError) return finish("cancelled");
       log(`could not prepare a worktree: ${err instanceof WorktreeError ? err.message : describeUnexpected(err)}`);
       await removeWorktree(project.workdir, request.ticket, baseEnv, log).catch(() => undefined);
       return finish("failed", undefined, null, err instanceof BranchInTheWayError ? "branch-in-the-way" : "workspace");

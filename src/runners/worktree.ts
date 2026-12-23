@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { appendFile, mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { scrubbedEnv } from "../github/token.js";
 import { isSafeBranchName, type RunBranch } from "../runner.js";
+import { withCloneLock } from "./clone-lock.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -40,22 +42,43 @@ export async function git(
   extraEnv: NodeJS.ProcessEnv = {},
   signal?: AbortSignal,
 ): Promise<string> {
-  try {
-    const { stdout } = await execFileAsync("git", [...args], {
-      cwd,
-      env: { ...scrubbedEnv(env), GIT_TERMINAL_PROMPT: "0", ...extraEnv },
-      encoding: "utf8",
-      maxBuffer: 8 * 1024 * 1024,
-      ...(signal === undefined ? {} : { signal, killSignal: "SIGKILL" as const }),
-    });
-    return stdout.trim();
-  } catch (err) {
-    if (signal?.aborted === true) throw new WorktreeError(`git ${args[0] ?? ""}: ${TIME_LIMIT_PASSED}`);
-    // The child error carries stdout, stderr and the command line, so only git's first stderr line is kept.
-    const stderr = typeof (err as { stderr?: unknown }).stderr === "string" ? (err as { stderr: string }).stderr : "";
-    const reason = stderr.split("\n").find((line) => line.trim() !== "")?.trim() ?? "git failed";
-    throw new WorktreeError(`git ${args[0] ?? ""}: ${reason}`);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const { stdout } = await execFileAsync("git", [...args], {
+        cwd,
+        // `LC_ALL=C` keeps git's wording fixed, so a locked file can be told from any other failure.
+        env: { ...scrubbedEnv(env), GIT_TERMINAL_PROMPT: "0", LC_ALL: "C", ...extraEnv },
+        encoding: "utf8",
+        maxBuffer: 8 * 1024 * 1024,
+        ...(signal === undefined ? {} : { signal, killSignal: "SIGKILL" as const }),
+      });
+      return stdout.trim();
+    } catch (err) {
+      if (signal?.aborted === true) throw new WorktreeError(`git ${args[0] ?? ""}: ${TIME_LIMIT_PASSED}`);
+      // The child error carries stdout, stderr and the command line, so only git's first stderr line is kept.
+      const stderr = typeof (err as { stderr?: unknown }).stderr === "string" ? (err as { stderr: string }).stderr : "";
+      const reason = stderr.split("\n").find((line) => line.trim() !== "")?.trim() ?? "git failed";
+      // An agent's own git in the same clone can hold a lock for a moment (#174), so that one failure is tried again.
+      const wait = LOCK_RETRY_MS[attempt];
+      if (wait === undefined || !LOCKED.test(reason)) throw new WorktreeError(`git ${args[0] ?? ""}: ${reason}`);
+      await delay(wait);
+    }
   }
+}
+
+/** The first line git prints when a ref, config or index lock is taken. */
+const LOCKED = /cannot lock ref|could not lock config file|Unable to create '.*\.lock': File exists/;
+
+/** The waits before each new try of a command that found a lock. */
+const LOCK_RETRY_MS: readonly number[] = [50, 100, 200, 400, 800];
+
+/** A stop came while the launcher waited for the clone's lock, so nothing was made. */
+export class StoppedWhileWaitingError extends WorktreeError {
+  override name = "StoppedWhileWaitingError";
+}
+
+function checkStopped(signal: AbortSignal | undefined): void {
+  if (signal?.aborted === true) throw new StoppedWhileWaitingError("stopped while waiting for the clone");
 }
 
 /** What a `WorktreeError` says when an aborted signal cut work short (#124). */
@@ -121,6 +144,8 @@ async function localBranchExists(workdir: string, name: string, env: NodeJS.Proc
  * An existing branch is never taken over: if the clone already has a local branch of that name (a person may be working
  * on it, checked out or not) this throws instead of resetting it. A worktree left by an earlier run of the same ticket
  * is replaced, and so is the local branch that run created.
+ *
+ * Holds the clone's lock (#174). An aborted `signal` found once the lock is held makes nothing.
  */
 export async function createWorktree(
   workdir: string,
@@ -128,12 +153,20 @@ export async function createWorktree(
   branch: RunBranch,
   env: NodeJS.ProcessEnv,
   log: Log = () => undefined,
+  signal?: AbortSignal,
 ): Promise<Worktree> {
   if (branch.kind === "existing" && !isSafeBranchName(branch.name)) {
     throw new WorktreeError("unsafe branch name");
   }
+  return withCloneLock(workdir, async () => {
+    checkStopped(signal);
+    return addWorktree(workdir, ticket, branch, env, log);
+  });
+}
+
+async function addWorktree(workdir: string, ticket: number, branch: RunBranch, env: NodeJS.ProcessEnv, log: Log): Promise<Worktree> {
   const path = worktreePath(workdir, ticket);
-  await removeWorktree(workdir, ticket, env, log);
+  await dropWorktree(workdir, ticket, env, log);
   await excludeWorktreeDir(workdir, env);
   await git(workdir, ["fetch", "--quiet", "origin"], env);
   const base = branch.kind === "new" ? await defaultBranch(workdir, env) : branch.name;
@@ -183,11 +216,13 @@ export async function rememberBranches(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const key = startedWithKey(ticket);
-  await git(workdir, ["config", "--local", "--unset-all", key], env).catch(() => undefined);
-  await git(workdir, ["config", "--local", "--add", key, NO_BRANCH], env);
-  for (const name of before) {
-    if (name !== "") await git(workdir, ["config", "--local", "--add", key, name], env);
-  }
+  await withCloneLock(workdir, async () => {
+    await git(workdir, ["config", "--local", "--unset-all", key], env).catch(() => undefined);
+    await git(workdir, ["config", "--local", "--add", key, NO_BRANCH], env);
+    for (const name of before) {
+      if (name !== "") await git(workdir, ["config", "--local", "--add", key, name], env);
+    }
+  });
 }
 
 /**
@@ -224,10 +259,12 @@ export async function recordRunBranch(
 ): Promise<void> {
   // Fails on a detached HEAD or a missing worktree: no branch to record.
   const name = await git(worktreePath(workdir, ticket), ["symbolic-ref", "--quiet", "--short", "HEAD"], env).catch(() => "");
-  // The run ended, so the list saved at its start has done its job.
-  await git(workdir, ["config", "--local", "--unset-all", startedWithKey(ticket)], env).catch(() => undefined);
-  if (name === "" || before.has(name)) return;
-  await git(workdir, ["config", "--local", "--add", runCreatedKey(ticket), name], env);
+  await withCloneLock(workdir, async () => {
+    // The run ended, so the list saved at its start has done its job.
+    await git(workdir, ["config", "--local", "--unset-all", startedWithKey(ticket)], env).catch(() => undefined);
+    if (name === "" || before.has(name)) return;
+    await git(workdir, ["config", "--local", "--add", runCreatedKey(ticket), name], env);
+  });
 }
 
 /** Why deleting the local branch `name` could lose work, or `undefined` when origin's branch of that name has all of it. */
@@ -288,6 +325,10 @@ export async function removeWorktree(
   env: NodeJS.ProcessEnv,
   log: Log = () => undefined,
 ): Promise<void> {
+  await withCloneLock(workdir, () => dropWorktree(workdir, ticket, env, log));
+}
+
+async function dropWorktree(workdir: string, ticket: number, env: NodeJS.ProcessEnv, log: Log): Promise<void> {
   const path = worktreePath(workdir, ticket);
   const root = join(resolve(workdir), WORKTREE_DIR) + sep;
   if (!path.startsWith(root)) throw new WorktreeError("worktree path escapes the workdir");
@@ -316,19 +357,32 @@ export function previewWorktreePath(workdir: string, pr: number): string {
  * use is touched, and the preview can't be left holding a branch name a later `fix` needs. An earlier preview worktree of
  * the same PR is replaced.
  */
-export async function createPreviewWorktree(workdir: string, pr: number, sha: string, env: NodeJS.ProcessEnv): Promise<string> {
+export async function createPreviewWorktree(
+  workdir: string,
+  pr: number,
+  sha: string,
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+): Promise<string> {
   if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/.test(sha)) throw new WorktreeError("not a commit SHA");
-  const path = previewWorktreePath(workdir, pr);
-  await removePreviewWorktree(workdir, pr, env);
-  await excludeWorktreeDir(workdir, env);
-  await git(workdir, ["fetch", "--quiet", "origin"], env);
-  await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
-  await git(workdir, ["worktree", "add", "--quiet", "--detach", path, sha], env);
-  return path;
+  return withCloneLock(workdir, async () => {
+    checkStopped(signal);
+    const path = previewWorktreePath(workdir, pr);
+    await dropPreviewWorktree(workdir, pr, env);
+    await excludeWorktreeDir(workdir, env);
+    await git(workdir, ["fetch", "--quiet", "origin"], env);
+    await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
+    await git(workdir, ["worktree", "add", "--quiet", "--detach", path, sha], env);
+    return path;
+  });
 }
 
 /** Removes a PR's preview worktree. Quiet when there is none. */
 export async function removePreviewWorktree(workdir: string, pr: number, env: NodeJS.ProcessEnv): Promise<void> {
+  await withCloneLock(workdir, () => dropPreviewWorktree(workdir, pr, env));
+}
+
+async function dropPreviewWorktree(workdir: string, pr: number, env: NodeJS.ProcessEnv): Promise<void> {
   const path = previewWorktreePath(workdir, pr);
   if (!path.startsWith(join(resolve(workdir), WORKTREE_DIR) + sep)) throw new WorktreeError("worktree path escapes the workdir");
   await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
@@ -349,17 +403,23 @@ export function checkWorktreePath(workdir: string): string {
  * repair it first.
  */
 export async function createCheckWorktree(workdir: string, env: NodeJS.ProcessEnv): Promise<string> {
-  const path = checkWorktreePath(workdir);
-  await removeCheckWorktree(workdir, env);
-  await git(workdir, ["fetch", "--quiet", "origin"], env);
-  const base = await defaultBranch(workdir, env);
-  await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
-  await git(workdir, ["worktree", "add", "--quiet", "--detach", path, `refs/remotes/origin/${base}`], env);
-  return path;
+  return withCloneLock(workdir, async () => {
+    const path = checkWorktreePath(workdir);
+    await dropCheckWorktree(workdir, env);
+    await git(workdir, ["fetch", "--quiet", "origin"], env);
+    const base = await defaultBranch(workdir, env);
+    await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
+    await git(workdir, ["worktree", "add", "--quiet", "--detach", path, `refs/remotes/origin/${base}`], env);
+    return path;
+  });
 }
 
 /** Removes the check's worktree. Quiet when there is none. */
 export async function removeCheckWorktree(workdir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  await withCloneLock(workdir, () => dropCheckWorktree(workdir, env));
+}
+
+async function dropCheckWorktree(workdir: string, env: NodeJS.ProcessEnv): Promise<void> {
   const path = checkWorktreePath(workdir);
   await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
   await rm(path, { recursive: true, force: true });
@@ -378,7 +438,8 @@ export async function ignoresKrispyDir(workdir: string, env: NodeJS.ProcessEnv):
 export async function changedFiles(workdir: string, sha: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   let base: string;
   try {
-    base = await defaultBranch(workdir, env);
+    // The lookup can write (`remote set-head`), so it takes the clone's lock. The diff only reads.
+    base = await withCloneLock(workdir, () => defaultBranch(workdir, env));
   } catch {
     throw new WorktreeError("the default branch couldn't be found");
   }
