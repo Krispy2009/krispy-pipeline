@@ -6,7 +6,7 @@ import { GitHubApiError, GitHubGraphQLError, RateLimitedError, stripControl } fr
 import { followUpMarker } from "../follow-up.js";
 import { lastMarker } from "../markers.js";
 import type { ChecksState, CommentState, OpenThread, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
-import type { DigestIssue, LabelledBy, MergeOptions,MergeResult, Tracker } from "../tracker.js";
+import type { DigestIssue, LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
 
 /** GitHub's REST pages hold at most 100. A ticket with more pages than this fails closed rather than reading half. */
 const PER_PAGE = 100;
