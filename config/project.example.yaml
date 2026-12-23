@@ -78,7 +78,8 @@ checks: [pnpm typecheck, pnpm lint, pnpm test]
 mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.
 # Optional (#96): show each PR of a phone app visually. Leave the whole block out and the project runs exactly as before.
-# After the PR's checks pass, the launcher exports the web build, screenshots the screens below and posts them on the PR.
+# After the PR's checks pass, the launcher exports the web build, screenshots the screens below (and up to 5 more that the
+# approved plan names) and posts them on the PR.
 # With `phone`, it also compares the PR's native fingerprint with the one saved for the dev build on your phone: a match
 # publishes ONE EAS Update to the branch pr-<number> and posts its link; a difference publishes nothing and says a new build
 # is needed. The launcher never starts an EAS build. `nativeAreas` are parts that need a real phone: a PR that touches one

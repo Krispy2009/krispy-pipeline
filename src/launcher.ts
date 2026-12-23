@@ -5,6 +5,7 @@ import { AUTO_RETRY_WAIT_MS, mayPassOnRetry } from "./auto-retry.js";
 import { nearMiss, parseCommand } from "./commands.js";
 import type { Project } from "./config.js";
 import {
+  approvedPlanBody,
   approvedReviewIds,
   checkFollowUp,
   blockersToRead,
@@ -27,6 +28,7 @@ import { handbackFields } from "./handback.js";
 import type { Ledger, UnknownRun } from "./ledger.js";
 import type { Logger } from "./log.js";
 import { pageUrl, type Notifier, type NotifyKind } from "./notify.js";
+import { planScreens, type PlanScreens } from "./preview/plan-screens.js";
 import type { Previewer } from "./preview/previewer.js";
 import { createQueue } from "./queue.js";
 import { recoverClaims } from "./recover.js";
@@ -40,7 +42,7 @@ import {
   type RunRequest,
   type RunResult,
 } from "./runner.js";
-import type { Claim, FailureCode, FollowUpRecord, RunRecord, TicketState } from "./state.js";
+import type { Claim, FailureCode, FollowUpRecord, History, RunRecord, TicketState } from "./state.js";
 import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
 import { waitFor } from "./usage-pause.js";
 
@@ -1208,10 +1210,23 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
+  /** What the approved plan adds to a preview (#98), or `undefined` when it adds nothing. */
+  function extraScreens(project: Project, state: TicketState, history: History, repo: string, pr: number): PlanScreens | undefined {
+    if (project.preview === undefined) return undefined;
+    const body = approvedPlanBody(state, history, project, repo);
+    if (body === undefined) {
+      log.info("no approved plan to read screens from; previewing the configured ones", { repo, issue: state.issue, pr });
+      return undefined;
+    }
+    const found = planScreens(body, project.preview.web.screens);
+    return found.screens.length > 0 || found.malformed || found.overLimit ? found : undefined;
+  }
+
   async function runPreview(project: Project, repo: string, issue: number, pr: number, sha: string): Promise<void> {
     if (stopping !== undefined) return;
     const state = await tracker.read(repo, issue);
-    if (state.pr?.number !== pr || state.pr.headSha !== sha || !previewOwed(state, await ledger.load(), project, repo)) {
+    const history = await ledger.load();
+    if (state.pr?.number !== pr || state.pr.headSha !== sha || !previewOwed(state, history, project, repo)) {
       log.info("not previewing: the PR or its head changed since the decision, or the preview is no longer owed", { mark: "ignore", repo, issue, pr });
       return;
     }
@@ -1222,7 +1237,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       log.warn("the project has a preview block but this launcher has no previewer; the preview is recorded as failed", { repo, issue, pr });
     } else {
       try {
-        const result = await previewer.preview({ project, repo, issue, pr, headSha: sha }, abort.signal);
+        const extra = extraScreens(project, state, history, repo, pr);
+        const request = { project, repo, issue, pr, headSha: sha, ...(extra === undefined ? {} : { planScreens: extra }) };
+        const result = await previewer.preview(request, abort.signal);
         // Not recorded: the sweep decides it again after a restart.
         if (result.outcome === "cancelled" || stopping !== undefined) return;
         if (result.outcome === "done") comment = result.comment;

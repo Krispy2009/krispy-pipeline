@@ -69,25 +69,29 @@ function candidate(inner: string): unknown {
   }
 }
 
+/** Every line of `body`, saying whether it belongs to a fenced code block (the fences themselves included). */
+export function fencedLines(body: string): { text: string; fenced: boolean }[] {
+  let fence: string | undefined;
+  return body.split(/\r?\n/).map((text) => {
+    const open = FENCE_OPEN.exec(text);
+    if (fence === undefined) {
+      fence = open?.[1];
+      return { text, fenced: fence !== undefined };
+    }
+    // A fence closes on a line of the same character, at least as long, with nothing else on it.
+    const char = fence.charAt(0);
+    const closes = open?.[1] !== undefined && open[1].startsWith(char) && open[1].length >= fence.length;
+    if (closes && text.trim() === open[1]) fence = undefined;
+    return { text, fenced: true };
+  });
+}
+
 /** Every well-formed marker in `body`, in order, skipping fenced code. */
 export function parseMarkers(body: string): Marker[] {
   const markers: Marker[] = [];
-  let fence: string | undefined;
-  for (const raw of body.split(/\r?\n/)) {
-    const open = FENCE_OPEN.exec(raw);
-    if (fence === undefined) {
-      if (open?.[1] !== undefined) {
-        fence = open[1];
-        continue;
-      }
-    } else {
-      // A fence closes on a line of the same character, at least as long, with nothing else on it.
-      const char = fence.charAt(0);
-      const closes = open?.[1] !== undefined && open[1].startsWith(char) && open[1].length >= fence.length;
-      if (closes && raw.trim() === open[1]) fence = undefined;
-      continue;
-    }
-    const match = LINE.exec(raw.trim());
+  for (const { text, fenced } of fencedLines(body)) {
+    if (fenced) continue;
+    const match = LINE.exec(text.trim());
     if (match?.[1] === undefined) continue;
     const parsed = markerSchema.safeParse(candidate(match[1]));
     if (parsed.success) markers.push(parsed.data);

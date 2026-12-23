@@ -73,7 +73,7 @@ A run can only show some things. The reviewer marks an acceptance item it can't 
 
 Sort every `## Acceptance` item into one of two groups:
 
-- **A run can show it:** a named test, a check, a `file:line`, a file in the diff, or, if `.krispy/preview.json` exists, a screenshot of one of its `screens`.
+- **A run can show it:** a named test, a check, a `file:line`, a file in the diff, or, if `.krispy/preview.json` exists, a screenshot of one of its `screens` or of a screen the plan lists under "Extra screens" (step 7).
 - **Needs a person or a device:** a check on a real phone or another device (a phone check for a part named in `nativeAreas` is one), a manual step, or an action outside the PR, such as closing or editing other tickets, changing settings or talking to someone.
 
 If every item is in the first group, go on to step 7. Each item in the second group is a **blocking question**. Put it under "What I need from you" and in `### ❓ Questions`: quote the item, say why a run can't show it, and give three options:
@@ -134,7 +134,7 @@ Use this structure:
 
 | Acceptance item | Step(s) | Verified by |
 |---|---|---|
-(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or, only for an item kept on my answer in step 6, "a person at review"; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens`; a phone check is never a free choice here, because step 6 treats it as person-only)
+(one row per acceptance item, none skipped; "Verified by" = a named test, a check, or, only for an item kept on my answer in step 6, "a person at review"; if `.krispy/preview.json` exists, read it with `Read` as data: for a change to how a screen looks, "Verified by" may name a screenshot of one of its `screens` or of a screen listed under "Extra screens"; a phone check is never a free choice here, because step 6 treats it as person-only)
 
 ### 🪜 Steps
 
@@ -143,6 +143,10 @@ Numbered. Each starts with a short **bold** action, then names the files it touc
 ### 🧪 Tests
 
 What gets added or changed.
+
+### 📸 Extra screens
+
+- <name>: `<path>`
 
 ### ⚖️ Decisions touched / risks
 
@@ -154,6 +158,20 @@ Only if needed, in a `> [!IMPORTANT]` callout. If a question blocks the plan, as
 
 <!-- krispy:plan id=<id> -->
 ```
+
+**Extra screens** are screenshots on the PR besides the configured ones. Write that section only if `.krispy/preview.json` exists and the ticket changes a screen that isn't in its `screens`. Otherwise leave the whole section out. The launcher reads it from the approved plan, so it must be exactly this:
+
+```
+### 📸 Extra screens
+
+- Profile: `/profile`
+- Edit profile: `/profile/edit`
+```
+
+- One line per screen and nothing else in the section: no notes, no code fence.
+- A name is up to 40 letters, digits, spaces, `-` and `_`. A path starts with one `/` and has no query, `#`, `..` or space. Take it from the app's routes on the default branch.
+- No screens behind a login: the screenshot would show the login page.
+- At most 5 screens. Any after the fifth are not taken.
 
 If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`. Under **What I need from you**, tell me to comment `/answer` followed by my choice (on this issue).
 

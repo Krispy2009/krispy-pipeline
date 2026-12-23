@@ -1719,6 +1719,18 @@ export function previewOwed(state: TicketState, history: History, config: Decide
   return previewStep(state, runs, config, pr) !== undefined;
 }
 
+/**
+ * The body of the plan a person approved, or `undefined` (#98): the only plan text the preview reads screens from. It is the
+ * latest launcher plan, and only while condition 6 of the merge gate holds for it: a finished build ran on it, its
+ * approval stands and the issue body is unchanged.
+ */
+export function approvedPlanBody(state: TicketState, history: History, config: DecideConfig, repo: string): string | undefined {
+  const runs = history.filter((run) => run.repo === repo && run.issue === state.issue);
+  if (planProblem(state, runs, config) !== undefined) return undefined;
+  const plan = latestPlan(state, runs);
+  return plan === undefined ? undefined : state.comments[plan.index]?.body;
+}
+
 function previewStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
   if (config.preview === undefined || !pr.open) return undefined;
   if (pr.checks !== "green" || pr.conflict !== "none") return undefined;

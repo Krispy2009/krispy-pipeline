@@ -11,6 +11,7 @@ import { previewComment, type PhoneResult, type ScreenshotsResult } from "./comm
 import { createEasClient, updateLink, type EasClient } from "./eas.js";
 import { createExec, type Exec, type ExecResult } from "./exec.js";
 import { compareFingerprints, parseFingerprint } from "./fingerprint.js";
+import type { PlanScreens } from "./plan-screens.js";
 import type { PreviewRequest, PreviewResult, Previewer } from "./previewer.js";
 import type { PreviewConfig } from "./schema.js";
 import { takeScreenshots } from "./screenshots.js";
@@ -152,7 +153,7 @@ export class LocalPreviewer implements Previewer {
       }
 
       const common: Common = { pr, headSha, worktree, scratch, clean, deadline, now, signal, run, exec, logLine };
-      const screenshots = await this.#screenshots({ ...common, config, repo });
+      const screenshots = await this.#screenshots({ ...common, config, repo, extra: request.planScreens });
       if (aborted()) return { outcome: "cancelled" };
       const phone: PhoneResult =
         config.phone === undefined
@@ -160,14 +161,15 @@ export class LocalPreviewer implements Previewer {
           : await this.#phone({ ...common, phone: config.phone, projectId: project.id, redactSecret: (token) => void secrets.push(token) });
       if (aborted()) return { outcome: "cancelled" };
 
-      return { outcome: "done", comment: previewComment({ sha: headSha, screenshots, phone, areas }) };
+      const { malformed = false, overLimit = false } = request.planScreens ?? {};
+      return { outcome: "done", comment: previewComment({ sha: headSha, screenshots, phone, areas, plan: { malformed, overLimit } }) };
     } finally {
       if (worktree !== undefined) await removePreviewWorktree(project.workdir, pr, baseEnv).catch(() => undefined);
       await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
-  async #screenshots(c: Common & { config: PreviewConfig; repo: string }): Promise<ScreenshotsResult> {
+  async #screenshots(c: Common & { config: PreviewConfig; repo: string; extra: PlanScreens | undefined }): Promise<ScreenshotsResult> {
     const { web } = c.config;
     const exported = await c.run("/bin/sh", ["-c", web.command], c.worktree);
     if (exported.stopped === "timeout") return { kind: "missing", why: "time" };
@@ -188,6 +190,7 @@ export class LocalPreviewer implements Previewer {
         outDir: out,
         profileDir: join(c.scratch, "chromium-profile"),
         screens: web.screens,
+        extraScreens: c.extra?.screens ?? [],
         viewport: web.viewport,
         env: c.clean,
         signal: c.signal,
@@ -208,7 +211,9 @@ export class LocalPreviewer implements Previewer {
         files.push({ path: `pr-${c.pr}/${c.headSha}/${index + 1}.png`, png: await readFile(shot.file) });
       }
       const links = await this.#options.images.upload(c.repo, files);
-      return { kind: "shown", shots: taken.shots.map((shot, index) => ({ name: shot.name, url: links[index] ?? "" })) };
+      if (taken.extraFailed) c.logLine(`preview #${c.pr}: a screen the plan named couldn't be taken`);
+      const shots = taken.shots.map((shot, index) => ({ name: shot.name, url: links[index] ?? "", ...(shot.fromPlan === true ? { fromPlan: true as const } : {}) }));
+      return { kind: "shown", shots, extraFailed: taken.extraFailed };
     } catch (error) {
       c.logLine(`preview #${c.pr}: the screenshots couldn't be saved for the PR: ${error instanceof Error ? error.message : "unexpected error"}`);
       return { kind: "missing", why: "upload" };

@@ -1,4 +1,5 @@
 import type { Project } from "../config.js";
+import type { PlanScreens } from "./plan-screens.js";
 
 /**
  * The preview plug point (#96). The launcher asks a `Previewer` for the comment a PR is owed and posts it itself. Like
@@ -15,6 +16,8 @@ export interface PreviewRequest {
   pr: number;
   /** The head the preview is for. Everything is built from exactly this commit. */
   headSha: string;
+  /** What the approved plan adds (#98), already validated. Absent when it names nothing, or there is no approved plan. */
+  planScreens?: PlanScreens;
 }
 
 export type PreviewResult =
