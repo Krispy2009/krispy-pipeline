@@ -2890,17 +2890,7 @@ describe("launcher", () => {
       }
       const checksFor = (n: number, issue: number): LauncherEvent => ({ ...checksEvent(n), issue }) as unknown as LauncherEvent;
 
-      it.each([
-        ["one after the other", false],
-        ["at the same time", true],
-      ])("findings from two PRs go to the same issue, one comment each, %s (#176)", async (_name, together) => {
-        const r = await open(withThreads(thread(1, { outOfScope: true })));
-        second(r);
-        r.tracker.ticketFor = async (_repo, event) => (event as unknown as { issue: number }).issue;
-        await r.sources[0]?.emit(checksFor(1, 7));
-        if (!together) await settle(r.launcher);
-        await r.sources[0]?.emit(checksFor(2, 8));
-        await settle(r.launcher);
+      const oneListTwoComments = (r: Rig): void => {
         expect(r.tracker.openedIssues).toHaveLength(1);
         const list = r.tracker.openedIssues[0]?.number;
         expect(r.tracker.comments.map((comment) => comment.number)).toEqual([list, list]);
@@ -2909,6 +2899,46 @@ describe("launcher", () => {
           "<!-- krispy:moved pr=31 -->",
         ]);
         expect(r.tracker.merges).toHaveLength(2);
+      };
+
+      it("findings from two PRs go to the same issue, one comment each, one after the other (#176)", async () => {
+        const r = await open(withThreads(thread(1, { outOfScope: true })));
+        second(r);
+        r.tracker.ticketFor = async (_repo, event) => (event as unknown as { issue: number }).issue;
+        await r.sources[0]?.emit(checksFor(1, 7));
+        await settle(r.launcher);
+        await r.sources[0]?.emit(checksFor(2, 8));
+        await settle(r.launcher);
+        oneListTwoComments(r);
+      });
+
+      it("two moves that overlap take turns, so only one list is opened (#176)", async () => {
+        // #7's move follows its `fix` run, off the event chain, so #8's event can start a second move beside it.
+        const r = await open(withThreads(thread(1)));
+        second(r);
+        r.tracker.ticketFor = async (_repo, event) => (event as unknown as { issue: number }).issue;
+        const opening = gate();
+        const release = gate();
+        const openIssue = r.tracker.openIssue.bind(r.tracker);
+        let opens = 0;
+        r.tracker.openIssue = async (...args) => {
+          if (++opens === 1) {
+            opening.open();
+            await release.promise;
+          }
+          return openIssue(...args);
+        };
+        await r.sources[0]?.emit(checksFor(1, 7));
+        await opening.promise;
+        // Not awaited yet: #8's event isn't handled until its move has had its turn.
+        const handled = r.sources[0]?.emit(checksFor(2, 8));
+        // Long enough for #8's move to get as far as it can while #7's is still opening the list.
+        for (let i = 0; i < 50; i++) await new Promise<void>((resolve) => setImmediate(resolve));
+        release.open();
+        await handled;
+        await settle(r.launcher);
+        expect(r.runner.requests.map((q) => q.command)).toEqual(["fix"]);
+        oneListTwoComments(r);
       });
 
       it("when the rolling issue was closed, a new one is opened (#176)", async () => {
