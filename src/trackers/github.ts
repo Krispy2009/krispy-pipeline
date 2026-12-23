@@ -1,11 +1,12 @@
 import { z } from "zod";
+import { isDigestBody } from "../digest-marker.js";
 import { bodyHash, type LauncherEvent } from "../events.js";
 import type { GitHubClient } from "../github/client.js";
 import { GitHubApiError, GitHubGraphQLError, RateLimitedError, stripControl } from "../github/errors.js";
 import { followUpMarker } from "../follow-up.js";
 import { lastMarker } from "../markers.js";
 import type { ChecksState, CommentState, OpenThread, PrState, ReactionState, ReviewState, TicketState } from "../state.js";
-import type { LabelledBy, MergeOptions, MergeResult, Tracker } from "../tracker.js";
+import type { DigestIssue, LabelledBy, MergeOptions,MergeResult, Tracker } from "../tracker.js";
 
 /** GitHub's REST pages hold at most 100. A ticket with more pages than this fails closed rather than reading half. */
 const PER_PAGE = 100;
@@ -123,6 +124,8 @@ const listedWithBodySchema = z.object({
 
 /** How many pages of the repo's newest issues `findOpenedIssue` reads: the ticket it looks for was made a moment ago. */
 const FIND_PAGES = 3;
+const summarySchema = z.object({ title: z.string(), state: z.enum(["open", "closed"]) });
+const commitPullSchema = pullSchema.extend({ body: z.string().nullable().optional() });
 
 const THREADS_QUERY =
   "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved comments(first:1){nodes{databaseId pullRequestReview{databaseId}}}}pageInfo{hasNextPage endCursor}}}}}";
@@ -323,6 +326,40 @@ export class GitHubTracker implements Tracker {
       if (data.length < PER_PAGE) break;
     }
     return found.length === 0 ? undefined : Math.min(...found);
+  }
+
+  async findDigest(repo: string): Promise<DigestIssue | undefined> {
+    const { data: self } = await this.#client.get("/user", userSelfSchema);
+    // Most recently updated first: the launcher edits the digest often, so it is near the front however old it is.
+    for (let page = 1; page <= MAX_PAGES; page++) {
+      const { data } = await this.#client.get(
+        `/repos/${repo}/issues?state=all&sort=updated&direction=desc&per_page=${PER_PAGE}&page=${page}`,
+        z.array(listedWithBodySchema),
+      );
+      for (const issue of data) {
+        // The numeric author ID as well as the marker: anyone can write the marker (ADR 0003).
+        if (issue.pull_request !== undefined || issue.user?.id !== self.id) continue;
+        if (isDigestBody(issue.body)) return { issue: issue.number, body: issue.body ?? "" };
+      }
+      if (data.length < PER_PAGE) return undefined;
+    }
+    throw new Error(`more than ${MAX_PAGES * PER_PAGE} issues and no digest among them; refusing to say there is none`);
+  }
+
+  async editIssueBody(repo: string, issue: number, body: string): Promise<void> {
+    // The body only: never the state, the labels or the title.
+    await this.#client.patch(`/repos/${repo}/issues/${issue}`, { body }, z.unknown());
+  }
+
+  async issueSummary(repo: string, issue: number): Promise<{ title: string; open: boolean }> {
+    const { data } = await this.#client.get(`/repos/${repo}/issues/${issue}`, summarySchema);
+    return { title: data.title, open: data.state === "open" };
+  }
+
+  async mergedPull(repo: string, issue: number, commitSha: string): Promise<{ number: number; body: string } | undefined> {
+    const { data } = await this.#client.get(`/repos/${repo}/commits/${commitSha}/pulls`, z.array(commitPullSchema));
+    const pull = data.find((candidate) => isPipelinePull(candidate, repo) && issueOfBranch(candidate.head.ref) === issue);
+    return pull === undefined ? undefined : { number: pull.number, body: pull.body ?? "" };
   }
 
   async replyToThread(repo: string, pr: number, commentId: number, body: string): Promise<void> {

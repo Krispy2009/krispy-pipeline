@@ -130,6 +130,76 @@ async function settle(launcher: Launcher): Promise<void> {
   for (let i = 0; i < 20; i++) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+describe("the digest issue (#175)", () => {
+  const PLANNED = { marker: { kind: "plan" as const, id: PLAN }, commentIds: [5001] };
+
+  /** A plan run, a merge and a sweep round: the places the digest is touched from. */
+  async function busyDay(r: Rig): Promise<void> {
+    r.runner.replies.set("pickup", PLANNED);
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    const review = verdictReview(6001, "approve");
+    r.ledger.runs.push({ repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 });
+    r.ledger.runs.push({ repo: REPO, issue: 7, command: "review", outcome: "done", commentIds: [6001], headSha: SHA_A });
+    const approve = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+    r.tracker.states.set(7, ticket({ comments: [planComment, approve], pr: prState({ reviews: [review] }) }));
+    await r.sources[0]?.emit({ type: "checks-completed", repo: REPO, id: "checks:1", sha: SHA_A, checkSuiteId: 1, appId: 2, conclusion: "success", updatedAt: AT });
+    await settle(r.launcher);
+    r.tracker.open.set(REPO, [7]);
+    await r.launcher.sweep();
+    await settle(r.launcher);
+  }
+
+  it.each([
+    ["absent", {}],
+    ["false", { digest: false }],
+  ])("makes no digest call for a project with digest %s", async (_name, over) => {
+    const r = await rig({ project: project(over) });
+    await busyDay(r);
+    expect(r.tracker.merges).toHaveLength(1);
+    expect(r.tracker.digestCalls).toEqual([]);
+    await r.launcher.stop();
+  });
+
+  it("keeps one for a project that asks for it, after a step", async () => {
+    const r = await rig({ project: project({ digest: true }) });
+    r.runner.replies.set("pickup", PLANNED);
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    expect(r.tracker.digest?.body).toContain("a plan is ready for your approval");
+    await r.launcher.stop();
+  });
+
+  it("starts no step for the digest issue, from its label or a sweep", async () => {
+    const r = await rig({ project: project({ digest: true }) });
+    r.tracker.states.set(7, ticket({ body: "page\n<!-- krispy:digest -->" }));
+    r.tracker.labelledBys.set(7, { name: "agent:build", actorId: HUMAN, at: AT });
+    r.tracker.open.set(REPO, [7]);
+    await r.sources[0]?.emit(labelled());
+    await r.launcher.sweep();
+    await settle(r.launcher);
+    expect(r.runner.requests).toEqual([]);
+    await r.launcher.stop();
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("GitHub is down"))],
+    ["never answers", () => new Promise<never>(() => undefined)],
+  ])("neither stops nor delays a step when an update %s", async (_name, failure) => {
+    const r = await rig({ project: project({ digest: true }) });
+    r.tracker.digestFailure = failure;
+    r.runner.replies.set("pickup", PLANNED);
+    await r.sources[0]?.emit(labelled());
+    await settle(r.launcher);
+    r.tracker.states.set(8, ticket({ issue: 8 }));
+    await r.sources[0]?.emit(labelled(8));
+    await settle(r.launcher);
+    expect(r.runner.requests.map((q) => q.ticket)).toEqual([7, 8]);
+    expect(r.ledger.runs.map((run) => run.outcome)).toEqual(["done", "done"]);
+    // Not stopped: `stop()` waits for the update in flight, and this one never ends.
+  });
+});
+
 describe("launcher", () => {
   it("the same event from two sources reaches decide once", async () => {
     const r = await rig({ sources: 2 });

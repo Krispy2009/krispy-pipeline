@@ -7,7 +7,8 @@ import type { TicketState } from "./state.js";
  *
  * Everything it returns is untrusted data: who wrote a comment is a numeric ID, and what a comment says is text.
  * Writes are limited to what the launcher itself does: a comment, a label, its own merge step (ADR 0010), and the follow-up
- * ticket with the replies and resolves that go with it (#85). Agents
+ * ticket with the replies and resolves that go with it (#85), and the digest issue it creates and edits the body of
+ * (#175, ADR 0019). Agents
  * never get a `Tracker`, so they never get `merge`. Nothing here closes an issue: `Closes #N` on the merge does that.
  */
 export interface Tracker {
@@ -40,8 +41,9 @@ export interface Tracker {
   comment(repo: string, number: number, body: string): Promise<number>;
   addLabel(repo: string, number: number, label: string): Promise<void>;
   /**
-   * The follow-up ticket for the findings an approved PR left open (#85). Creates an issue with no labels, so nothing
-   * starts on it by itself, and returns its number. The launcher's own write, in fixed words (ADR 0003).
+   * Creates an issue with no labels, so nothing starts on it by itself, and returns its number. The launcher's own write:
+   * the follow-up ticket for the findings an approved PR left open (#85), in fixed words (ADR 0003), and the digest issue
+   * (#175), which also shows titles and PR text made harmless (ADR 0019).
    */
   openIssue(repo: string, title: string, body: string): Promise<number>;
   /**
@@ -50,6 +52,21 @@ export interface Tracker {
    * second ticket is never created. `undefined` means none was found, and the caller never creates one then.
    */
   findOpenedIssue(repo: string, pr: number): Promise<number | undefined>;
+  /**
+   * The repo's digest issue (#175), open or closed: its author is the token's own numeric user ID and the last line of its
+   * body is the digest marker. `undefined` means there is none. Throws when it couldn't look at every issue, so one is
+   * never created on a guess.
+   */
+  findDigest(repo: string): Promise<DigestIssue | undefined>;
+  /** Replaces the body of an issue, and nothing else about it (#175). Only ever called with the digest issue. */
+  editIssueBody(repo: string, issue: number, body: string): Promise<void>;
+  /** An issue's title and whether it is open (#175). The title is untrusted text. */
+  issueSummary(repo: string, issue: number): Promise<{ title: string; open: boolean }>;
+  /**
+   * The pipeline PR of ticket `issue` that commit `commitSha` came from (#175), or `undefined` when there is none. The
+   * body is untrusted text.
+   */
+  mergedPull(repo: string, issue: number, commitSha: string): Promise<{ number: number; body: string } | undefined>;
   /** Replies in a review thread, to its first comment (#85). */
   replyToThread(repo: string, pr: number, commentId: number, body: string): Promise<void>;
   /** Resolves a review thread by its node ID and checks GitHub says it is resolved. Throws if it isn't (#85). */
@@ -60,6 +77,11 @@ export interface Tracker {
    * throwing; a refusal that passes by itself says so with `retryable` (#114).
    */
   merge(repo: string, pr: number, options: MergeOptions): Promise<MergeResult>;
+}
+
+export interface DigestIssue {
+  issue: number;
+  body: string;
 }
 
 /** The last time the trigger label was added to an issue (#65). `name` and `at` are as the tracker reports them. */

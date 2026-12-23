@@ -93,6 +93,17 @@ describe("createGitHubClient", () => {
     expect(header(calls[0], "authorization")).toBe(`Bearer ${TOKEN}`);
   });
 
+  it("patch sends a JSON body with PATCH and reports a refusal with its status", async () => {
+    const { fetch, calls } = stub(json(issue), json({ message: "Not Found" }, 404));
+    const client = createGitHubClient({ tokens, fetch });
+    await expect(client.patch(PATH, { body: "new" }, issueSchema)).resolves.toEqual(issue);
+    expect(calls[0]?.init.method).toBe("PATCH");
+    expect(calls[0]?.init.body).toBe(JSON.stringify({ body: "new" }));
+    expect(calls[0]?.init.redirect).toBe("manual");
+    const err = await caught(client.patch(PATH, {}, z.unknown()));
+    expect((err as GitHubApiError).status).toBe(404);
+  });
+
   it("put reports GitHub's refusal with its status", async () => {
     const { fetch } = stub(json({ message: "Head branch was modified. Review and try the merge again." }, 409));
     const err = await caught(createGitHubClient({ tokens, fetch }).put("/repos/acme/widgets/pulls/30/merge", {}, z.unknown()));

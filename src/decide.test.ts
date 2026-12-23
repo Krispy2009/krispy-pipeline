@@ -5783,6 +5783,33 @@ describe("holding the merge for a phone check (#100)", () => {
   });
 });
 
+describe("the digest issue is never a ticket (#175)", () => {
+  const body = "The page\n\n<!-- krispy:digest -->";
+  const events: [string, DecideEvent][] = [
+    ["a label", labelled()],
+    ["a comment", commentEvent(501)],
+    ["a reaction", reactionEvent(500, 9)],
+    ["a new head", headEvent(SHA_A)],
+    ["finished checks", checksEvent(SHA_A)],
+    ["a finished run", finished()],
+    ["a sweep", { type: "sweep", repo: REPO, id: "sweep:d", issue: ISSUE, now: Date.parse(T2), label: { name: "agent:build", actorId: HUMAN, at: T1 } }],
+  ];
+
+  it.each(events)("ignores %s on it, with the trigger label on", (_name, event) => {
+    expect(decide(event, ticket({ body, comments: [approval] }), [], config).action).toBe("ignore");
+  });
+
+  it("starts from the same label once the marker isn't the last line", () => {
+    expect(decide(labelled(), ticket({ body: `${body}\n\nmore` }), [], config).action).toBe("pickup");
+  });
+
+  it("drops a step claimed for it", () => {
+    const claim: Claim = { runId: "r", key: "k", repo: REPO, issue: ISSUE, command: "pickup", state: "queued", attempt: 1, machine: "box", queuedAt: T1 };
+    expect(checkResume(claim, ticket({ body }), [], config).action).toBe("drop");
+    expect(checkResume(claim, ticket(), [], config).action).toBe("run");
+  });
+});
+
 describe("the approved plan the preview reads screens from (#98)", () => {
   const body = (state: TicketState, history: History = builtLedger): string | undefined => approvedPlanBody(state, history, config, REPO);
   const approved = planned([approval]);

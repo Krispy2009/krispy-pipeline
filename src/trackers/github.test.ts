@@ -424,6 +424,60 @@ describe("GitHubTracker.read", () => {
     });
   });
 
+  describe("the digest issue (#175)", () => {
+    const MARKER = "<!-- krispy:digest -->";
+    const issue = (number: number, body: string, authorId = 1001): unknown => ({ ...(ghIssue(number, body, authorId) as object), labels: [] });
+
+    it("is created with a title and a body and nothing else, so it carries no trigger label", async () => {
+      const { github, tracker } = setup();
+      await tracker.openIssue(REPO, "Digest", `page\n${MARKER}`);
+      expect(github.writes).toEqual([{ path: `/repos/${REPO}/issues`, body: { title: "Digest", body: `page\n${MARKER}` } }]);
+    });
+
+    it("is found by its last line and the token's own numeric user ID", async () => {
+      const { github, tracker } = setup();
+      const repo = github.repo(REPO);
+      const spoof = issue(11, `page\n${MARKER}`, 2002) as { user: { login: string } };
+      spoof.user.login = "user1001";
+      repo.issues.push(
+        spoof,
+        issue(12, `${MARKER}\nand more text`),
+        { ...(issue(13, `page\n${MARKER}`) as object), pull_request: {} },
+        issue(14, `page\n${MARKER}\n`),
+      );
+      expect(await tracker.findDigest(REPO)).toEqual({ issue: 14, body: `page\n${MARKER}\n` });
+    });
+
+    it("is not found, so never edited, when only another user ID wrote the marker", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).issues.push(issue(11, `page\n${MARKER}`, 2002));
+      expect(await tracker.findDigest(REPO)).toBeUndefined();
+    });
+
+    it("has its body edited, and nothing else", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).issues.push(issue(14, "old"));
+      await tracker.editIssueBody(REPO, 14, "new");
+      expect(github.writes).toEqual([{ method: "PATCH", path: `/repos/${REPO}/issues/14`, body: { body: "new" } }]);
+    });
+
+    it("reads a title and whether the issue is open", async () => {
+      const { tracker } = setup();
+      expect(await tracker.issueSummary(REPO, 7)).toEqual({ title: "Issue 7", open: true });
+    });
+
+    it("finds a merge commit's PR only when it is this ticket's pipeline PR", async () => {
+      const { github, tracker } = setup();
+      const pull = (number: number, repo: string, ref: string): object => ({ ...(ghPull(number, repo, ref, SHA_A) as object), body: `PR ${number}` });
+      github.repo(REPO).commitPulls = {
+        [SHA_B]: [pull(29, "evil/widgets", "krispy/7-fork"), pull(31, REPO, "krispy/8-other"), pull(30, REPO, "krispy/7-widgets")],
+        [SHA_A]: [pull(32, REPO, "feature/x")],
+      };
+      expect(await tracker.mergedPull(REPO, 7, SHA_B)).toEqual({ number: 30, body: "PR 30" });
+      expect(await tracker.mergedPull(REPO, 7, SHA_A)).toBeUndefined();
+    });
+  });
+
   it("ignores a PR from a fork that names its branch krispy/…", async () => {
     const { github, tracker } = setup();
     github.repo(REPO).pulls.push(ghPull(31, "evil/widgets", "krispy/7-widgets", SHA_A));
