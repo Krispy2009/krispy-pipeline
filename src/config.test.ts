@@ -164,7 +164,7 @@ describe("projectSchema", () => {
     });
     expect(project?.setup).toHaveLength(3);
     expect(project?.preview?.web.screens).toHaveLength(2);
-    expect(project?.preview?.phone?.platform).toBe("ios");
+    expect(project?.preview?.phone?.platforms.map((entry) => entry.platform)).toEqual(["ios", "android"]);
     // The example documents today's defaults (#119), so copying it changes no step's model.
     expect(project?.models).toEqual({ pickup: "opus", build: "sonnet", review: "opus", fix: "sonnet", sync: "sonnet" });
   });
@@ -224,6 +224,36 @@ describe("preview block (#96)", () => {
     expect(projectSchema.parse({ ...base, preview: { web } }).preview?.holdForPhoneCheck).toBe(false);
     expect(projectSchema.parse({ ...base, preview: { web, holdForPhoneCheck: true } }).preview?.holdForPhoneCheck).toBe(true);
     expect(projectSchema.safeParse({ ...base, preview: { web, holdForPhoneCheck: "yes" } }).success).toBe(false);
+  });
+
+  const shared = { easBin: "/bin/eas", account: "acme", project: "widgets" };
+  const ios = { platform: "ios", installedFingerprint: "/ios.json" };
+  const android = { platform: "android", installedFingerprint: "/android.json" };
+
+  it("parses a single-platform phone block to one platform (#99)", () => {
+    const { preview } = projectSchema.parse({ ...base, preview: { web, phone } });
+    expect(preview?.phone).toEqual({ ...shared, platforms: [{ platform: "ios", installedFingerprint: "/f.json" }] });
+  });
+
+  it.each([[[ios]], [[android]], [[ios, android]]])("accepts the list %j (#99)", (platforms) => {
+    const { preview } = projectSchema.parse({ ...base, preview: { web, phone: { ...shared, platforms } } });
+    expect(preview?.phone).toEqual({ ...shared, platforms });
+  });
+
+  const badPhones: [string, unknown, string][] = [
+    ["an empty list", { ...shared, platforms: [] }, "platforms"],
+    ["a platform listed twice", { ...shared, platforms: [ios, { ...ios, installedFingerprint: "/other.json" }] }, "platforms.1.platform"],
+    ["a list entry with no fingerprint", { ...shared, platforms: [ios, { platform: "android" }] }, "platforms.1.installedFingerprint"],
+    ["a relative fingerprint path", { ...shared, platforms: [{ platform: "ios", installedFingerprint: "f.json" }] }, "platforms.0.installedFingerprint"],
+    ["one fingerprint file for two platforms", { ...shared, platforms: [ios, { ...android, installedFingerprint: "//ios.json" }] }, "platforms.1.installedFingerprint"],
+    ["both forms", { ...phone, platforms: [android] }, "platform"],
+    ["a fingerprint beside the list", { ...shared, installedFingerprint: "/f.json", platforms: [ios] }, "installedFingerprint"],
+    ["neither form", shared, "platform"],
+    ["a platform with no fingerprint", { ...shared, platform: "ios" }, "installedFingerprint"],
+  ];
+  it.each(badPhones)("rejects %s (#99)", (_name, value, key) => {
+    const result = projectSchema.safeParse({ ...base, preview: { web, phone: value } });
+    expect(result.error?.issues.map((issue) => issue.path.join("."))).toContain(`preview.phone.${key}`);
   });
 
   const bad: [string, unknown][] = [

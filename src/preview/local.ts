@@ -7,7 +7,7 @@ import { scrubbedEnv, type TokenProvider } from "../github/token.js";
 import { changedFiles, createPreviewWorktree, removePreviewWorktree } from "../runners/worktree.js";
 import { runSetup } from "../runners/setup.js";
 import { touchedAreas } from "./areas.js";
-import { previewComment, type PhoneResult, type ScreenshotsResult } from "./comment.js";
+import { previewComment, type PhoneReport, type PhoneResult, type ScreenshotsResult } from "./comment.js";
 import { createEasClient, updateLink, type EasClient } from "./eas.js";
 import { createExec, type Exec, type ExecResult } from "./exec.js";
 import { compareFingerprints, parseFingerprint } from "./fingerprint.js";
@@ -49,6 +49,10 @@ export interface LocalPreviewerOptions {
 }
 
 type Run = (bin: string, args: readonly string[], cwd: string, env?: NodeJS.ProcessEnv) => Promise<ExecResult>;
+
+type PhoneConfig = NonNullable<PreviewConfig["phone"]>;
+type PhoneEntry = PhoneConfig["platforms"][number];
+type PhoneShared = Omit<PhoneConfig, "platforms">;
 
 /** What both parts of a preview share. */
 interface Common {
@@ -111,7 +115,10 @@ export class LocalPreviewer implements Previewer {
       }
     };
     const exec = (this.#options.makeExec ?? createExec)(redactText, logLine);
-    const run: Run = (bin, args, cwd, env = clean) => exec(bin, args, { cwd, env, timeoutMs: Math.max(1, deadline - now()), signal });
+    const runBy =
+      (until: number): Run =>
+      (bin, args, cwd, env = clean) =>
+        exec(bin, args, { cwd, env, timeoutMs: Math.max(1, until - now()), signal });
     const aborted = (): boolean => signal.aborted;
 
     if (aborted()) return { outcome: "cancelled" };
@@ -152,17 +159,40 @@ export class LocalPreviewer implements Previewer {
         return { outcome: "failed" };
       }
 
-      const common: Common = { pr, headSha, worktree, scratch, clean, deadline, now, signal, run, exec, logLine };
+      const common: Common = { pr, headSha, worktree, scratch, clean, deadline, now, signal, run: runBy(deadline), exec, logLine };
       const screenshots = await this.#screenshots({ ...common, config, repo, extra: request.planScreens });
       if (aborted()) return { outcome: "cancelled" };
-      const phone: PhoneResult =
-        config.phone === undefined
-          ? { kind: "off" }
-          : await this.#phone({ ...common, phone: config.phone, projectId: project.id, redactSecret: (token) => void secrets.push(token) });
-      if (aborted()) return { outcome: "cancelled" };
+
+      // One phone type at a time, never in parallel: a staging folder next to the token must not exist while PR code bundles.
+      const phones: PhoneReport[] = [];
+      if (config.phone !== undefined) {
+        const { platforms, ...shared } = config.phone;
+        const several = platforms.length > 1;
+        for (const [index, entry] of platforms.entries()) {
+          // With two, the first gets half of the time left, so a stuck one can't starve the second.
+          const until = several && index === 0 ? now() + Math.floor((deadline - now()) / 2) : deadline;
+          let result: PhoneResult;
+          try {
+            result = await this.#phone({
+              ...common,
+              deadline: until,
+              run: runBy(until),
+              phone: { ...shared, ...entry },
+              several,
+              projectId: project.id,
+              redactSecret: (token) => void secrets.push(token),
+            });
+          } catch (error) {
+            logLine(`preview #${pr} (${entry.platform}): the phone update failed: ${error instanceof Error ? error.message : "unexpected error"}`);
+            result = { kind: "not-published", why: "failed" };
+          }
+          if (aborted()) return { outcome: "cancelled" };
+          phones.push({ platform: entry.platform, result });
+        }
+      }
 
       const { malformed = false, overLimit = false } = request.planScreens ?? {};
-      const comment = previewComment({ sha: headSha, screenshots, phone, areas, plan: { malformed, overLimit } });
+      const comment = previewComment({ sha: headSha, screenshots, phones, areas, plan: { malformed, overLimit } });
       return { outcome: "done", comment, phoneCheck: areas.length > 0 };
     } finally {
       if (worktree !== undefined) await removePreviewWorktree(project.workdir, pr, baseEnv).catch(() => undefined);
@@ -221,10 +251,13 @@ export class LocalPreviewer implements Previewer {
     }
   }
 
-  async #phone(c: Common & { phone: NonNullable<PreviewConfig["phone"]>; projectId: string; redactSecret: (token: string) => void }): Promise<PhoneResult> {
+  /** The phone part for one platform. `several` says the project has two. */
+  async #phone(
+    c: Common & { phone: PhoneShared & PhoneEntry; several: boolean; projectId: string; redactSecret: (token: string) => void },
+  ): Promise<PhoneResult> {
     const { phone } = c;
     const fail = (why: Extract<PhoneResult, { kind: "not-published" }>["why"], line: string): PhoneResult => {
-      c.logLine(`preview #${c.pr}: ${line}`);
+      c.logLine(`preview #${c.pr} (${phone.platform}): ${line}`);
       return { kind: "not-published", why };
     };
     // 1. The fingerprint saved for the dev build on the phone. Without a readable one nothing is compared, so nothing is published.
@@ -248,7 +281,8 @@ export class LocalPreviewer implements Previewer {
     }
     c.redactSecret(token);
     // The PR's bundler runs here and can write anywhere it is given, so it gets a folder `eas` never runs in.
-    const exportDir = join(c.scratch, "export");
+    // A new name each time, so the other platform's bundler couldn't have filled this folder beforehand.
+    const exportDir = await mkdtemp(join(c.scratch, `export-${phone.platform}-`));
     const bundled = await c.run("npx", ["expo", "export", "--platform", phone.platform, "--output-dir", exportDir], c.worktree);
     if (bundled.stopped === "timeout") return fail("time", "ran out of time while bundling");
     if (bundled.code !== 0) return fail("failed", "the bundle for the phone couldn't be made");
@@ -268,7 +302,7 @@ export class LocalPreviewer implements Previewer {
       easJson = undefined;
     }
     // Both files are PR content and `eas` runs next to the token: rebuild each from an allowlist (no plugins, mods or hooks).
-    const staged = stagedConfig(resolved as Record<string, unknown>, easJson);
+    const staged = stagedConfig(resolved as Record<string, unknown>, easJson, c.several ? phone.platform : undefined);
     if (staged.kind === "runtime-policy") return fail("runtime-policy", "the runtime version is a policy, which can't be worked out outside the project");
     // Bundling has ended. The staging folder is made now, outside the scratch folder the PR's bundler could write to: Node
     // and `eas` look for packages (`expo/fingerprint`, the `expo-updates` tool) in every parent folder, so a `node_modules`

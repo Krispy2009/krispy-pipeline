@@ -1,6 +1,6 @@
 # 0012 — A phone-app PR gets a preview before it merges
 
-**Status:** Accepted, 2026-12-19. Amended 2026-12-23 (#98): the approved plan can add screens; see the amendment below. Amends [0008](0008-pluggable-sources-and-runners.md) (a third plug point, `Previewer`; the Expo token is read from the keyring), [0010](0010-launcher-merges.md) (the merge waits for one preview attempt) and [0003](0003-trust-by-identity.md) (the preview comment is fixed words and never a command).
+**Status:** Accepted, 2026-12-19. Amended 2026-12-23 (#98): the approved plan can add screens; see the amendment below. Amended 2026-12-23 (#99): a project can preview on iOS and Android; see the second amendment below. Amends [0008](0008-pluggable-sources-and-runners.md) (a third plug point, `Previewer`; the Expo token is read from the keyring), [0010](0010-launcher-merges.md) (the merge waits for one preview attempt) and [0003](0003-trust-by-identity.md) (the preview comment is fixed words and never a command).
 
 ## Context
 
@@ -39,3 +39,14 @@ The config list alone misses a change to a screen that isn't on it. A plan can n
 - **Trust (0003).** Read only from the latest launcher plan, and only while condition 6 of the merge gate (0010) holds: the ledger shows a `pickup` run posted it, a finished build ran on it, its approval from an allowlisted numeric ID stands and the issue body is unchanged. Otherwise the configured screens are shown alone and the log says so. The ledger keeps no hash of the plan, so an edit to the plan comment after approval is read; it can only change which paths of the PR's own web build are photographed.
 - **Checks and limit.** Each entry is held to the same rules as `preview.web.screens`. A path already on the list is taken once. At most 5 screens are added.
 - **Failures.** A bad entry, a screen past the limit and a screen that can't be taken are left out, and the comment says so in fixed words without copying the entry. A configured screen that can't be taken still fails the whole set. Each extra screen gets at most 60 seconds of `minutes`, and after one times out the rest are skipped.
+
+## Amendment, 2026-12-23 (#99): iOS and Android in one project
+
+- **Config.** `phone` takes either `platform` with `installedFingerprint`, or a `platforms` list of one or both, each with its own fingerprint file. `easBin`, `account` and `project` are shared.
+- **One platform at a time, never in parallel.** Each is fingerprinted, bundled and published on its own, with its own export folder and staging folder, the latter removed before the next starts. The staging folder is made after that platform's bundling has ended, as the Expo token rule above needs; in parallel, one platform's bundler (PR code) would run beside the other's staging folder.
+- **Two `eas update` calls, not one with `--platform all`.** The source of `expo/eas-cli` sends all platforms of a call in one publish request and any error ends the command, so one call would lose both. Each call makes its own update group and link. Both go to the branch `pr-<number>`: an update runs only on a build of the same platform.
+- **One failing doesn't stop the other.** An unexpected error in one platform's part is that platform's "not published" line.
+- **Time.** With two, the first gets at most half of what is left of `minutes`, so a stuck one can't starve the second.
+- **Runtime versions.** With two, a runtime-version policy under one platform stops only that platform; a top-level one stops both.
+- **Comment.** With one platform it reads as before. With two, each has its own line, labelled iPhone or Android, and "screenshots and tests are enough" needs both published.
+- **What was checked.** The `eas update` flags and the `group` field of its JSON match the source of `expo/eas-cli` on its default branch. `@expo/fingerprint`, `expo export` and `expo config` are still from memory, and nothing has run against a real Expo project.

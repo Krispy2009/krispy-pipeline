@@ -1,3 +1,4 @@
+import { normalize } from "node:path";
 import { z } from "zod";
 
 /**
@@ -36,16 +37,56 @@ const webSchema = z.strictObject({
   chromium: absolutePath,
 });
 
-const phoneSchema = z.strictObject({
-  platform: z.enum(["ios", "android"]),
+const platformName = z.enum(["ios", "android"]);
+
+export type PhonePlatform = z.output<typeof platformName>;
+
+const phonePlatformSchema = z.strictObject({
+  platform: platformName,
   /** A fingerprint file saved when the dev build on the phone was made. Outside the repo. */
   installedFingerprint: absolutePath,
-  /** The `eas` executable. An absolute path, so a PR's own copy is never the one run. */
-  easBin: absolutePath,
-  /** The Expo account and project slug, only to build the link to an update on expo.dev. */
-  account: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
-  project: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
 });
+
+/**
+ * One phone type as `platform` + `installedFingerprint`, or one or both as `platforms` (#99). Both forms come out as
+ * `platforms`. One object with a check, not a union, so an error names the key that is wrong.
+ */
+const phoneSchema = z
+  .strictObject({
+    platform: platformName.optional(),
+    installedFingerprint: absolutePath.optional(),
+    platforms: z.array(phonePlatformSchema).min(1).optional(),
+    /** The `eas` executable. An absolute path, so a PR's own copy is never the one run. */
+    easBin: absolutePath,
+    /** The Expo account and project slug, only to build the link to an update on expo.dev. */
+    account: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+    project: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/),
+  })
+  .superRefine((phone, context) => {
+    const problem = (path: (string | number)[], message: string): void => context.addIssue({ code: "custom", path, message });
+    if (phone.platforms === undefined) {
+      if (phone.platform === undefined) problem(["platform"], "set platform and installedFingerprint, or platforms");
+      else if (phone.installedFingerprint === undefined) problem(["installedFingerprint"], "is needed with platform");
+      return;
+    }
+    if (phone.platform !== undefined) problem(["platform"], "can't be set beside platforms");
+    if (phone.installedFingerprint !== undefined) problem(["installedFingerprint"], "can't be set beside platforms");
+    const names = new Set<string>();
+    const files = new Set<string>();
+    for (const [index, entry] of phone.platforms.entries()) {
+      if (names.has(entry.platform)) problem(["platforms", index, "platform"], "is listed twice");
+      if (files.has(normalize(entry.installedFingerprint))) problem(["platforms", index, "installedFingerprint"], "each platform needs its own fingerprint file");
+      names.add(entry.platform);
+      files.add(normalize(entry.installedFingerprint));
+    }
+  })
+  .transform(({ platform, installedFingerprint, platforms, easBin, account, project }) => ({
+    easBin,
+    account,
+    project,
+    // The check above leaves no other case: without `platforms`, both single keys are set.
+    platforms: platforms ?? [{ platform: platform as PhonePlatform, installedFingerprint: installedFingerprint as string }],
+  }));
 
 const areaSchema = z.strictObject({ name: screenName, paths: z.array(pathGlob).min(1) });
 

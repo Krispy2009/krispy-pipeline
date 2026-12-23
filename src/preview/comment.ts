@@ -6,6 +6,7 @@
  */
 
 import { MAX_PLAN_SCREENS } from "./plan-screens.js";
+import type { PhonePlatform } from "./schema.js";
 
 export interface ScreenshotLink {
   name: string;
@@ -22,17 +23,21 @@ export type ScreenshotsResult =
   | { kind: "missing"; why: "export" | "browser" | "upload" | "time" };
 
 export type PhoneResult =
-  /** The project has no `phone` block: screenshots only. */
-  | { kind: "off" }
   | { kind: "published"; branch: string; link: string }
   | { kind: "new-build"; causes: string[] }
   /** The fingerprints couldn't be compared, or publishing failed: nothing was published. */
   | { kind: "not-published"; why: "no-fingerprint" | "no-token" | "runtime-policy" | "failed" | "time" };
 
+export interface PhoneReport {
+  platform: PhonePlatform;
+  result: PhoneResult;
+}
+
 export interface PreviewReport {
   sha: string;
   screenshots: ScreenshotsResult;
-  phone: PhoneResult;
+  /** One per configured phone type (#99), in config order. Empty for a project with no `phone` block: screenshots only. */
+  phones: PhoneReport[];
   /** Names of the configured native areas the PR touches. */
   areas: string[];
   /** What was wrong with the plan's list of extra screens (#98). */
@@ -57,8 +62,25 @@ const WHY_NOT_PUBLISHED: Record<Extract<PhoneResult, { kind: "not-published" }>[
 /** Words that are shown for a name; the config already limited names to letters, digits, space, `-` and `_`. */
 const list = (names: readonly string[]): string => names.join(", ");
 
+const PLATFORM_LABEL: Record<PhonePlatform, string> = { ios: "iPhone", android: "Android" };
+
+/** One phone type's lines. `label` is set only when there are two, so a single one reads as it always did. */
+function phoneLine(phone: PhoneResult, label: string | undefined): string {
+  const named = label === undefined ? "" : `${label} `;
+  const forIt = label === undefined ? "" : ` for ${label}`;
+  switch (phone.kind) {
+    case "published":
+      return `**📲 ${label ?? "Phone"} update.** One update was published to the branch \`${phone.branch}\`. Open it in the ${named}dev app: ${phone.link}`;
+    case "new-build":
+      return `**🔨 A new ${named}build is needed.** The native parts changed (${list(phone.causes)}), so the dev app on the ${label ?? "phone"} can't run this PR as an update. Nothing was published${forIt} and no build was started: you decide whether to make one.`;
+    case "not-published":
+      return `**📲 No ${label ?? "phone"} update.** Nothing was published${forIt}: ${WHY_NOT_PUBLISHED[phone.why]}.`;
+  }
+}
+
 export function previewComment(report: PreviewReport): string {
-  const { screenshots, phone, areas } = report;
+  const { screenshots, phones, areas } = report;
+  const labelOf = (platform: PhonePlatform): string | undefined => (phones.length > 1 ? PLATFORM_LABEL[platform] : undefined);
   const notes: string[] = [];
   if (report.plan?.malformed === true) notes.push("Some of the plan's extra screens weren't in the right form, so they were left out.");
   if (report.plan?.overLimit === true) notes.push(`The plan named more than ${MAX_PLAN_SCREENS} extra screens; only the first ${MAX_PLAN_SCREENS} were used.`);
@@ -73,8 +95,11 @@ export function previewComment(report: PreviewReport): string {
     const missing: string[] = [];
     if (screenshots.kind === "missing") missing.push("there are no screenshots");
     if (notes.length > 0) missing.push("not every screen the plan named is shown");
-    if (phone.kind === "new-build") missing.push("a new build is needed");
-    if (phone.kind === "not-published") missing.push("the phone update couldn't be checked or published");
+    for (const { platform, result } of phones) {
+      const label = labelOf(platform);
+      if (result.kind === "new-build") missing.push(`a new ${label === undefined ? "" : `${label} `}build is needed`);
+      if (result.kind === "not-published") missing.push(`the ${label === undefined ? "" : `${label} `}phone update couldn't be checked or published`);
+    }
     if (missing.length === 0) {
       lines.push("**✅ Screenshots and tests are enough.** This PR touches no area that needs a real phone.");
     } else {
@@ -83,22 +108,7 @@ export function previewComment(report: PreviewReport): string {
   }
   lines.push("");
 
-  switch (phone.kind) {
-    case "off":
-      break;
-    case "published":
-      lines.push(`**📲 Phone update.** One update was published to the branch \`${phone.branch}\`. Open it in the dev app: ${phone.link}`, "");
-      break;
-    case "new-build":
-      lines.push(
-        `**🔨 A new build is needed.** The native parts changed (${list(phone.causes)}), so the dev app on the phone can't run this PR as an update. Nothing was published and no build was started: you decide whether to make one.`,
-        "",
-      );
-      break;
-    case "not-published":
-      lines.push(`**📲 No phone update.** Nothing was published: ${WHY_NOT_PUBLISHED[phone.why]}.`, "");
-      break;
-  }
+  for (const { platform, result } of phones) lines.push(phoneLine(result, labelOf(platform)), "");
 
   lines.push("---", "", `## 🖼️ Web screenshots (\`${report.sha.slice(0, 7)}\`)`, "");
   for (const note of notes) lines.push(note, "");
