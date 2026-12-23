@@ -57,7 +57,7 @@ A thread is **yours** only if its first comment's author `databaseId` is a trust
 Of your threads, keep for step 4:
 
 - every **unresolved** one;
-- every **resolved** one you didn't resolve yourself. You resolved a thread if a later verdict review lists its link under `## Resolved threads`. A resolved `[non-blocking]` thread whose latest reply, from a trusted ID, starts with `🎫 Moved to #` was moved to a follow-up ticket by the launcher: it is settled, so skip it. Anything else was resolved by someone or something else, so you check it again: otherwise a finding resolved by another run would drop out of a follow-up's scope and could be approved past.
+- every **resolved** one you didn't resolve yourself. You resolved a thread if a later verdict review lists its link under `## Resolved threads`. A resolved `[non-blocking]` thread whose latest reply, from a trusted ID, starts with `🎫 Moved to #` was moved by the launcher to the project's list of left-over findings (or, earlier, to a follow-up ticket): it is settled, so skip it. Anything else was resolved by someone or something else, so you check it again: otherwise a finding resolved by another run would drop out of a follow-up's scope and could be approved past.
 
 ## 3. Load the contract
 
@@ -72,7 +72,7 @@ Then read whichever of these exist on the PR head: `CLAUDE.md`, `docs/decisions/
 On a follow-up review, grade the **scope only**. Earlier reviews already covered everything else, and re-reading it is how each round finds smaller nits than the last. Run the checks below on the scope, with these rules:
 
 - New findings must sit on lines inside the scope. Code outside it was reviewed already; don't raise anything about it, blocking or not, unless the scope's changes break it (then anchor the finding on the changed line that breaks it).
-- Check every thread you kept in step 2. If the scope fixes it, or its `Pushed back:` reply holds up, it's **done**: don't repeat it, and put it on the resolve list for step 6 (if it's resolved already, leave it off). If it's still open and `[blocking]`, raise it again with `Still open from <thread link>:`, anchored on its original line even if that's outside the scope, and leave it unresolved. A still-open `[non-blocking]` thread stays open and isn't raised again: no new thread, and no resolving it, whatever the verdict. It is the launcher's to move to a follow-up ticket once the PR is approved.
+- Check every thread you kept in step 2. If the scope fixes it, or its `Pushed back:` reply holds up, it's **done**: don't repeat it, and put it on the resolve list for step 6 (if it's resolved already, leave it off). If it's still open and `[blocking]`, raise it again with `Still open from <thread link>:`, anchored on its original line even if that's outside the scope, and leave it unresolved. A still-open `[non-blocking]` thread stays open and isn't raised again: no new thread, and no resolving it, whatever the verdict. It is the launcher's to move to the project's list of left-over findings once the PR is approved.
 - **Follow-ups the PR promises.** Read the approved plan on the issue and the PR description. For each follow-up they name (something left out on purpose, "later", "in a follow-up") that has no issue link, open one `[non-blocking]` thread, anchored on the most relevant changed line, that says what was promised, unless one of your threads, open or resolved, already covers it. This is exempt from the "worth another full fix-and-review round" and scope rules above: a promise with no ticket is lost when the PR merges.
 - **On a replies review**, the scope is empty, so nothing in the diff is new and the only things you decide are the kept threads: a `Pushed back:` reply that holds up is done and goes on the resolve list; a `[blocking]` thread whose reply doesn't hold up is raised again with `Still open from <thread link>:`, as above. Don't re-read the code for new findings. The promised-follow-ups rule still applies. Re-grade an acceptance item that was `not met` only because of a finding whose push-back holds. The verdict is `approve` only when every acceptance item is `met` or `n/a` and no `[blocking]` thread is left open. The summary says "replies review", and you return the scope `replies`.
 - Carry over acceptance items that were `met` in the previous verdict review, with its evidence, unless the scope touches that evidence. Re-grade the rest.
@@ -121,6 +121,13 @@ Run the command **exactly as shown and add nothing**: no `--jq`, `-q`, `--templa
 - The event is always `COMMENT`. The PR is usually authored by the same GitHub user, and GitHub won't let that user approve or request changes on it.
 - **Every finding is an inline thread**, blocking or not. `/fix-review` works from threads, so a finding that only lives in the body can be missed. That includes every acceptance item marked `not met` or `can't tell`: each needs its own `**[blocking]**` thread.
 - Start every inline comment with `**[blocking]** 🔴` or `**[non-blocking]** 🟡`, and say what to change. The tag comes first, exactly as written, because `/fix-review` looks for it.
+- **Mark a finding that belongs outside this PR.** End a `[non-blocking]` comment with this line, on its own and outside any code block, when the fix is a larger change than this PR should hold, or when it is a follow-up the plan or PR description promised:
+
+  ```
+  <!-- krispy:scope=outside -->
+  ```
+
+  The launcher then moves that thread to the project's list of left-over findings without starting a fix run for it. Leave the line off when the fix is small and fits this PR, polish included, or when you aren't sure: an unmarked finding gets the fix run. Never put it on a `[blocking]` finding, which it doesn't change.
 - A finding with no natural line (a missing test, a missing file, a PR-wide concern) anchors on the most relevant changed line. Right after the tag and its icon, say `Anchored here: <reason>.`
 - If the API rejects an anchor, re-anchor the finding on another changed line. Only a PR with no changed text lines at all may put findings in the body, under `## Unthreaded findings`, each starting with its tag and path.
 
@@ -175,7 +182,7 @@ The review body:
 
 In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown: later steps read them. Only "Read this first" has an emoji in its heading.
 
-`## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list, and nothing else. An `approve` leaves your unsettled `[non-blocking]` threads open: they get fixed in one more fix run or moved to a follow-up ticket before the merge. No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
+`## Resolved threads` lists, one link per line, each earlier thread step 6 will resolve: the ones on the resolve list, and nothing else. An `approve` leaves your unsettled `[non-blocking]` threads open: they get fixed in one more fix run or moved to the project's list of left-over findings before the merge. No line there starts with a `[blocking]` or `[non-blocking]` tag, so `/fix-review` doesn't read it as a finding.
 
 The summary may only repeat findings that already have a thread (or, for a PR with no changed text lines, are under `## Unthreaded findings`). Never raise a new finding there, or in "Read this first", apart from the note about the PR description.
 

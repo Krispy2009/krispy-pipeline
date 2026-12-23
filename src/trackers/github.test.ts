@@ -372,6 +372,47 @@ describe("GitHubTracker.read", () => {
       expect((await tracker.read(REPO, 7)).pr?.openThreads).toEqual([{ id: "PRRT_x" }]);
     });
 
+    it("marks a thread out of scope from its first comment, and keeps none of its text (#176)", async () => {
+      const marker = "<!-- krispy:scope=outside -->";
+      const { tracker } = withThreads([
+        { isResolved: false, id: "PRRT_a", commentId: 501, body: `**[non-blocking]** 🟡 Later.\n\n${marker}` },
+        { isResolved: false, id: "PRRT_b", commentId: 502, body: `**[blocking]** 🔴 Now.\n\n${marker}` },
+        { isResolved: false, id: "PRRT_c", commentId: 503 },
+      ]);
+      const threads = (await tracker.read(REPO, 7)).pr?.openThreads;
+      expect(threads?.map((thread) => thread.outOfScope)).toEqual([true, undefined, undefined]);
+      expect(JSON.stringify(threads)).not.toContain("Later.");
+    });
+
+    it("never reads the marker from a reply, only from the first comment (#176)", async () => {
+      const { github, tracker } = withThreads([]);
+      const comment = (databaseId: number, body: string): object => ({ databaseId, body, pullRequestReview: { databaseId: 6001 } });
+      let asked = "";
+      github.graphql = async <T>(query: string, _v: Record<string, unknown>, schema: z.ZodType<T>) => {
+        asked = query;
+        return schema.parse({
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                nodes: [
+                  {
+                    id: "PRRT_x",
+                    isResolved: false,
+                    comments: {
+                      nodes: [comment(501, "**[non-blocking]** 🟡 Now."), comment(502, "**[non-blocking]**\n<!-- krispy:scope=outside -->")],
+                    },
+                  },
+                ],
+                pageInfo: { hasNextPage: false, endCursor: null },
+              },
+            },
+          },
+        });
+      };
+      expect((await tracker.read(REPO, 7)).pr?.openThreads?.[0]).not.toHaveProperty("outOfScope");
+      expect(asked).toContain("comments(first:1)");
+    });
+
     it("has no thread list when the threads couldn't be read, never an empty one (#85)", async () => {
       const { github, tracker } = withThreads([]);
       github.graphql = async () => {
@@ -421,6 +462,48 @@ describe("GitHubTracker.read", () => {
       github.failOnce.push("resolve-silent");
       await expect(tracker.resolveThread(REPO, "PRRT_b")).rejects.toThrow("didn't say the thread is resolved");
       expect(github.repo(REPO).threads[30]?.[1]?.isResolved).toBe(false);
+    });
+  });
+
+  describe("the rolling list of findings (#176)", () => {
+    const LIST = "<!-- krispy:findings -->";
+    const issue = (number: number, body: string, authorId = 1001, state = "open"): unknown => ({
+      ...(ghIssue(number, body, authorId) as object),
+      labels: [],
+      state,
+    });
+
+    it("is the lowest open issue by the token's own user ID whose last line is the marker", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).issues.push(
+        issue(11, `page\n${LIST}`, 2002), // someone else wrote the marker
+        issue(12, `${LIST}\nand more text`),
+        issue(13, `page\n${LIST}`, 1001, "closed"),
+        issue(14, `page\n${LIST}\n`),
+        issue(15, `page\n${LIST}`),
+      );
+      expect(await tracker.findFindingsList(REPO)).toBe(14);
+    });
+
+    it("isn't found once it is closed", async () => {
+      const { github, tracker } = setup();
+      github.repo(REPO).issues.push(issue(13, `page\n${LIST}`, 1001, "closed"));
+      expect(await tracker.findFindingsList(REPO)).toBeUndefined();
+    });
+
+    it("finds a PR's comment by the token's own user ID and the marker line", async () => {
+      const { github, tracker } = setup();
+      const marker = "<!-- krispy:moved pr=30 -->";
+      const spoof = ghComment(1, REPO, 14, 2002, marker, "2026-12-01T00:00:00Z");
+      (spoof.user as { login: string }).login = "user1001";
+      github.repo(REPO).comments.push(
+        spoof,
+        ghComment(2, REPO, 14, 1001, `see ${marker} inline`, "2026-12-01T00:00:00Z"),
+        ghComment(3, REPO, 14, 1001, "<!-- krispy:moved pr=31 -->", "2026-12-01T00:00:00Z"),
+        ghComment(4, REPO, 14, 1001, `links\n${marker}`, "2026-12-01T00:00:00Z"),
+      );
+      expect(await tracker.findMovedComment(REPO, 14, 30)).toBe(4);
+      expect(await tracker.findMovedComment(REPO, 14, 99)).toBeUndefined();
     });
   });
 

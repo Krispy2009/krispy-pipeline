@@ -47,6 +47,7 @@ const followUpSchema = z.strictObject({
   pr: id,
   threads: z.array(z.string().regex(/^PRRT_[A-Za-z0-9_-]{1,100}$/)).min(1).max(200),
   issue: id.optional(),
+  list: z.literal(true).optional(),
 });
 
 const handbackFields = { pr: id.optional(), headSha: sha.optional(), baseSha: sha.optional() };

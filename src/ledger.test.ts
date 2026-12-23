@@ -194,7 +194,17 @@ describe("ledger", () => {
       expect(await createLedger(file).load()).toEqual([pending, opened]);
     });
 
+    it("loads records from before the rolling list beside ones that have `list` (#176)", async () => {
+      const ledger = createLedger(file);
+      const old = followup({ pr: 30, threads: ["PRRT_a"], issue: 900 });
+      const listed = followup({ pr: 31, threads: ["PRRT_b"], issue: 901, list: true });
+      await ledger.append(old);
+      await ledger.append(listed);
+      expect(await createLedger(file).load()).toEqual([old, listed]);
+    });
+
     it.each([
+      ["a `list` that isn't true", { pr: 30, threads: ["PRRT_a"], list: false }],
       ["a thread ID that isn't a node ID", { pr: 30, threads: ["not an id"] }],
       ["no threads", { pr: 30, threads: [] }],
       ["a PR that isn't a number", { pr: "30", threads: ["PRRT_a"] }],

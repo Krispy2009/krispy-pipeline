@@ -99,6 +99,21 @@ export function parseMarkers(body: string): Marker[] {
   return markers;
 }
 
+/** The line the reviewer adds to a `[non-blocking]` finding that belongs outside the PR (#176). */
+export const OUT_OF_SCOPE_MARKER = "<!-- krispy:scope=outside -->";
+
+/**
+ * True when a finding's text is a `[non-blocking]` one that says it belongs outside the PR (#176). Anything else, a
+ * `[blocking]` finding included, is in scope, so it still gets the extra fix. It is not a `Marker`: a run's and a
+ * verdict's readers take the last marker of a text, and this one must never stand in for theirs.
+ *
+ * It says nothing about who wrote the text: `decide()` counts it only on a thread it ties to a trusted verdict review.
+ */
+export function isOutOfScope(body: string): boolean {
+  if (!body.trimStart().startsWith("**[non-blocking]**")) return false;
+  return fencedLines(body).some(({ text, fenced }) => !fenced && text.trim() === OUT_OF_SCOPE_MARKER);
+}
+
 /** The last marker of `kind` in `body`, if any. */
 export function lastMarker<K extends MarkerKind>(body: string, kind: K): Extract<Marker, { kind: K }> | undefined {
   const found = parseMarkers(body).filter((m): m is Extract<Marker, { kind: K }> => m.kind === kind);

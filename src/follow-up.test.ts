@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { followUpBody, followUpMarker, followUpTitle, threadReply } from "./follow-up.js";
-import { checkTicket, parseTicket } from "./ticket.js";
+import {
+  FINDINGS_MARKER,
+  findingsListBody,
+  followUpMarker,
+  isFindingsList,
+  movedComment,
+  movedMarker,
+  threadReply,
+} from "./follow-up.js";
 
 const REPO = "acme/widgets";
 const threads = [
@@ -8,35 +15,33 @@ const threads = [
   { id: "PRRT_b", commentId: 502, url: `https://github.com/${REPO}/pull/30#discussion_r502` },
 ];
 
-describe("the follow-up ticket (#85)", () => {
-  it("passes the ticket check, with one Acceptance item per thread and no blockers", async () => {
-    const ticket = parseTicket(followUpBody(REPO, 30, threads));
-    expect(ticket.acceptance).toHaveLength(2);
-    expect(ticket.acceptance.map((item) => item.checked)).toEqual([false, false]);
-    expect(ticket.blockers).toEqual([]);
-    expect(await checkTicket(ticket, async () => true)).toEqual({ ok: true });
-  });
-
-  it("opens with the plain-words section, and links the PR and every thread", () => {
-    const body = followUpBody(REPO, 30, threads);
+describe("the rolling list of findings (#176)", () => {
+  it("opens with the plain-words section, ends with its marker, and carries no trigger label text", () => {
+    const body = findingsListBody();
     expect(body.startsWith("## 👀 Read this first")).toBe(true);
-    expect(body).toContain(`https://github.com/${REPO}/pull/30`);
-    for (const thread of threads) expect(body).toContain(thread.url);
-  });
-
-  it("ends with the marker the search looks for, and carries no trigger label text", () => {
-    const body = followUpBody(REPO, 30, threads);
-    expect(body.trimEnd().split("\n").at(-1)).toBe(followUpMarker(30));
-    expect(followUpMarker(30)).toBe("<!-- krispy:followup pr=30 -->");
+    expect(body.trimEnd().split("\n").at(-1)).toBe(FINDINGS_MARKER);
     expect(body).not.toContain("agent:build");
   });
 
-  it("says one finding in the singular", () => {
-    expect(followUpBody(REPO, 30, [threads[0]!])).toContain("one finding");
+  it("is told apart by the marker as its last line, not by a mention of it", () => {
+    expect(isFindingsList(findingsListBody())).toBe(true);
+    expect(isFindingsList(`page\r\n${FINDINGS_MARKER}\r\n\r\n`)).toBe(true);
+    expect(isFindingsList(`${FINDINGS_MARKER}\n\n## Acceptance`)).toBe(false);
+    expect(isFindingsList(`see ${FINDINGS_MARKER}`)).toBe(false);
+    expect(isFindingsList(undefined)).toBe(false);
   });
 
-  it("names the PR in the title, and the ticket in the reply", () => {
-    expect(followUpTitle(30)).toContain("#30");
+  it("links the PR and every thread in a PR's comment, in fixed words, and ends with the PR's marker", () => {
+    const body = movedComment(REPO, 30, threads);
+    expect(body).toContain(`https://github.com/${REPO}/pull/30`);
+    for (const thread of threads) expect(body).toContain(`- ${thread.url}`);
+    expect(body).toContain("2 findings");
+    expect(body.split("\n").at(-1)).toBe(movedMarker(30));
+    expect(movedComment(REPO, 30, [threads[0]!])).toContain("one finding");
+  });
+
+  it("keeps the old per-PR marker, and names the issue in the reply", () => {
+    expect(followUpMarker(30)).toBe("<!-- krispy:followup pr=30 -->");
     expect(threadReply(901)).toMatch(/^🎫 Moved to #901\./);
   });
 });

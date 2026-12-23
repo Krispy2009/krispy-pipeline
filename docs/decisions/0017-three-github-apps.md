@@ -30,7 +30,7 @@ Facts from GitHub's documentation that shape the answer (read 2026-12-22):
 |---|---|---|
 | **Builder** | `pickup`, `build`, `fix` and `sync` runs | plans, questions, commits, PRs, replies to review threads |
 | **Reviewer** | `review` runs | reviews and their verdicts; resolves its own threads |
-| **Launcher** | the launcher process itself, never a run | hand-backs, replies, reminders, follow-up tickets, the preview comment and its screenshots, "ready for review", the merge |
+| **Launcher** | the launcher process itself, never a run | hand-backs, replies, reminders, the list of left-over findings and its comments, the preview comment and its screenshots, "ready for review", the merge |
 
 The person keeps their own login for what only a person does: the trigger label, `/approve` or 👍, `/changes`, `/answer`, `/retry`, `/stop`. In `app` mode the launcher never uses the person's `gh` login for that project, including for reading.
 
@@ -58,8 +58,8 @@ Repository permissions only. No organization or account permissions, no webhook 
 |---|---|---|---|---|
 | Metadata | read | read | read | required by GitHub |
 | Contents | **write** | read | **write** | builder: push the ticket's branch. Launcher: the merge, and the `krispy-previews` branch (0012) |
-| Pull requests | write | write | write | builder: open the PR, reply to threads. Reviewer: post a review, resolve its threads. Launcher: mark ready, reply to and resolve threads for a follow-up ticket |
-| Issues | write | read | write | builder: the plan and questions. Launcher: hand-backs, replies, follow-up tickets |
+| Pull requests | write | write | write | builder: open the PR, reply to threads. Reviewer: post a review, resolve its threads. Launcher: mark ready, reply to and resolve threads moved to the findings list |
+| Issues | write | read | write | builder: the plan and questions. Launcher: hand-backs, replies, the findings list |
 | Checks | read | read | read | the state of a head |
 | Commit statuses | read | read | read | the same |
 | Actions | read | read | none | the log of a failed check (0013), and the reviewer's failing-check findings (0015) |
