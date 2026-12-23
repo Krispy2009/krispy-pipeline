@@ -1,7 +1,8 @@
 /**
  * A minimal reading of Claude Code's `Bash(prefix:*)` and `Bash(a *b* c)` rules. It isn't Claude Code's matcher (it
- * doesn't split joined commands, for one), so it decides nothing about what a run may do: the launcher uses it only to
- * say in its log which deny rule a refused command matches (#145), and tests use it to pin what we mean by a rule.
+ * doesn't split joined commands, for one), so it decides nothing about what a run may do: the launcher uses it to say in
+ * its log which deny rule a refused command matches (#145), `pnpm check-project` to report a command no rule covers
+ * (#117), and tests to pin what we mean by a rule.
  */
 
 /** The first `Bash(...)` rule in `rules` that matches `command`, if any. Rules of other tools never match a command. */

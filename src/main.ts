@@ -6,7 +6,7 @@ import { configDir, loadProjects, type Project } from "./config.js";
 import type { EventSource } from "./events.js";
 import { createGitHubClient } from "./github/client.js";
 import { createImageHost } from "./github/image-host.js";
-import { GhCliTokenProvider } from "./github/token.js";
+import { GhCliTokenProvider, scrubbedEnv, type TokenProvider } from "./github/token.js";
 import { createLauncher, type Launcher } from "./launcher.js";
 import { checkLauncherConfig, launcherConfigPath, loadLauncherConfig, type LauncherConfig } from "./launcher-config.js";
 import { createLedger, ledgerPath, type Ledger } from "./ledger.js";
@@ -16,7 +16,7 @@ import { KeyringExpoTokenProvider } from "./preview/expo-token.js";
 import { LocalPreviewer } from "./preview/local.js";
 import type { Previewer } from "./preview/previewer.js";
 import type { Runner } from "./runner.js";
-import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, LocalRunner, SYNC_MERGE_RULE } from "./runners/local.js";
+import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, LocalRunner, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
 import { CommandNotifier } from "./runners/notify.js";
 import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
@@ -112,6 +112,20 @@ export function buildConcrete(context: BuildContext): Parts {
     ...(previewer === undefined ? {} : { previewer }),
     ...(notifier === undefined ? {} : { notifier }),
   };
+}
+
+/**
+ * The concrete parts `pnpm check-project` (#117) tries a project's settings against, so only this file names them: the
+ * token the launcher reads, the environment its commands get and the local runner's checks on `allowedTools`.
+ */
+export function checkParts(env: NodeJS.ProcessEnv): {
+  tokens: TokenProvider;
+  scrubbedEnv: typeof scrubbedEnv;
+  validateAllowedTools: (tools: readonly string[]) => void;
+  allowsSyncMerge: (tools: readonly string[]) => boolean;
+  syncMergeRule: string;
+} {
+  return { tokens: new GhCliTokenProvider(undefined, env), scrubbedEnv, validateAllowedTools, allowsSyncMerge, syncMergeRule: SYNC_MERGE_RULE };
 }
 
 /**

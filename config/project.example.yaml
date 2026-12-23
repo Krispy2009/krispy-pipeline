@@ -47,6 +47,8 @@ allowedTools:
   # hand, and the launcher says at startup which project is missing it.
   - Bash(git merge --no-edit origin/*)
   - Bash(git add:*)
+  # Removes a file a change no longer needs. `pnpm check-project` expects it (#117).
+  - Bash(git rm:*)
   - Bash(git commit:*)
   - Bash(git push origin:*)
   - Bash(git push -u origin:*)
@@ -70,8 +72,8 @@ setup:
   - docker compose -p widgets-slot${SLOT} up -d db
   - pnpm install --frozen-lockfile
   - pnpm drizzle-kit migrate
-# The commands a build must be able to run. Nothing reads this yet, so setting it changes nothing: the doctor command
-# (#117) will run each one and check that `allowedTools` allows it.
+# The commands a build must be able to run. `pnpm check-project <id>` runs each one in a fresh copy of the repo and checks
+# that `allowedTools` allows it (README, "Check a project"). The launcher itself doesn't read the list.
 checks: [pnpm typecheck, pnpm lint, pnpm test]
 mergeMethod: merge         # merge | squash | rebase: how the launcher merges an approved, green PR (ADR 0010).
                            # The repo must allow it (Settings → General → Pull Requests), or GitHub refuses the merge.

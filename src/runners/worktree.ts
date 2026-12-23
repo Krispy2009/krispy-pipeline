@@ -336,6 +336,44 @@ export async function removePreviewWorktree(workdir: string, pr: number, env: No
   await git(workdir, ["worktree", "prune"], env).catch(() => undefined);
 }
 
+// ---- `pnpm check-project`'s worktree (#117) ----
+
+/** The path of the worktree a project check runs in. Its own name, so it never touches a ticket's or a preview's. */
+export function checkWorktreePath(workdir: string): string {
+  return join(resolve(workdir), WORKTREE_DIR, "check-project");
+}
+
+/**
+ * A fresh, detached worktree at the tip of the default branch on origin. No branch is made or moved. Unlike the other
+ * worktrees it doesn't add `.krispy/` to the clone's exclude file: a check reports that line as missing, so it mustn't
+ * repair it first.
+ */
+export async function createCheckWorktree(workdir: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const path = checkWorktreePath(workdir);
+  await removeCheckWorktree(workdir, env);
+  await git(workdir, ["fetch", "--quiet", "origin"], env);
+  const base = await defaultBranch(workdir, env);
+  await mkdir(join(resolve(workdir), WORKTREE_DIR), { recursive: true });
+  await git(workdir, ["worktree", "add", "--quiet", "--detach", path, `refs/remotes/origin/${base}`], env);
+  return path;
+}
+
+/** Removes the check's worktree. Quiet when there is none. */
+export async function removeCheckWorktree(workdir: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const path = checkWorktreePath(workdir);
+  await git(workdir, ["worktree", "remove", "--force", path], env).catch(() => undefined);
+  await rm(path, { recursive: true, force: true });
+  await git(workdir, ["worktree", "prune"], env).catch(() => undefined);
+}
+
+/** True when git ignores what is under `.krispy/` in the clone. A path inside it is asked about, so the folder needn't exist. */
+export async function ignoresKrispyDir(workdir: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  return git(workdir, ["check-ignore", "--quiet", ".krispy/probe"], env).then(
+    () => true,
+    () => false,
+  );
+}
+
 /** The repo paths a PR head changes against the default branch (everything since the merge base), as git reports them. */
 export async function changedFiles(workdir: string, sha: string, env: NodeJS.ProcessEnv): Promise<string[]> {
   let base: string;

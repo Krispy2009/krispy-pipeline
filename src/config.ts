@@ -82,8 +82,8 @@ const projectShape = {
   allowedTools: z.array(z.string()).default([]),
   setup: z.array(z.string()).default([]),
   /**
-   * The commands a build must be able to run. Accepted, but nothing reads it yet: the doctor command (#117) will run
-   * each one and check that `allowedTools` allows it.
+   * The commands a build must be able to run. `pnpm check-project` (#117) runs each one and checks that `allowedTools`
+   * allows it. The launcher itself doesn't read it.
    */
   checks: z.array(z.string()).default([]),
   /**

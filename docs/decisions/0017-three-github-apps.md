@@ -114,7 +114,7 @@ The effect: only the launcher bot (and, if listed, the person) can move the defa
 4. **The launcher acts as the launcher bot** for a project in `app` mode: polling, the tracker's writes, the merge, the preview.
 5. **`LocalRunner` accepts `app` mode.** A token per run for the step's role, in the run's environment, with the bot as git author.
 6. **`decide()` uses the author** for plans and for "the reviewer's own thread", in `app` mode only.
-7. **Setup guide and checks.** README sections for the Apps, the keyring entries, both rulesets and the move; `pnpm doctor` (#117) checks each.
+7. **Setup guide and checks.** README sections for the Apps, the keyring entries, both rulesets and the move; `pnpm check-project` (#117) checks each.
 
 ## Consequences
 
