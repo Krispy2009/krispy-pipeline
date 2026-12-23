@@ -1247,6 +1247,19 @@ describe("LocalRunner", () => {
       "git push origin -d x",
       "env",
       "printenv GH_TOKEN",
+      // `git grep -O` runs a program (#173), in every spelling.
+      "git grep -O foo",
+      "git grep -Oless foo",
+      "git grep -nO foo",
+      "git grep -inOless foo",
+      "git grep -n -O foo",
+      "git grep --open-files-in-pager foo",
+      "git grep --open-files-in-pager=less foo",
+      "git grep --open foo",
+      "git grep --open=less foo",
+      "git grep --op foo",
+      // The known cost, pinned: a rule can't tell a capital `O` in the search text from the flag.
+      "git grep -n TODO HEAD",
     ])("denies %s", (command) => {
       expect(denies(command), command).toBe(true);
     });
@@ -1259,6 +1272,11 @@ describe("LocalRunner", () => {
       "gh pr comment 32 --body-file c.md",
       "git push -u origin HEAD",
       "git push origin krispy/13-local-runner",
+      "git grep -n allowedTools aa833a8",
+      "git grep -n --only-matching foo HEAD",
+      "git grep TODO HEAD",
+      "git ls-tree -r --name-only HEAD",
+      "gh issue list --state open",
     ])("lets the commands' own steps through: %s", (command) => {
       expect(denies(command), command).toBe(false);
     });

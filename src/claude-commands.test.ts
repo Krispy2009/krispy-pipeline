@@ -85,6 +85,21 @@ const exampleTools = ((): string[] => {
 
 const files = Object.entries(RUN_OF).map(([file, run]) => ({ file, run, commands: commandsIn(readFileSync(join(root, "claude", file), "utf8")) }));
 
+it("allows the read-only lookups (#173)", () => {
+  expect(() => validateAllowedTools(exampleTools)).not.toThrow();
+  for (const [rule, command] of [
+    ["Bash(git ls-tree:*)", "git ls-tree -r --name-only HEAD"],
+    ["Bash(gh issue list:*)", "gh issue list --state open"],
+    ["Bash(git grep:*)", "git grep -n allowedTools HEAD"],
+  ] as const) {
+    expect(exampleTools).toContain(rule);
+    expect(bashRuleMatches(exampleTools, command), command).toBe(true);
+    for (const run of ["pickup", "build", "review", "fix", "sync"] as const) {
+      expect(bashRuleMatches(deniedToolsFor(run), command), `${run}: ${command}`).toBe(false);
+    }
+  }
+});
+
 describe("the commands in claude/", () => {
   it("lists a run for every agent and command file, so a new file can't skip the check", () => {
     for (const dir of ["agents", "commands"]) {
