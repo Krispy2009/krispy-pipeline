@@ -174,9 +174,10 @@ describe.each([
 });
 
 describe("auto-approval and the latest plan step", () => {
-  it("waits when a later plan step didn't write the plan", () => {
-    const history = [...planned, run("pickup", { outcome: "failed" })];
+  it.each(["failed", "question"] as const)("waits when a later plan step ended %s", (outcome) => {
+    const history = [...planned, run("pickup", { outcome })];
     expect(decide(finishedPlan, ticket(), history, config).action).toBe("ignore");
+    expect(decide(sweep, ticket(), history, config).action).not.toBe("build");
   });
 });
 
