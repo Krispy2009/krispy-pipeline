@@ -4,6 +4,7 @@ import { extname, join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { MODEL_PATTERN } from "./models.js";
+import { pathGlob } from "./path-glob.js";
 import { previewSchema } from "./preview/schema.js";
 
 const DEFAULT_CONFIG_DIR = "~/.config/krispy-pipeline/projects";
@@ -46,6 +47,16 @@ const modelsSchema = z.strictObject({
   sync: modelSchema.optional(),
 });
 
+/**
+ * Opt-in auto-approval (#177, ADR 0020): a ticket carrying `label`, added by an allowlisted ID, has a low-risk plan
+ * approved in advance. An auto-approved PR that changes a file matching `holdPaths` waits for a person, so the list may
+ * not be empty.
+ */
+const autoApproveSchema = z.strictObject({
+  label: z.string().min(1),
+  holdPaths: z.array(pathGlob).min(1),
+});
+
 /** Settings that were accepted and read by nothing (#121). Named, so an old config file says why it no longer loads. */
 const REMOVED_KEYS: ReadonlySet<string> = new Set(["planApproval", "decisions"]);
 
@@ -76,6 +87,8 @@ const projectShape = {
   digest: z.boolean().optional(),
   /** The label that starts work on a ticket. */
   triggerLabel: z.string().min(1).default("agent:build"),
+  /** Opt-in auto-approval (#177). Absent means a person approves every plan. */
+  autoApprove: autoApproveSchema.optional(),
   workdir: z.string().min(1).transform(expandHome),
   /**
    * Tools a headless run may use, as Claude Code `--allowedTools` rules. Must not be empty and must not hold a wildcard
@@ -105,6 +118,9 @@ export const projectSchema = z.strictObject(projectShape, {
 }).refine((project) => project.auth !== "app" || project.reviewerBotUserId !== undefined, {
   path: ["reviewerBotUserId"],
   message: "is required when auth is app",
+}).refine((project) => project.autoApprove === undefined || project.autoApprove.label.toLowerCase() !== project.triggerLabel.toLowerCase(), {
+  path: ["autoApprove", "label"],
+  message: "must differ from triggerLabel, or every ticket would be auto-approved",
 });
 
 export type Project = z.output<typeof projectSchema>;

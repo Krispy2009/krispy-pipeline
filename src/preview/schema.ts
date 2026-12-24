@@ -1,5 +1,6 @@
 import { normalize } from "node:path";
 import { z } from "zod";
+import { pathGlob } from "../path-glob.js";
 
 /**
  * The optional `preview` block of a project config (#96). A project without it behaves exactly as before. Everything in it
@@ -14,13 +15,6 @@ const screenPath = z
 
 /** A screen's name: it becomes a file name and a word in a comment, so only plain characters. */
 const screenName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/, "letters, digits, space, - and _ only");
-
-/** A glob over repo paths. No absolute path, no `..`, no backslash. `*`, `**` and `?` are the only wildcards. */
-const pathGlob = z
-  .string()
-  .min(1)
-  .regex(/^[A-Za-z0-9._@~/*?-]+$/, "unsupported character in glob")
-  .refine((glob) => !glob.startsWith("/") && !glob.split("/").includes(".."), "must be relative and stay inside the repo");
 
 const absolutePath = z.string().min(1).refine((path) => path.startsWith("/") && !path.split("/").includes(".."), "must be an absolute path");
 

@@ -104,6 +104,22 @@ export class FakeTracker implements Tracker {
     if (found instanceof Error) throw found;
     return found;
   }
+  /** What `bodyEditedAt` answers per issue (#177). No entry is "never edited"; an Error is thrown. */
+  readonly editedAts = new Map<number, string | null | Error>();
+  async bodyEditedAt(_repo: string, issue: number): Promise<string | null> {
+    this.trace.push("bodyEditedAt");
+    const found = this.editedAts.get(issue) ?? null;
+    if (found instanceof Error) throw found;
+    return found;
+  }
+  /** What `changedFiles` answers per PR (#177). No entry is a PR that changes one ordinary file. */
+  readonly files = new Map<number, string[] | undefined | Error>();
+  async changedFiles(_repo: string, pr: number): Promise<string[] | undefined> {
+    this.trace.push("changedFiles");
+    const found = this.files.has(pr) ? this.files.get(pr) : ["src/app.ts"];
+    if (found instanceof Error) throw found;
+    return found === undefined ? undefined : [...found];
+  }
   /** Whether each issue is open, as `issueOpen` answers (#107). No entry throws, like a read that failed; an Error is thrown. */
   readonly issuesOpen = new Map<number, boolean | Error>();
   /** The issues `issueOpen` was asked about, in order. */

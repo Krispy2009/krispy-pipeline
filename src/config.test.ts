@@ -178,6 +178,34 @@ describe("digest (#175)", () => {
   });
 });
 
+describe("autoApprove (#177)", () => {
+  const autoApprove = { label: "agent:auto", holdPaths: ["db/migrations/**", ".github/workflows/**"] };
+
+  it("is off unless a project sets it", () => {
+    expect(projectSchema.parse(base)).not.toHaveProperty("autoApprove");
+    expect(projectSchema.parse({ ...base, autoApprove }).autoApprove).toEqual(autoApprove);
+  });
+
+  const bad: [string, unknown][] = [
+    ["no holdPaths", { label: "agent:auto" }],
+    ["an empty holdPaths", { label: "agent:auto", holdPaths: [] }],
+    ["a bad glob", { label: "agent:auto", holdPaths: ["/etc/**"] }],
+    ["no label", { holdPaths: ["db/**"] }],
+    ["an empty label", { label: "", holdPaths: ["db/**"] }],
+    ["an unknown key", { ...autoApprove, paths: [] }],
+    ["the trigger label", { ...autoApprove, label: "agent:build" }],
+    ["the trigger label in another case", { ...autoApprove, label: "Agent:Build" }],
+  ];
+  it.each(bad)("refuses %s", (_name, value) => {
+    expect(projectSchema.safeParse({ ...base, autoApprove: value }).success).toBe(false);
+  });
+
+  it("names the setting when a project with no holdPaths is loaded", () => {
+    write("widgets.yaml", `${widgets}autoApprove:\n  label: agent:auto\n`);
+    expect(thrown(() => loadProjects(dir))).toContain("autoApprove.holdPaths");
+  });
+});
+
 describe("models (#119)", () => {
   it("is absent without the block, so each step takes its default", () => {
     expect(projectSchema.parse(base)).not.toHaveProperty("models");

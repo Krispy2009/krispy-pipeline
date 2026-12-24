@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
-import { isOutOfScope, OUT_OF_SCOPE_MARKER } from "./markers.js";
+import { AUTO_FIT_MARKER, isOutOfScope, OUT_OF_SCOPE_MARKER, planFit } from "./markers.js";
 import { MAX_PLAN_SCREENS, planScreens } from "./preview/plan-screens.js";
 import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
@@ -1172,6 +1172,32 @@ describe("the commands in claude/", () => {
     });
   });
 
+  describe("the fit line a label-approved build needs (#177)", () => {
+    const pickup = readFileSync(join(root, "claude/commands/pickup.md"), "utf8");
+
+    it("is defined as the two lines the launcher knows, just above the plan marker", () => {
+      expect(pickup).toContain(`\`\`\`\n${AUTO_FIT_MARKER}\n<!-- krispy:auto=unfit -->\n\`\`\``);
+      expect(pickup).toMatch(/on the comment only, on its own line just above the final plan marker/);
+      expect(planFit(`A plan.\n\n${AUTO_FIT_MARKER}\n<!-- krispy:plan id=p12-202601011200 -->\n`)).toBe(true);
+    });
+
+    it.each([
+      ["a question or a choice", /no question and no choice left for me/],
+      ["a warning", /no warning callout/],
+      ["an item for a person", /no acceptance item is kept for a person at review/],
+      ["a contradicted decision", /contradicts no recorded decision/],
+      ["an ignored instruction", /no instruction you ignored/],
+      ["an unchecked command", /checked against `\.krispy\/allowed-tools\.txt` and is allowed/],
+    ])("rules out fit for %s", (_name, rule) => {
+      expect(pickup).toMatch(rule);
+    });
+
+    it("says to write unfit when in doubt, and neither line on a blocking question", () => {
+      expect(pickup).toMatch(/When in doubt, write `unfit`/);
+      expect(pickup).toMatch(/A blocking question carries neither line/);
+    });
+  });
+
   it("keeps every marker the commands and the reviewer use, and adds none", () => {
     const markers = new Set<string>();
     for (const { file } of files) {
@@ -1181,6 +1207,8 @@ describe("the commands in claude/", () => {
     expect([...markers].sort()).toEqual([
       "<!-- krispy:answers review=<review id> -->",
       "<!-- krispy:approve plan=<id> -->",
+      "<!-- krispy:auto=fit -->",
+      "<!-- krispy:auto=unfit -->",
       "<!-- krispy:plan id=<id> -->",
       "<!-- krispy:result=blocked -->",
       "<!-- krispy:result=pr pr=<number> -->",

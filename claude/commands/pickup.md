@@ -173,6 +173,24 @@ Only if needed, in a `> [!IMPORTANT]` callout. If a question blocks the plan, as
 - No screens behind a login: the screenshot would show the login page.
 - At most 5 screens. Any after the fifth are not taken.
 
+**The fit line.** A project may let a label approve a plan before anyone reads it. So every plan that isn't a blocking question carries one of these two lines, on the comment only, on its own line just above the final plan marker:
+
+```
+<!-- krispy:auto=fit -->
+<!-- krispy:auto=unfit -->
+```
+
+Write `fit` only if all of these are true:
+
+- the plan has no question and no choice left for me, so **What I need from you** is "Only your approval";
+- it has no warning callout;
+- no acceptance item is kept for a person at review;
+- the ticket contradicts no recorded decision;
+- there is no instruction you ignored;
+- every command the build needs was checked against `.krispy/allowed-tools.txt` and is allowed.
+
+When in doubt, write `unfit`: it only means the plan waits for me, as it would have without the label. Write the line whether or not you know the project has the setting. A blocking question carries neither line.
+
 If you are asking a blocking question instead of planning, make the final line `<!-- krispy:result=question -->`. Under **What I need from you**, tell me to comment `/answer` followed by my choice (on this issue).
 
 The callouts are GitHub's coloured boxes: every line in one starts with `> `, with a blank line after it. Keep the final marker line exactly as shown: on its own line, outside any callout, with no emoji. Use the heading emojis above. Below the first section, don't add more in the text.
@@ -185,4 +203,4 @@ Write the plan with `Write` to `.krispy/plan-<issue>.md` in the working director
 
 In chat, give me the plan ID, the comment link and any questions. Then stop. Building only starts when I run `/build <issue>`.
 
-End that chat message with the same final marker line as the comment (`<!-- krispy:plan id=<id> -->`, or `<!-- krispy:result=question -->` if you asked a blocking question), on a line of its own. A run with no person at the keyboard reads how it ended from that line.
+End that chat message with the same final marker line as the comment (`<!-- krispy:plan id=<id> -->`, or `<!-- krispy:result=question -->` if you asked a blocking question), on a line of its own, without the fit line. A run with no person at the keyboard reads how it ended from that line.

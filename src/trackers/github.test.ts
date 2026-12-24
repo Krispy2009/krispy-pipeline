@@ -39,6 +39,65 @@ describe("GitHubTracker.issueOpen (#107)", () => {
   });
 });
 
+describe("GitHubTracker.bodyEditedAt (#177)", () => {
+  it("gives the last edit's time, and null for a body never edited", async () => {
+    const { github, tracker } = setup();
+    expect(await tracker.bodyEditedAt(REPO, 7)).toBeNull();
+    github.repo(REPO).editedAts = { 7: AT };
+    expect(await tracker.bodyEditedAt(REPO, 7)).toBe(AT);
+  });
+
+  it.each([
+    ["no such issue", { repository: { issue: null } }],
+    ["no field", { repository: { issue: {} } }],
+    ["a value that isn't a time", { repository: { issue: { lastEditedAt: "soon" } } }],
+  ])("throws on %s, so an unknown edit time is never 'not edited'", async (_name, answer) => {
+    const { github, tracker } = setup();
+    github.graphql = async <T>(_q: string, _v: Record<string, unknown>, schema: z.ZodType<T>) => schema.parse(answer);
+    await expect(tracker.bodyEditedAt(REPO, 7)).rejects.toThrow();
+  });
+});
+
+describe("GitHubTracker.changedFiles (#177)", () => {
+  const files = (count: number) => Array.from({ length: count }, (_, i) => ({ filename: `src/${i}.ts` }));
+  function withPull(list: unknown[], changed = list.length): ReturnType<typeof setup> {
+    const made = setup();
+    const repo = made.github.repo(REPO);
+    repo.pulls.push({ ...(ghPull(12, REPO, "krispy/7-x", SHA_A) as object), changed_files: changed });
+    repo.pullFiles = { 12: list };
+    return made;
+  }
+
+  it("lists every page, and a rename under both names", async () => {
+    const { tracker } = withPull([...files(100), { filename: "lib/a.ts", previous_filename: "db/a.ts" }]);
+    const found = await tracker.changedFiles(REPO, 12, SHA_A);
+    expect(found).toHaveLength(102);
+    expect(found?.slice(-2)).toEqual(["lib/a.ts", "db/a.ts"]);
+  });
+
+  it("gives no list for another head", async () => {
+    const { tracker } = withPull(files(1));
+    expect(await tracker.changedFiles(REPO, 12, SHA_B)).toBeUndefined();
+  });
+
+  it("gives no list when the count doesn't match", async () => {
+    const { tracker } = withPull(files(2), 3);
+    expect(await tracker.changedFiles(REPO, 12, SHA_A)).toBeUndefined();
+  });
+
+  it("gives no list at GitHub's limit of files", async () => {
+    const { github, tracker } = withPull(files(3000));
+    expect(await tracker.changedFiles(REPO, 12, SHA_A)).toBeUndefined();
+    expect(github.calls.filter((call) => call.includes("/files"))).toHaveLength(30);
+  });
+
+  it("throws when the list can't be read", async () => {
+    const { github, tracker } = withPull(files(1));
+    github.failing.add(REPO);
+    await expect(tracker.changedFiles(REPO, 12, SHA_A)).rejects.toThrow();
+  });
+});
+
 describe("GitHubTracker.read", () => {
   it("reads the issue, its comments by numeric author ID, oldest first", async () => {
     const { github, tracker } = setup();

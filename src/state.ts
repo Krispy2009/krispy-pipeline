@@ -115,6 +115,20 @@ export interface TicketState {
   comments: CommentState[];
   /** The ticket's open or closed pipeline PR, if there is one. */
   pr?: PrState;
+  /** Read only for a project with `autoApprove` whose label is on the issue (#177). Absent otherwise. */
+  autoApprove?: AutoApproveFacts;
+}
+
+/** What a label approval is judged on (#177), read by `readTicket()`. */
+export interface AutoApproveFacts {
+  /** A read failed. Nothing is approved or handed back on such facts: it is looked at again later. */
+  unreadable?: true;
+  /** Who added the label last, and when. Absent when the tracker can't say, which approves nothing. */
+  labelledBy?: { actorId: number; at: string };
+  /** When the issue body was last edited, `null` when it never was. */
+  bodyEditedAt?: string | null;
+  /** The open PR's changed paths at `sha`. `files` absent means the list wasn't complete. */
+  changes?: { sha: string; files?: string[] };
 }
 
 /**
