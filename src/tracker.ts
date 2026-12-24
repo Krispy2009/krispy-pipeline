@@ -32,6 +32,17 @@ export interface Tracker {
    */
   labelledBy(repo: string, issue: number, label: string): Promise<LabelledBy | undefined>;
   /**
+   * When the issue's body was last edited (#177), read-only: an ISO time, or `null` when it never was. Throws when it
+   * couldn't be read, so an unknown edit time is never taken for "not edited".
+   */
+  bodyEditedAt(repo: string, issue: number): Promise<string | null>;
+  /**
+   * Every path PR `pr` changes at head `sha` (#177), read-only, a rename under both its old and its new name. `undefined`
+   * when the list can't be known to be complete: the head is no longer `sha`, the count doesn't match, or the PR changes
+   * more files than the tracker lists. Throws when it couldn't be read.
+   */
+  changedFiles(repo: string, pr: number, sha: string): Promise<string[] | undefined>;
+  /**
    * Whether issue `issue` of the same repo is open (#107), read-only: what the sweep asks about each blocker a ticket names.
    * A number that is a PR is answered the same way, and one that doesn't exist throws. Throws when it couldn't be read, so a
    * blocker whose state isn't known is never taken for closed.

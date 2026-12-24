@@ -6,6 +6,7 @@ import { checkAutoRetry, checkResume, decide, interruptedReason, runFinishedEven
 import { handedBack, runHandbackFields } from "./handback.js";
 import type { Ledger } from "./ledger.js";
 import type { Logger } from "./log.js";
+import { readTicket } from "./read-ticket.js";
 import type { LeftoverResult, Runner } from "./runner.js";
 import type { Claim, RunRecord, TicketState } from "./state.js";
 import type { Tracker } from "./tracker.js";
@@ -19,7 +20,8 @@ import type { Tracker } from "./tracker.js";
  *    without a word on a stopped ticket or one that has moved on (a later step, a new PR head), or dropped with the usual
  *    hand-back;
  * 2. a step that had started: the Claude process it left, if any, is stopped first, and a `cancelled` record is written;
- * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped;
+ * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped,
+ *    and if the auto-approval label couldn't be checked, the claim stays on file and is looked at again (#177);
  * 4. a person is told, once, when the step was cut off a second time, when its Claude process couldn't be settled, or when
  *    a build had already opened its PR, or a build was cut off cleanly and the issue was edited since (a queued build of an
  *    edited issue is dropped instead: the sweep answers that approval);
@@ -70,6 +72,7 @@ function cancelledRecord(claim: Claim): RunRecord {
     ...(claim.command === "pickup" && claim.seenCommentId !== undefined ? { seenCommentId: claim.seenCommentId } : {}),
     ...(claim.answerCommentIds === undefined || claim.answerCommentIds.length === 0 ? {} : { answerCommentIds: [...claim.answerCommentIds] }),
     ...(claim.command === "build" && claim.planId !== undefined ? { planId: claim.planId } : {}),
+    ...(claim.command === "build" && claim.approvedBy !== undefined ? { approvedBy: claim.approvedBy } : {}),
     ...(claim.headSha === undefined ? {} : { headSha: claim.headSha }),
     ...(claim.command !== "sync" || claim.baseSha === undefined ? {} : { baseSha: claim.baseSha }),
     ...(claim.autoRetry === true ? { autoRetry: true as const } : {}),
@@ -150,7 +153,7 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
   // 3. What was true when the step was decided may not be true now.
   let state: TicketState;
   try {
-    state = await tracker.read(claim.repo, claim.issue);
+    state = await readTicket(tracker, claim.repo, claim.issue, project);
   } catch (error) {
     log.warn("couldn't read the ticket of a claim left behind; it is looked at again later", { ...where, error });
     return "later";
@@ -160,6 +163,10 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     log.info(`a claim left behind is dropped: ${verdict.reason}`, { mark: "ignore", ...where });
     await active.finish(claim.runId);
     return "done";
+  }
+  if (verdict.action === "later") {
+    log.warn(`a claim left behind is looked at again later: ${verdict.reason}`, where);
+    return "later";
   }
 
   // 4. A person is told once, and the claim goes with it. The record names the run, so a crash in between can't tell
@@ -198,8 +205,10 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     attempt: interrupted ? claim.attempt + 1 : claim.attempt,
     ...(interrupted ? { resumed: true } : {}),
     answerCommentIds: verdict.answerCommentIds.length > 0 ? verdict.answerCommentIds : undefined,
-    ...(verdict.triggerCommentId === undefined ? {} : { triggerCommentId: verdict.triggerCommentId, triggerReactionId: undefined }),
-    ...(verdict.triggerReactionId === undefined ? {} : { triggerReactionId: verdict.triggerReactionId, triggerCommentId: undefined }),
+    // The approval that stands now replaces the claim's, whichever kind each is.
+    ...(verdict.triggerCommentId === undefined ? {} : { triggerCommentId: verdict.triggerCommentId, triggerReactionId: undefined, approvedBy: undefined }),
+    ...(verdict.triggerReactionId === undefined ? {} : { triggerReactionId: verdict.triggerReactionId, triggerCommentId: undefined, approvedBy: undefined }),
+    ...(verdict.approvedBy === undefined ? {} : { approvedBy: verdict.approvedBy, triggerCommentId: undefined, triggerReactionId: undefined }),
   });
   await active.replace(claim.runId, next);
   log.info("a claim left behind is queued again", { mark: claim.command, ...where, attempt: next.attempt });
@@ -218,6 +227,7 @@ function decisionOf(next: Claim, reason: string): Decision {
     ...(next.baseSha === undefined ? {} : { baseSha: next.baseSha }),
     ...(next.triggerCommentId === undefined ? {} : { triggerCommentId: next.triggerCommentId }),
     ...(next.triggerReactionId === undefined ? {} : { triggerReactionId: next.triggerReactionId }),
+    ...(next.approvedBy === undefined ? {} : { approvedBy: next.approvedBy }),
     ...(next.retryCommentId === undefined ? {} : { retryCommentId: next.retryCommentId }),
     ...(next.answerCommentIds === undefined ? {} : { answerCommentIds: next.answerCommentIds }),
     ...(next.unblocked === true && next.command === "pickup" ? { unblocked: true as const } : {}),
@@ -241,21 +251,27 @@ async function retryOne(
   const where = { repo: claim.repo, issue: claim.issue, command: claim.command };
   let state: TicketState;
   try {
-    state = await tracker.read(claim.repo, claim.issue);
+    state = await readTicket(tracker, claim.repo, claim.issue, project);
   } catch (error) {
     log.warn("couldn't read the ticket of a failed step; it is looked at again later", { ...where, error });
     return "later";
   }
   const again = checkAutoRetry(ended, state, history, project);
+  if (again.action === "later") {
+    log.warn(`a failed step is looked at again later: ${again.reason}`, where);
+    return "later";
+  }
   if (again.action === "retry") {
     const { decision } = again;
-    const approved = decision.triggerCommentId !== undefined || decision.triggerReactionId !== undefined;
+    const approved = decision.triggerCommentId !== undefined || decision.triggerReactionId !== undefined || decision.approvedBy !== undefined;
     const next = requeue(claim, {
       runId: (deps.newId ?? randomUUID)(),
       autoRetry: true,
       resumed: true,
       answerCommentIds: decision.answerCommentIds,
-      ...(approved ? { triggerCommentId: decision.triggerCommentId, triggerReactionId: decision.triggerReactionId } : {}),
+      ...(approved
+        ? { triggerCommentId: decision.triggerCommentId, triggerReactionId: decision.triggerReactionId, approvedBy: decision.approvedBy }
+        : {}),
       ...(decision.baseSha === undefined ? {} : { baseSha: decision.baseSha }),
     });
     await active.replace(claim.runId, next);

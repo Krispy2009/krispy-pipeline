@@ -1,5 +1,39 @@
 import { describe, expect, it } from "vitest";
-import { isOutOfScope, lastMarker, OUT_OF_SCOPE_MARKER, parseMarkers } from "./markers.js";
+import { AUTO_FIT_MARKER, isOutOfScope, lastMarker, OUT_OF_SCOPE_MARKER, parseMarkers, planFit } from "./markers.js";
+
+describe("planFit (#177)", () => {
+  const plan = "<!-- krispy:plan id=p12-202601011200 -->";
+  const unfit = "<!-- krispy:auto=unfit -->";
+  const comment = (...lines: string[]): string => ["The plan.", "", ...lines].join("\n");
+
+  it("is true only with the fit line just above the plan marker", () => {
+    expect(planFit(comment(AUTO_FIT_MARKER, plan))).toBe(true);
+    expect(planFit(comment(`  ${AUTO_FIT_MARKER}  `, "", plan, "", "").replace(/\n/g, "\r\n"))).toBe(true);
+    expect(planFit(comment("```", unfit, "```", AUTO_FIT_MARKER, plan))).toBe(true);
+  });
+
+  it.each([
+    ["unfit", comment(unfit, plan)],
+    ["no marker", comment(plan)],
+    ["a marker higher up", comment(AUTO_FIT_MARKER, "A warning.", plan)],
+    ["a marker below the plan marker", comment(plan, AUTO_FIT_MARKER)],
+    ["a repeated marker", comment(AUTO_FIT_MARKER, AUTO_FIT_MARKER, plan)],
+    ["both markers", comment(unfit, "text", AUTO_FIT_MARKER, plan)],
+    ["a malformed second marker", comment("<!--krispy:auto=unfit-->", AUTO_FIT_MARKER, plan)],
+    ["a malformed marker", comment("<!-- krispy:auto=fit yes -->", plan)],
+    ["a marker inside a sentence", comment(`It is ${AUTO_FIT_MARKER}`, plan)],
+    ["a fenced marker", comment("```", AUTO_FIT_MARKER, "```", plan)],
+    ["a fence left open", comment("```", AUTO_FIT_MARKER, plan)],
+    ["no plan marker", comment(AUTO_FIT_MARKER)],
+    ["an empty comment", ""],
+  ])("is false for %s", (_name, body) => {
+    expect(planFit(body)).toBe(false);
+  });
+
+  it("leaves the plan as the comment's marker", () => {
+    expect(parseMarkers(comment(AUTO_FIT_MARKER, plan))).toEqual([{ kind: "plan", id: "p12-202601011200" }]);
+  });
+});
 
 const SHA = "a".repeat(40);
 const PLAN = "p12-202611290648";

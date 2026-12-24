@@ -129,6 +129,13 @@ const FIND_PAGES = 3;
 const summarySchema = z.object({ title: z.string(), state: z.enum(["open", "closed"]) });
 const commitPullSchema = pullSchema.extend({ body: z.string().nullable().optional() });
 
+/** GitHub lists at most this many of a PR's files (#177), so a list this long may be cut off. */
+const MAX_PR_FILES = 3000;
+const fileSchema = z.object({ filename: z.string(), previous_filename: z.string().optional() });
+const pullFilesSchema = z.object({ changed_files: z.number().int().nonnegative(), head: z.object({ sha }) });
+const EDITED_QUERY = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){issue(number:$number){lastEditedAt}}}";
+const editedSchema = z.object({ repository: z.object({ issue: z.object({ lastEditedAt: z.string().nullable() }) }) });
+
 const THREADS_QUERY =
   "query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100,after:$after){nodes{id isResolved comments(first:1){nodes{databaseId body pullRequestReview{databaseId}}}}pageInfo{hasNextPage endCursor}}}}}";
 const RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}";
@@ -195,7 +202,7 @@ function reasonOf(error: unknown): string {
 }
 
 /**
- * A `Tracker` on the GitHub REST client. Reads are GETs, plus one GraphQL query for review threads. Its writes are a
+ * A `Tracker` on the GitHub REST client. Reads are GETs, plus GraphQL queries for review threads and an issue's last edit. Its writes are a
  * comment, a label, and the launcher's merge step (ADR 0010): marking the PR ready and merging it, pinned to a SHA. It
  * never closes an issue.
  */
@@ -289,6 +296,27 @@ export class GitHubTracker implements Tracker {
     const at = timeOf(latest?.created_at);
     if (latest === undefined || name === undefined || at === undefined || latest.actor == null) return undefined;
     return { name, actorId: latest.actor.id, at: latest.created_at };
+  }
+
+  async bodyEditedAt(repo: string, issue: number): Promise<string | null> {
+    const [owner = "", name = ""] = repo.split("/");
+    const { repository } = await this.#client.graphql(EDITED_QUERY, { owner, name, number: issue }, editedSchema);
+    const at = repository.issue.lastEditedAt;
+    if (at !== null && timeOf(at) === undefined) throw new Error("GitHub gave an edit time that isn't a time");
+    return at;
+  }
+
+  async changedFiles(repo: string, pr: number, headSha: string): Promise<string[] | undefined> {
+    const files: z.output<typeof fileSchema>[] = [];
+    for (let page = 1; files.length < MAX_PR_FILES; page++) {
+      const { data } = await this.#client.get(`/repos/${repo}/pulls/${pr}/files?per_page=${PER_PAGE}&page=${page}`, z.array(fileSchema));
+      files.push(...data);
+      if (data.length < PER_PAGE) break;
+    }
+    // Read after the list: the files are of whatever the head was while the pages were read.
+    const { data: pull } = await this.#client.get(`/repos/${repo}/pulls/${pr}`, pullFilesSchema);
+    if (pull.head.sha !== headSha || pull.changed_files !== files.length || files.length >= MAX_PR_FILES) return undefined;
+    return files.flatMap((file) => (file.previous_filename === undefined ? [file.filename] : [file.filename, file.previous_filename]));
   }
 
   async issueOpen(repo: string, issue: number): Promise<boolean> {

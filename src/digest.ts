@@ -31,6 +31,8 @@ export interface DigestMerge {
   at: string;
   /** The merge commit, which is how the PR is found again. A record without one has no PR text. */
   commitSha?: string;
+  /** Its plan was approved by the auto-approval label (#177). */
+  auto?: true;
 }
 
 export interface DigestFailure {
@@ -43,7 +45,7 @@ export interface DigestFailure {
 export interface DigestPlan {
   repo: string;
   /** Open tickets, longest wait first, each with the PR a hand-back was about. */
-  tickets: (TicketStatus & { pr?: number })[];
+  tickets: (TicketStatus & { pr?: number; auto?: true })[];
   /** Newest first. */
   merged: DigestMerge[];
   /** Newest first. */
@@ -100,15 +102,21 @@ export function planDigest(repo: string, runs: readonly RunRecord[], claims: rea
     if (run.command === "followup" && run.followUp?.issue !== undefined && mergedIssues.has(run.issue)) moved.set(run.issue, run.followUp.issue);
   }
 
-  const tickets = computeTickets(mine, claims.filter((claim) => claim.repo === repo), now, false).map((ticket) => {
+  const own = claims.filter((claim) => claim.repo === repo);
+  // Tickets whose latest build, queued or recorded, the auto-approval label approved (#177).
+  const byLabel = new Map<number, boolean>();
+  for (const build of [...mine, ...own]) if (build.command === "build") byLabel.set(build.issue, build.approvedBy === "label");
+  const auto = (issue: number): { auto?: true } => (byLabel.get(issue) === true ? { auto: true } : {});
+
+  const tickets = computeTickets(mine, own, now, false).map((ticket) => {
     const pr = ticket.state === "handed back" ? pullOf.get(ticket.issue) : undefined;
-    return pr === undefined ? ticket : { ...ticket, pr };
+    return { ...ticket, ...(pr === undefined ? {} : { pr }), ...auto(ticket.issue) };
   });
 
   return {
     repo,
     tickets,
-    merged: newestFirst(merged),
+    merged: newestFirst(merged.map((merge) => ({ ...merge, ...auto(merge.issue) }))),
     failed: newestFirst([...failed.values()]),
     moved: [...moved].map(([issue, followUp]) => ({ issue, followUp })),
   };
@@ -221,6 +229,7 @@ const HANDBACK_WORDS: Readonly<Record<HandbackKind | "merge-refused", string>> =
   "followup-new": "new findings came in",
   interrupted: "a step was cut off",
   "phone-check": "it needs a check on a phone",
+  "hold-paths": "it changes files you asked to approve",
   "merge-refused": "GitHub refused the merge",
 };
 
@@ -259,11 +268,11 @@ export function renderDigest(plan: DigestPlan, facts: DigestFacts): string {
   const ticketLine = (ticket: DigestPlan["tickets"][number]): string => {
     const where = ticket.pr === undefined ? "" : ` · PR ${link(ticket.pr, "pull")}`;
     const since = ticket.since === undefined ? "" : ` · since ${utc(ticket.since)}`;
-    return `- ${named(ticket.issue)} — ${stateWords(ticket)}${where}${since}`;
+    return `- ${named(ticket.issue)} — ${stateWords(ticket)}${where}${since}${ticket.auto === true ? " · auto-approved" : ""}`;
   };
   const mergedLine = (merge: DigestMerge): string => {
     const text = merge.commitSha === undefined ? "" : plainText(facts.summaries.get(merge.commitSha) ?? "", MAX_SUMMARY);
-    return `- ${named(merge.issue)}${text === "" ? "" : ` — ${text}`} · ${utc(merge.at)}`;
+    return `- ${named(merge.issue)}${text === "" ? "" : ` — ${text}`} · ${utc(merge.at)}${merge.auto === true ? " · auto-approved" : ""}`;
   };
   const look = [
     ...plan.failed.map((run) => `- ${named(run.issue)} — the ${STEP_WORDS[run.step]} ${OUTCOME_WORDS[run.outcome]} · ${utc(run.at)}`),

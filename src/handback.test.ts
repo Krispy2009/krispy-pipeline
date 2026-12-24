@@ -130,6 +130,13 @@ const rows: Row[] = [
     old: [],
     other: { kind: "phone-check", pr: PR, headSha: SHA_B },
   },
+  {
+    kind: "hold-paths",
+    about: { kind: "hold-paths", pr: PR, headSha: SHA_A },
+    // Newer than #122 (#177), as phone-check is.
+    old: [],
+    other: { kind: "hold-paths", pr: PR, headSha: SHA_B },
+  },
 ];
 
 /** The record the launcher writes for a question: run kinds keep the run's ID in `failedRunId`. */
@@ -167,8 +174,8 @@ describe.each(rows)("$kind", ({ about, old, other }) => {
   it("a ledger written before #122 (no `handback` field) is found, so nothing is said twice", () => {
     const ledger = old;
     for (const record of ledger) expect(record).not.toHaveProperty("handback");
-    // `phone-check` is the one kind with no records from before.
-    expect(handedBack(ledger, about)).toBe(about.kind !== "phone-check");
+    // `phone-check` and `hold-paths` are newer than the field, so there are no records from before.
+    expect(handedBack(ledger, about)).toBe(about.kind !== "phone-check" && about.kind !== "hold-paths");
   });
 });
 

@@ -48,6 +48,30 @@ function group(body: string, heading: string): string[] {
   return rest.slice(0, end).filter((line) => line !== "");
 }
 
+describe("auto-approved tickets (#177)", () => {
+  const build = (issue: number, over: Partial<RunRecord> = {}) => run(issue, "build", { approvedBy: "label", ...over });
+
+  it("says so on an open and a merged ticket", () => {
+    const body = render([build(7), build(8), run(8, "merge")]);
+    expect(group(body, "Waiting for you").concat(group(body, "Running")).join("\n")).toContain("#7](https://github.com/acme/widgets/issues/7)");
+    expect(body.split("\n").filter((line) => line.endsWith(" · auto-approved"))).toHaveLength(2);
+    expect(group(body, "Merged").join("\n")).toContain("auto-approved");
+  });
+
+  it("says nothing once a person approved a later build", () => {
+    expect(render([build(7), run(7, "build", { triggerCommentId: 1 })])).not.toContain("auto-approved");
+  });
+
+  it("reads a build that is still a claim", () => {
+    expect(render([], [{ ...claim(7, "running"), approvedBy: "label" }])).toContain("· auto-approved");
+  });
+
+  it("has words for the hold on a PR's paths", () => {
+    const told = run(7, "handback", { handback: { kind: "hold-paths", pr: 30, headSha: SHA } });
+    expect(render([build(7), told])).toContain("handed back: it changes files you asked to approve");
+  });
+});
+
 describe("the digest page (#175)", () => {
   it("has the four groups and says so when each is empty", () => {
     const body = render([]);

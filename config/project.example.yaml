@@ -7,6 +7,13 @@ commandUserIds: [1001]     # numeric GitHub user IDs whose /approve and /changes
 reviewerBotUserId: 2002    # the reviewer App's bot user ID (the user.id on its reviews, not the App ID); required when auth: app
 triggerLabel: agent:build  # label that starts work on a ticket
 workdir: ~/krispy/widgets
+# Optional (#177): a label that approves a low-risk plan in advance. Add it (from an ID above) with the trigger label, and a
+# plan the planner marks fit is built without your /approve. Nobody reads that plan. A PR from such a build that changes a
+# file matching `holdPaths` isn't merged until you comment /approve on the PR, so list what you want to look at yourself.
+# Read README, "Auto-approval", first: protect the default branch. Off when left out.
+# autoApprove:
+#   label: agent:auto
+#   holdPaths: ["db/migrations/**", "src/auth/**", "src/payments/**", ".github/workflows/**"]
 # Optional (#175): the launcher keeps one issue in this repo that shows what waits for you, what runs, what merged in the
 # last 7 days and what is worth a look. It creates the issue itself (pin it once) and overwrites its text. Off when left out.
 # digest: true

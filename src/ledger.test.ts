@@ -27,6 +27,15 @@ const record = (over: Partial<RunRecord> = {}): RunRecord => ({
   ...over,
 });
 
+describe("approvedBy (#177)", () => {
+  it("keeps a label approval, and refuses any other value", async () => {
+    const ledger = createLedger(file);
+    await ledger.append(record({ command: "build", approvedBy: "label" }));
+    expect((await ledger.load())[0]?.approvedBy).toBe("label");
+    await expect(ledger.append(record({ approvedBy: "person" as unknown as "label" }))).rejects.toThrow(LedgerError);
+  });
+});
+
 describe("ledger", () => {
   it("is empty when there is no file yet", async () => {
     await expect(createLedger(file).load()).resolves.toEqual([]);

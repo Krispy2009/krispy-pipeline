@@ -115,6 +115,20 @@ export interface TicketState {
   comments: CommentState[];
   /** The ticket's open or closed pipeline PR, if there is one. */
   pr?: PrState;
+  /** Read only for a project with `autoApprove` whose label is on the issue (#177). Absent otherwise. */
+  autoApprove?: AutoApproveFacts;
+}
+
+/** What a label approval is judged on (#177), read by `readTicket()`. */
+export interface AutoApproveFacts {
+  /** A read failed. Nothing is approved or handed back on such facts: it is looked at again later. */
+  unreadable?: true;
+  /** Who added the label last, and when. Absent when the tracker can't say, which approves nothing. */
+  labelledBy?: { actorId: number; at: string };
+  /** When the issue body was last edited, `null` when it never was. */
+  bodyEditedAt?: string | null;
+  /** The open PR's changed paths at `sha`. `files` absent means the list wasn't complete. */
+  changes?: { sha: string; files?: string[] };
 }
 
 /**
@@ -201,7 +215,8 @@ export type FailureCode = (typeof FAILURE_CODES)[number];
  * - `conflict-no-reviews`, `conflict-left`: a conflicting PR with no review left to check a `sync`, or one a `sync` left
  *   conflicting;
  * - `followup-failed`, `followup-new`: the findings couldn't be moved, or threads opened after they were;
- * - `phone-check` (#100): the merge of an approved head waits for a person to comment `/checked` on the PR.
+ * - `phone-check` (#100): the merge of an approved head waits for a person to comment `/checked` on the PR;
+ * - `hold-paths` (#177): the merge of an auto-approved head that changes held paths waits for `/approve` on the PR.
  */
 export const HANDBACK_KINDS = [
   "failed-run",
@@ -219,6 +234,7 @@ export const HANDBACK_KINDS = [
   "followup-new",
   "interrupted",
   "phone-check",
+  "hold-paths",
 ] as const;
 export type HandbackKind = (typeof HANDBACK_KINDS)[number];
 
@@ -255,6 +271,8 @@ export interface RunRecord {
    * reaction listed here has been acted on and never starts another build.
    */
   triggerReactionId?: number;
+  /** On a `build` the auto-approval label approved (#177): there is no comment or 👍 to record. */
+  approvedBy?: "label";
   /**
    * The `/retry` or `/answer` comment a step was restarted by, or that a `reply` answered, a mistyped command included
    * (#63, #87). It is separate from
@@ -404,6 +422,8 @@ export interface Claim {
   /** What the step was decided from, as `Decision` carries it. IDs only. */
   triggerCommentId?: number;
   triggerReactionId?: number;
+  /** `build`: approved by the auto-approval label (#177). */
+  approvedBy?: "label";
   retryCommentId?: number;
   answerCommentIds?: number[];
   /** `pickup`: the newest issue comment when it was decided, so a `/stop` before it can be told from one after. */

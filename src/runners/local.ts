@@ -100,6 +100,14 @@ export const DENIED_TOOLS: readonly string[] = [
   // run acts as the human. The REST path and the GraphQL mutation. Best effort, like the rest of this list.
   "Bash(gh api *reactions*)",
   "Bash(gh api *addReaction*)",
+  // No run adds a label (#177): the auto-approval label approves a plan, and in BYO-token mode a run acts as the human.
+  // `gh issue edit` and `gh pr edit`, the REST paths and fields, and the GraphQL mutations (`addLabelsToLabelable`, or
+  // `labelIds` on an update). Reading labels through `gh api` is refused too; `gh issue view` still does it. Best effort.
+  "Bash(gh issue edit:*)",
+  "Bash(gh pr edit:*)",
+  "Bash(gh api *labels*)",
+  "Bash(gh api *addLabelsToLabelable*)",
+  "Bash(gh api *labelIds*)",
   ...API_WRITES,
   "Bash(git push --force:*)",
   "Bash(git push -f:*)",

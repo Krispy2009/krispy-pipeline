@@ -1,5 +1,6 @@
 import { normalize } from "node:path";
 import { z } from "zod";
+import { pathGlob, repoPath } from "../path-glob.js";
 
 /**
  * The optional `preview` block of a project config (#96). A project without it behaves exactly as before. Everything in it
@@ -15,13 +16,6 @@ const screenPath = z
 /** A screen's name: it becomes a file name and a word in a comment, so only plain characters. */
 const screenName = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 _-]{0,39}$/, "letters, digits, space, - and _ only");
 
-/** A glob over repo paths. No absolute path, no `..`, no backslash. `*`, `**` and `?` are the only wildcards. */
-const pathGlob = z
-  .string()
-  .min(1)
-  .regex(/^[A-Za-z0-9._@~/*?-]+$/, "unsupported character in glob")
-  .refine((glob) => !glob.startsWith("/") && !glob.split("/").includes(".."), "must be relative and stay inside the repo");
-
 const absolutePath = z.string().min(1).refine((path) => path.startsWith("/") && !path.split("/").includes(".."), "must be an absolute path");
 
 /** One screen. A plan's extra screens (#98) are held to the same rules as the configured ones. */
@@ -30,7 +24,7 @@ export const screenSchema = z.strictObject({ name: screenName, path: screenPath 
 const webSchema = z.strictObject({
   /** Exports the web build into `outputDir`. Run in the PR's worktree, without the Expo token. */
   command: z.string().min(1).default("npx expo export --platform web"),
-  outputDir: pathGlob.refine((dir) => !dir.includes("*") && !dir.includes("?"), "must be a plain folder").default("dist"),
+  outputDir: repoPath.refine((dir) => !dir.includes("*") && !dir.includes("?"), "must be a plain folder").default("dist"),
   screens: z.array(screenSchema).min(1),
   viewport: z.strictObject({ width: z.number().int().min(200).max(4000), height: z.number().int().min(200).max(4000) }).default({ width: 390, height: 844 }),
   /** The Chromium or Chrome binary. The launcher downloads none. */

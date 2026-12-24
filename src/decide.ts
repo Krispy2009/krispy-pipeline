@@ -5,7 +5,8 @@ import { isDigestBody } from "./digest-marker.js";
 import { isFindingsList } from "./follow-up.js";
 import type { LauncherEvent } from "./events.js";
 import { handbackFields, handedBack, runHandbackFields } from "./handback.js";
-import { lastMarker, parseMarkers } from "./markers.js";
+import { lastMarker, parseMarkers, planFit } from "./markers.js";
+import { matchesGlob } from "./path-glob.js";
 import { isSafeBranchName } from "./runner.js";
 import { sameRepoBlockers } from "./ticket.js";
 import {
@@ -80,6 +81,11 @@ export interface Decision {
    * `reply` to a 👍 that wasn't built because the issue was edited (#106) carries it too.
    */
   triggerReactionId?: number;
+  /**
+   * `build` approved by the auto-approval label (#177), in place of a comment or a 👍. The ledger records it, and the merge
+   * gate then judges the label instead of a person's approval.
+   */
+  approvedBy?: "label";
   /**
    * A `handback` about a run that failed, timed out, or asked a question that wasn't posted (#54, #62): the
    * `run-finished` event it answers. The ledger records it so the comment is posted once.
@@ -170,7 +176,7 @@ export function runFinishedId(run: Pick<RunRecord, "repo" | "issue" | "command" 
 
 export type DecideEvent = LauncherEvent | RunFinished | Sweep;
 
-export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel" | "preview">;
+export type DecideConfig = Pick<Project, "auth" | "commandUserIds" | "reviewerBotUserId" | "limits" | "triggerLabel" | "preview" | "autoApprove">;
 
 type Comment = TicketState["comments"][number];
 
@@ -355,6 +361,12 @@ function onComment(
     // `/stop`, `/approve` and `/changes` count on the issue only: the plan and every `/stop` rule are read from there.
     if (command?.name === "retry" || command?.name === "answer") return onRestart(command, comment, state, runs, config, true);
     if (missed === "retry" || missed === "answer") return onNearMiss(missed, comment, state, runs, config, true);
+    // A bare `/approve` releases a PR held for its paths (#177). The merge gate reads it, so this only asks the gate again.
+    if (config.autoApprove !== undefined && (command?.name === "approve" || missed === "approve")) {
+      if (releasesHold(comment.body)) return onVerdict(state, runs, config, { allowFix: false });
+      if (state.pr === undefined || pathHold(state, runs, config, state.pr).kind !== "held") return ignore("this PR isn't held for its paths");
+      return onNearMiss("approve", comment, state, runs, config, true, HELD_APPROVE_REPLY);
+    }
     // `/checked` (#100) is read by the merge gate, so all this does is ask the gate again.
     if (command?.name === "checked" && holdsForPhoneCheck(config)) return onVerdict(state, runs, config, { allowFix: false });
     if (missed === "checked" && holdsForPhoneCheck(config)) return onNearMiss(missed, comment, state, runs, config, true);
@@ -393,6 +405,9 @@ const NEAR_MISS_REPLY: Record<CommandName, string> = {
   checked: `${NOT_UNDERSTOOD}. To confirm a phone check, post a new comment on the PR that says exactly \`/checked\` and nothing else. ${POST_NEW_ONLY}`,
 };
 
+/** The reply to a mistyped `/approve` on a PR held for its paths (#177): there it means something else than on the issue. */
+const HELD_APPROVE_REPLY = `${NOT_UNDERSTOOD}. To release this PR, post a new comment on it that says exactly \`/approve\` and nothing else. ${POST_NEW_ONLY}`;
+
 /** A `/checked` typed on the issue (#100). It counts on the PR only, so say where, once. */
 function onCheckedOnIssue(comment: Comment, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision {
   const halted = haltReason(state, runs, config);
@@ -421,6 +436,7 @@ function onNearMiss(
   runs: readonly RunRecord[],
   config: DecideConfig,
   typedOnPr: boolean,
+  reply: string = NEAR_MISS_REPLY[name],
 ): Decision {
   // With a PR open the default position stands (the approval the build ran on). Otherwise a `/stop` after the latest plan
   // counts, except for a `/retry` or `/answer` that would restart a `pickup` that didn't end `done`: that counts a `/stop`
@@ -433,7 +449,7 @@ function onNearMiss(
   if (halted !== undefined) return ignore(halted);
   return {
     action: "reply",
-    reason: NEAR_MISS_REPLY[name],
+    reason: reply,
     issue: state.issue,
     retryCommentId: comment.id,
     ...(typedOnPr && state.pr !== undefined ? { pr: state.pr.number } : {}),
@@ -577,21 +593,27 @@ function restartPickup(
   return { action: "pickup", reason: `${by} restarts the plan step`, ...base };
 }
 
-/** An approval the build can carry: the original `/approve` comment or 👍, which the merge gate reads (ADR 0010). */
-type Approval = { triggerCommentId: number } | { triggerReactionId: number };
+/**
+ * An approval the build can carry: the original `/approve` comment or 👍, which the merge gate reads (ADR 0010), or the
+ * auto-approval label (#177).
+ */
+type Approval = { triggerCommentId: number } | { triggerReactionId: number } | { approvedBy: "label" };
+
+/** No person's approval stands, and the label's couldn't be checked: nothing is concluded from it (#177). */
+type Unchecked = { unchecked: string };
 
 /**
  * The approval of `plan` that still stands, for a restarted build to carry. First the one a build of this plan ran on,
  * newest first: a 👍 stands as recorded (ADR 0010 amendment); a `/approve` must still be a person's, for this plan. A
  * build that was cut short or never started recorded none, so then a `/approve` after the plan, or an allowlisted 👍 on
- * it, is looked for as a first build would.
+ * it, is looked for as a first build would. The auto-approval label (#177) comes last: a person's approval always wins.
  */
 function standingApproval(
   plan: { id: string; index: number },
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
-): Approval | undefined {
+): Approval | Unchecked | undefined {
   const launcher = postedByLauncher(runs);
   const approves = (found: Comment | undefined): found is Comment => {
     const parsed = found === undefined ? undefined : parseCommand(found.body);
@@ -610,7 +632,10 @@ function standingApproval(
   const standing = state.comments.slice(plan.index + 1).find((later) => approves(later));
   if (standing !== undefined) return { triggerCommentId: standing.id };
   const thumbs = state.comments[plan.index]?.reactions?.find((reaction) => reaction.content === "+1" && isAllowlisted(config, reaction.userId));
-  return thumbs === undefined ? undefined : { triggerReactionId: thumbs.id };
+  if (thumbs !== undefined) return { triggerReactionId: thumbs.id };
+  const problem = labelApproval(plan, state, runs, config);
+  if (problem === undefined) return { approvedBy: "label" };
+  return problem.wait === true ? { unchecked: problem.reason } : undefined;
 }
 
 function restartBuild(
@@ -620,6 +645,7 @@ function restartBuild(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
+  unchecked: Say = say,
 ): Decision {
   const plan = latestPlan(state, runs);
   if (plan === undefined) return say("there is no plan from a launcher run to build");
@@ -629,6 +655,9 @@ function restartBuild(
   const stuck = runs.filter((run) => run.command === "build").at(-1);
   if (stuck?.planId !== plan.id) return say(`the build ran on an older plan than the latest one, ${plan.id}, so this build can't be restarted`);
   const approval = standingApproval(plan, state, runs, config);
+  if (approval !== undefined && "unchecked" in approval) {
+    return unchecked(`${approval.unchecked}, so plan ${plan.id} isn't built. Try again in a few minutes`);
+  }
   if (approval === undefined) {
     return say(`plan ${plan.id} has no approval that still stands, so it isn't built. Comment /approve on it, or give it a 👍`);
   }
@@ -730,9 +759,10 @@ function restartSync(
 
 /** What to do with a claim the launcher found left behind. `run` carries what changed since it was decided. */
 export type Resume =
-  | { action: "run"; answerCommentIds: number[]; triggerCommentId?: number; triggerReactionId?: number }
+  | { action: "run"; answerCommentIds: number[]; triggerCommentId?: number; triggerReactionId?: number; approvedBy?: "label" }
   | { action: "drop"; reason: string }
-  | { action: "handback"; reason: string };
+  | { action: "handback"; reason: string }
+  | { action: "later"; reason: string };
 
 const BUILD_PR_OPENED =
   "the build was cut off after it opened its PR, so it isn't built again, and the launcher won't merge that PR because no " +
@@ -759,6 +789,7 @@ export function interruptedReason(command: Claim["command"], why: "twice" | "pro
  * - `handback`: it can't be run again safely, and a person is told. A build whose PR is already open, or a build of an
  *   edited issue whose approval the ledger already holds a (cancelled) build for, which nothing else would answer.
  * - `run`: go ahead, with the answers that still stand and, for a build, the approval that stands now.
+ * - `later`: the auto-approval label couldn't be checked, so the claim is kept and looked at again (#177).
  */
 export function checkResume(claim: Claim, state: TicketState, history: History, config: DecideConfig): Resume {
   const drop = (reason: string): Resume => ({ action: "drop", reason });
@@ -799,6 +830,7 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
       }
       const approval = standingApproval(plan, state, runs, config);
       if (approval === undefined) return drop(`plan ${plan.id} has no approval that still stands`);
+      if ("unchecked" in approval) return { action: "later", reason: approval.unchecked };
       const next = approveLatestPlan(plan, state, runs, config, approval);
       // An edited issue is told to a person (#106) only when the ledger already holds a build for this plan (a clean stop wrote a
       // cancelled one): then neither the event path nor the sweep would ever answer it, and no PR is opened for the merge gate to
@@ -956,7 +988,7 @@ function approveLatestPlan(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
-  trigger: { triggerCommentId: number } | { triggerReactionId: number },
+  trigger: Approval,
 ): Decision {
   const launcher = postedByLauncher(runs);
   const revising = state.comments
@@ -984,7 +1016,86 @@ function approveLatestPlan(
       ...trigger,
     };
   }
-  return { action: "build", reason: `plan ${plan.id} was approved`, issue: state.issue, planId: plan.id, ...trigger };
+  const how = "approvedBy" in trigger ? "was auto-approved by the label" : "was approved";
+  return { action: "build", reason: `plan ${plan.id} ${how}`, issue: state.issue, planId: plan.id, ...trigger };
+}
+
+// ---- Auto-approval (#177, ADR 0020) ----
+
+/** Why the label approves nothing. `wait` is a read that failed: nothing is concluded from it. */
+type LabelProblem = { reason: string; wait?: true };
+
+/**
+ * Whether the auto-approval label still stands behind plan `planId`, or why it doesn't: it is on the issue, its latest adder
+ * is allowlisted, the issue was last edited strictly before both the label and the start of the plan's `pickup`, the body is
+ * the one the plan was written from, and no person has said `/stop` or `/changes` since that `pickup` was decided. It holds
+ * what starting a build and merging its PR share. Anything it can't establish is a problem.
+ */
+function labelProblem(planId: string, state: TicketState, runs: readonly RunRecord[], config: DecideConfig): LabelProblem | undefined {
+  const label = config.autoApprove?.label.toLowerCase();
+  if (label === undefined) return { reason: "the project no longer auto-approves plans" };
+  if (!state.labels.some((name) => name.toLowerCase() === label)) return { reason: "the auto-approval label is no longer on the issue" };
+  const facts = state.autoApprove;
+  if (facts === undefined || facts.unreadable === true) return { reason: "the auto-approval label couldn't be checked yet", wait: true };
+  const added = facts.labelledBy;
+  if (added === undefined || !isAllowlisted(config, added.actorId)) return { reason: "the auto-approval label wasn't added by an allowlisted ID" };
+  const body = planBodyProblem(planId, state, runs);
+  if (body !== undefined) return { reason: body };
+  const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === planId).at(-1);
+  const edited = facts.bodyEditedAt;
+  if (edited === undefined) return { reason: "when the issue was last edited couldn't be read", wait: true };
+  if (edited !== null) {
+    const at = timeOf(edited);
+    const labelled = timeOf(added.at);
+    const started = timeOf(pickup?.startedAt);
+    if (at === undefined || labelled === undefined || started === undefined || at >= labelled || at >= started) {
+      return { reason: "the issue body was edited after the auto-approval label was added or the plan step started" };
+    }
+  }
+  const launcher = postedByLauncher(runs);
+  const seen = state.comments.findIndex((comment) => comment.id === pickup?.seenCommentId);
+  for (const comment of state.comments.slice(seen + 1)) {
+    if (!isHumanCommand(comment, launcher, config)) continue;
+    const name = parseCommand(comment.body)?.name;
+    if (name === "stop" || name === "changes") return { reason: `/${name} was posted since the plan step started` };
+  }
+  return undefined;
+}
+
+/**
+ * `labelProblem()`, plus what only starting a build asks: the latest `pickup` wrote this plan, the plan says it is fit, and
+ * nobody outside the allowlist has commented on the issue, so no stranger's text reaches a build nobody read the plan for.
+ */
+function labelApproval(
+  plan: { id: string; index: number },
+  state: TicketState,
+  runs: readonly RunRecord[],
+  config: DecideConfig,
+): LabelProblem | undefined {
+  const problem = labelProblem(plan.id, state, runs, config);
+  if (problem !== undefined) return problem;
+  const pickup = runs.filter((run) => run.command === "pickup").at(-1);
+  if (pickup?.outcome !== "done" || pickup.planId !== plan.id) return { reason: "the latest plan step didn't write this plan" };
+  if (!planFit(state.comments[plan.index]?.body ?? "")) return { reason: "the plan doesn't say it may be auto-approved" };
+  const launcher = postedByLauncher(runs);
+  if (state.comments.some((comment) => !isAllowlisted(config, comment.authorId) && !launcher.has(comment.id))) {
+    return { reason: "someone who isn't allowlisted commented on the issue" };
+  }
+  return undefined;
+}
+
+/**
+ * The build the label owes the latest plan, or why there is none. `undefined` when the label has nothing to say: the project
+ * doesn't auto-approve, the label isn't on the issue, or a build of the plan is already on record.
+ */
+function labelBuild(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): Decision | undefined {
+  const label = config.autoApprove?.label.toLowerCase();
+  if (label === undefined || !state.open || !state.labels.some((name) => name.toLowerCase() === label)) return undefined;
+  const plan = latestPlan(state, runs);
+  if (plan === undefined || runs.some((run) => run.command === "build" && run.planId === plan.id)) return undefined;
+  const problem = labelApproval(plan, state, runs, config);
+  if (problem !== undefined) return ignore(`not auto-approved: ${problem.reason}`);
+  return approveLatestPlan(plan, state, runs, config, { approvedBy: "label" });
 }
 
 function onChanges(
@@ -1115,6 +1226,8 @@ function onRunFinished(
     }
     return ignore("this run doesn't lead to a next step");
   }
+  // A fresh plan may be approved by the label (#177). Without it, the plan waits for a person as it always did.
+  if (event.command === "pickup" && event.outcome === "done") return labelBuild(state, runs, config) ?? ignore("this run doesn't lead to a next step");
   if (event.command !== "review" || event.outcome !== "done") return ignore("this run doesn't lead to a next step");
   // A conflict comes before whatever the verdict leads to, as in `reviewHead` (#66).
   const conflict = state.pr === undefined ? undefined : conflictStep(state, runs, config, state.pr);
@@ -1353,6 +1466,8 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   if (event.mayRetry === true && record !== undefined) {
     const again = checkAutoRetry(record, state, runs, config);
     if (again.action === "retry") return again.decision;
+    // The launcher keeps the claim and looks again after its wait, so nothing is started or said now (#177).
+    if (again.action === "later") return { action: "build", reason: again.reason, issue: state.issue };
   }
   // The run that just failed was the launcher's own second try (#110), so the person is told it was tried twice.
   const twice = record?.autoRetry === true;
@@ -1404,7 +1519,8 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
  * - `retry`: the step again, as `decision` says;
  * - `stopped`: it would be, but a person stopped the ticket (or it is closed, or lost its label), so nothing is started;
  * - `superseded`: the ticket has moved on (a later step ran, or the PR head moved), so nothing is started;
- * - `no`: a person is told, as for any failed run.
+ * - `no`: a person is told, as for any failed run;
+ * - `later`: the auto-approval label couldn't be checked, so the try is still owed (#177).
  *
  * Right after the failure, `superseded` is told like `no`. After the wait it is dropped without a word, because a comment
  * about the old step would only mislead.
@@ -1413,7 +1529,8 @@ export type AutoRetry =
   | { action: "retry"; decision: Decision }
   | { action: "stopped"; reason: string }
   | { action: "superseded"; reason: string }
-  | { action: "no"; reason: string };
+  | { action: "no"; reason: string }
+  | { action: "later"; reason: string };
 
 /**
  * Whether the recorded run `run` gets one more try by itself. The code must be one that may pass, `run` must be the
@@ -1448,12 +1565,16 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
   const by = "the launcher's second try";
   const say: Say = (reason) => ({ action: "reply", reason });
   let decision: Decision;
+  let unchecked: string | undefined;
   switch (run.command) {
     case "pickup":
       decision = restartPickup(base, by, say, run, state, runs, config);
       break;
     case "build":
-      decision = restartBuild(base, by, say, state, runs, config);
+      decision = restartBuild(base, by, say, state, runs, config, (reason) => {
+        unchecked = reason;
+        return say(reason);
+      });
       break;
     case "review":
       decision = restartReview(base, by, say, state, runs, config);
@@ -1467,6 +1588,7 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
     default:
       return no("this run doesn't lead to a next step");
   }
+  if (unchecked !== undefined) return { action: "later", reason: unchecked };
   if (decision.action === "ignore") return { action: "stopped", reason: decision.reason };
   if (decision.action !== run.command) return no(decision.reason);
   if (run.command === "build" && decision.planId !== run.planId) return no("the plan changed");
@@ -1720,12 +1842,15 @@ function onVerdict(
   // them: one that fails for another reason gets no fix and no ticket (#85).
   const threads = reviewerThreadStep(state, runs, config, pr);
   if (threads !== undefined) return threads;
+  // A hold on an auto-approved PR's paths (#177) is said once per head, before any phone check.
+  const held = holdPathsStep(state, runs, config, pr);
+  if (held !== undefined) return held;
   // A phone check that is all that is left (#100) is said once per head.
   const waiting = phoneCheckStep(state, runs, config, pr);
   if (waiting !== undefined) return waiting;
   // With the reviewer's threads open, say what else stops the merge, not only the threads: they will be dealt with once it holds.
   const others =
-    (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false, phoneCheck: false }) : gate;
+    (reviewerThreads(pr, runs, config) ?? []).length > 0 ? mergeGate(state, runs, config, { threads: false, phoneCheck: false, holdPaths: false }) : gate;
   const shown = others.ok ? gate : others;
   if (!shown.handback) return ignore(shown.reason);
   // Only a hand-back about the merge gate counts: one about the checks, the reviews or a missing verdict is another matter (#81).
@@ -1817,6 +1942,80 @@ function phoneCheckStep(state: TicketState, runs: readonly RunRecord[], config: 
     action: "handback",
     reason: "the PR is approved, but its merge waits for a phone check",
     comment: phoneCheckComment(hold),
+    issue: state.issue,
+    pr: pr.number,
+    ...handbackFields(about),
+  };
+}
+
+// ---- The hold on an auto-approved PR's paths (#177) ----
+
+/** `globs` are the configured ones the PR matches. Empty when its files couldn't all be listed, which holds too. */
+type PathHold = { kind: "none" } | { kind: "wait" } | { kind: "held"; globs: string[] };
+
+/**
+ * Whether this head waits for a person because of what it changes. Only a PR whose build the label approved is held, and a
+ * person's `/approve` on the PR releases it.
+ */
+function pathHold(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): PathHold {
+  if (latestBuild(runs)?.approvedBy !== "label" || pathsReleased(state, runs, config, pr)) return { kind: "none" };
+  const changes = state.autoApprove?.changes;
+  const holdPaths = config.autoApprove?.holdPaths;
+  if (holdPaths === undefined || state.autoApprove?.unreadable === true || changes?.sha !== pr.headSha) return { kind: "wait" };
+  const { files } = changes;
+  if (files === undefined) return { kind: "held", globs: [] };
+  const globs = holdPaths.filter((glob) => files.some((file) => matchesGlob([glob], file)));
+  return globs.length === 0 ? { kind: "none" } : { kind: "held", globs };
+}
+
+/** As for `/checked` (#100), the whole comment: an `/approve` with a condition written under it releases nothing. */
+function releasesHold(body: string): boolean {
+  return body.trim() === "/approve";
+}
+
+/**
+ * Whether a person released the hold on the PR's current head: a comment on the PR conversation that is only `/approve`, from
+ * an allowlisted numeric ID, that no launcher run posted and that wasn't answered as a mistyped command. As for `/checked` (#100), it
+ * counts for the head the newest hold message before it names, and it is read from the PR as it is now.
+ */
+function pathsReleased(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
+  const anchors = runs.flatMap((run) => {
+    const head = run.command === "handback" && run.handback?.kind === "hold-paths" && run.handback.pr === pr.number ? run.handback.headSha : undefined;
+    return head === undefined ? [] : run.commentIds.map((id) => ({ id, head }));
+  });
+  const launcher = postedByLauncher(runs);
+  return (pr.comments ?? []).some((comment) => {
+    if (!releasesHold(comment.body) || !isHumanCommand(comment, launcher, config)) return false;
+    if (runs.some((run) => run.retryCommentId === comment.id)) return false;
+    const before = anchors.filter((anchor) => anchor.id < comment.id).sort((a, b) => a.id - b.id);
+    return before.at(-1)?.head === pr.headSha;
+  });
+}
+
+/** Fixed words and globs from the project's config, which allows no backtick. Never a file name from the PR. */
+function holdPathsComment(globs: readonly string[]): string {
+  const why =
+    globs.length === 0
+      ? "The list of files it changes couldn't be read in full, so it may touch something you asked to look at yourself."
+      : `It changes files you asked to look at yourself: ${globs.map((glob) => `\`${glob}\``).join(", ")}.`;
+  return [
+    "## 👀 Read this first",
+    "**✋ Waiting for you before merging.** The auto-approval label approved this PR's plan. It is reviewed and its checks are green, but it isn't merged yet.",
+    why,
+    "**What to do:** look at the change, then comment exactly `/approve` on this PR. After a new push you may be asked again.",
+  ].join("\n\n");
+}
+
+/** The one message per head that a held PR is waiting, when nothing but this and a phone check is left. */
+function holdPathsStep(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): Decision | undefined {
+  const hold = pathHold(state, runs, config, pr);
+  if (hold.kind !== "held" || !mergeGate(state, runs, config, { holdPaths: false, phoneCheck: false }).ok) return undefined;
+  const about: HandbackSubject = { kind: "hold-paths", pr: pr.number, headSha: pr.headSha };
+  if (handedBack(runs, about)) return ignore("the merge waits for /approve on the PR; this head was already told");
+  return {
+    action: "handback",
+    reason: "the PR is approved, but it changes held paths, so its merge waits for /approve on the PR",
+    comment: holdPathsComment(hold.globs),
     issue: state.issue,
     pr: pr.number,
     ...handbackFields(about),
@@ -1933,7 +2132,8 @@ function reviewerThreadStep(state: TicketState, runs: readonly RunRecord[], conf
   const mine = reviewerThreads(pr, runs, config);
   if (mine === undefined || mine.length === 0) return undefined;
   // The phone check isn't asked for here (#100): a push would void it, so the threads are dealt with first.
-  if (!mergeGate(state, runs, config, { threads: false, phoneCheck: false }).ok) return undefined;
+  // Nor is a hold on its paths (#177): a fix or a move doesn't merge anything.
+  if (!mergeGate(state, runs, config, { threads: false, phoneCheck: false, holdPaths: false }).ok) return undefined;
   const target = { issue: state.issue, pr: pr.number, sha: pr.headSha };
 
   const record = latestFollowUp(runs, pr.number);
@@ -2065,6 +2265,9 @@ function owedStep(event: Sweep, state: TicketState, runs: readonly RunRecord[], 
   } else {
     const thumbs = sweepThumbs(event, state, runs, config);
     if (thumbs !== undefined) return thumbs;
+    // The label added to a plan that was already waiting, or a read that failed when the plan was posted (#177).
+    const labelApproved = labelBuild(state, runs, config);
+    if (labelApproved?.action === "build") return labelApproved;
   }
   const labelled = sweepLabel(event, state, runs, config);
   if (labelled !== undefined) return labelled;
@@ -2424,15 +2627,16 @@ export function checkMerge(repo: string, state: TicketState, history: History, c
 }
 
 /**
- * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with, and
- * `phoneCheck: false` leaves out the phone check (#100), to ask whether it is all that is left. Nothing that merges uses
- * either: `checkMerge` and the decision to merge always run the whole gate.
+ * `threads: false` leaves out condition 3 only (#85), to ask whether the PR would merge once its threads are dealt with,
+ * `phoneCheck: false` leaves out the phone check (#100), to ask whether it is all that is left, and `holdPaths: false` the
+ * hold on an auto-approved PR's paths (#177), likewise. Nothing that merges uses any of them: `checkMerge` and the decision
+ * to merge always run the whole gate.
  */
 function mergeGate(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
-  options: { threads?: boolean; lastingOnly?: boolean; phoneCheck?: boolean } = {},
+  options: { threads?: boolean; lastingOnly?: boolean; phoneCheck?: boolean; holdPaths?: boolean } = {},
 ): MergeGate {
   const wait = (reason: string): MergeGate => ({ ok: false, reason, handback: false });
   const back = (reason: string): MergeGate => ({ ok: false, reason, handback: true });
@@ -2465,9 +2669,15 @@ function mergeGate(
   // 4. Within the review budget; an approve from the last allowed review counts.
   const rounds = trustedVerdicts(pr, runs, config).length;
   if (rounds > config.limits.maxPrRounds) return back(`${rounds} agent reviews were used (limit ${config.limits.maxPrRounds})`);
-  // 6. The build followed the latest launcher plan, approved by a person, and the issue body hasn't changed since.
+  // 6. The build followed the latest launcher plan, approved by a person or by the label, and the issue body hasn't changed
+  // since. A label that couldn't be read passes by itself, so `lastingOnly` skips it.
   const plan = planProblem(state, runs, config);
-  if (plan !== undefined) return back(plan);
+  if (plan !== undefined && !(plan.wait === true && options.lastingOnly === true)) return plan.wait === true ? wait(plan.reason) : back(plan.reason);
+  // The paths a person has to look at on an auto-approved PR (#177). `lastingOnly` skips it, as for the phone check.
+  if (options.lastingOnly !== true && options.holdPaths !== false) {
+    const hold = pathHold(state, runs, config, pr).kind;
+    if (hold !== "none") return wait(hold === "held" ? "approved, but it changes paths a person has to approve" : "approved, but its changed files couldn't be read yet");
+  }
   // The phone check, where the project holds for one (#100). Last, so anything else wrong is said first. `lastingOnly` skips
   // it: a fix pushes a new head, which needs its own check.
   if (options.lastingOnly !== true && options.phoneCheck !== false && phoneCheckHold(state, runs, config, pr) !== "none") {
@@ -2515,6 +2725,11 @@ function haltReason(
  */
 function approvalIndex(state: TicketState, runs: readonly RunRecord[]): number {
   const build = latestBuild(runs);
+  // The label (#177) approved what the plan step had read, so any `/stop` after that counts.
+  if (build?.approvedBy === "label") {
+    const pickup = runs.filter((run) => run.command === "pickup" && run.outcome === "done" && run.planId === build.planId).at(-1);
+    return state.comments.findIndex((comment) => comment.id === pickup?.seenCommentId);
+  }
   if (build?.triggerReactionId !== undefined) {
     return build.planId === undefined ? -1 : planIndexOf(state, runs, build.planId);
   }
@@ -2523,11 +2738,13 @@ function approvalIndex(state: TicketState, runs: readonly RunRecord[]): number {
 }
 
 /** Condition 6, as the reason it fails, or `undefined` when it holds. */
-function planProblem(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): string | undefined {
+function planProblem(state: TicketState, runs: readonly RunRecord[], config: DecideConfig): LabelProblem | undefined {
   const build = latestBuild(runs);
-  if (build === undefined) return "no launcher build is recorded for this ticket";
+  if (build === undefined) return { reason: "no launcher build is recorded for this ticket" };
   const plan = latestPlan(state, runs);
-  if (plan === undefined || build.planId !== plan.id) return "the build didn't follow the latest plan";
+  if (plan === undefined || build.planId !== plan.id) return { reason: "the build didn't follow the latest plan" };
+  // A build the label approved (#177) stands only while the label does. There is no comment or 👍 to read.
+  if (build.approvedBy === "label") return labelProblem(plan.id, state, runs, config);
   // A build a 👍 approved stands on what the ledger recorded: the launcher checked the reaction (a `+1` from an
   // allowlisted ID on this plan) before it started the build, and removing it afterwards takes nothing back (ADR 0010
   // condition 6, amended 2026-12-08). A `/approve` is read again, so deleting or editing it still stops the merge.
@@ -2540,10 +2757,11 @@ function planProblem(state: TicketState, runs: readonly RunRecord[], config: Dec
       command?.name !== "approve" ||
       (command.planId !== undefined && command.planId !== plan.id)
     ) {
-      return "the approval the build ran on is gone or isn't a person's /approve";
+      return { reason: "the approval the build ran on is gone or isn't a person's /approve" };
     }
   }
-  return planBodyProblem(plan.id, state, runs);
+  const body = planBodyProblem(plan.id, state, runs);
+  return body === undefined ? undefined : { reason: body };
 }
 
 /**

@@ -11,6 +11,7 @@ An agentic ticket-to-PR pipeline for a team of one. You label a GitHub issue, a 
 ```
 issue + label agent:build
   → ticket check → plan comment → you: /approve, or a 👍 on the plan
+     (or, opt-in, a label added beforehand approves a low-risk plan)
   → build, checks, self-check against the ticket, draft PR
   → the PR's checks finish (waited for up to 20 minutes)
   → reviewer pass ⇄ builder fixes   (max 5 reviews)
@@ -56,7 +57,7 @@ Every ticket, plan, PR description and review opens with **👀 Read this first*
 
 The launcher polls the repos in your project configs and carries each labelled ticket from plan to a merged PR. It posts as you (`auth: byo-token`), using the token `gh` keeps in your OS keyring. Its own merge step is the only automated merge (ADR 0010); agent runs never merge.
 
-The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head once its checks have finished (see "The review waits for checks"), and `/fix-review` works a `changes` verdict (at most `maxPrRounds` reviews, 5 by default) → the launcher merges an approved, green PR, after one extra fix (where a finding belongs in the PR) and a move of any reviewer findings still open to the project's rolling list (see "Review threads"), or after one fix of its failing checks (see "Failing checks on an approved head"). `Closes #N` in the PR closes the issue.
+The flow for one ticket: you add the trigger label → `/pickup` posts a plan → you comment `/approve` or put a 👍 on the plan comment → `/build` opens a draft PR → the reviewer reviews each new head once its checks have finished (see "The review waits for checks"), and `/fix-review` works a `changes` verdict (at most `maxPrRounds` reviews, 5 by default) → the launcher merges an approved, green PR, after one extra fix (where a finding belongs in the PR) and a move of any reviewer findings still open to the project's rolling list (see "Review threads"), or after one fix of its failing checks (see "Failing checks on an approved head"). `Closes #N` in the PR closes the issue. A project can also let a label approve a low-risk plan in advance (see "Auto-approval").
 
 **The review waits for checks ([ADR 0015](docs/decisions/0015-review-waits-for-checks.md)).** While a new head's checks are `pending`, no review starts. The checks-finished event or the sweep starts it once they end, and the reviewer makes each failing check a blocking finding, so a failure is fixed like any other. A head with no checks (`unknown`) is reviewed at once. The wait is capped at **20 minutes**, counted from the end of the latest `build`, `fix` or `sync` run, and **only the sweep applies the cap**: it looks every `sweepMinutes`, so expect up to about 25, and with `sweepMinutes: 0` there is no cap. A review started after the cap is logged as a `sweep rescue`. After a push by hand the latest run may be old, so the sweep may review before the checks end. Run `./scripts/update.sh` after upgrading, so the reviewer gets the new rule.
 
@@ -179,7 +180,7 @@ loginctl enable-linger "$USER"                              # keep it running wh
 
   | Command | Where | What it does |
   |---|---|---|
-  | `/approve` | issue | Builds the latest plan. |
+  | `/approve` | issue (PR conversation for a held auto-approved PR) | Builds the latest plan. On a PR held for its paths, releases that head (see "Auto-approval"). |
   | `/changes <text>` | issue | Asks for a new plan. |
   | `/stop` | issue only | Stops the ticket. |
   | `/checked` | PR conversation only | Confirms a phone check, for a project with `preview.holdForPhoneCheck` (see "Phone-app previews"). The comment must say exactly this. |
@@ -231,6 +232,26 @@ loginctl enable-linger "$USER"                              # keep it running wh
   **One or two platforms.** Write `phone.platform` and `phone.installedFingerprint` for one, or a `phone.platforms` list for one or both (see the example config). With two, both share `preview.minutes`: the first can use at most half of the time left when the phone part starts, so you may need to raise it. A launcher from before the list refuses a config that uses it, so go back to the single form before rolling back.
 
   **Limits.** The `eas update` flags and JSON were compared with the CLI's source, not with a real run; the other Expo commands and their output are written from memory. So try the preview against a throwaway Expo project before relying on it. Screens behind a login show the login page. Screenshots are visible to anyone who can see the repo, and stay on `krispy-previews` until you delete the branch. The project's `setup`, web export, fingerprint and bundle commands run as the launcher's user and without any token, as `setup` does; the PR's code is in them, so this is not a sandbox. `pnpm stats` leaves `preview` records out.
+- **Auto-approval (#177, [ADR 0020](docs/decisions/0020-auto-approval-label.md)).** Off by default. With `autoApprove` in a project's config, you can mark a small ticket so it is built without waiting for you:
+
+  ```yaml
+  autoApprove:
+    label: agent:auto          # not the trigger label
+    holdPaths:                 # at least one; a PR touching these waits for you
+      - "db/migrations/**"
+      - "src/auth/**"
+      - "src/payments/**"
+      - ".github/workflows/**"
+  ```
+
+  Add the label **before** the plan starts (or to a plan that is waiting), with the trigger label. Restart the launcher after changing the config.
+  - **When it builds.** The label was added by an ID in `commandUserIds`; the plan says it is fit (no question, no choice for you, no warning, only allowed commands); the issue wasn't edited after the label or after planning started; there is no `/stop` or `/changes`; and nobody outside `commandUserIds` has commented. Otherwise the plan waits, you are pinged, and `/approve` or a 👍 work as before. A read that failed only waits.
+  - **Taking it back.** `/stop` or removing the label prevents the build, and also the merge.
+  - **Held paths.** A PR from such a build that changes a file in `holdPaths` (old or new name), or whose file list can't be read in full, isn't merged. The launcher says so once. Comment exactly `/approve` **on the PR**, with nothing else in the comment, to release the head it named. A new push asks again, and deleting the comment before the merge takes it back. A phone check, if the project holds for one, is asked for after that. Fixes and syncs go on meanwhile.
+  - **Writing the globs.** They match file paths, so a folder needs `/**`: `src/auth` matches only a file of that name. A trailing `/`, a `.` or an empty segment (`./src`) is refused at start, as it could never match.
+  - **Seeing it.** The digest marks these tickets `auto-approved`.
+  - **Limits.** **Nobody reads the plan**, and "fit" is the planner's judgement of its own plan. Only the listed paths are held, so keep the list current. Without a ruleset protecting the default branch, a build nobody approved runs with a token that can push straight to it. In single-identity mode a run posts and labels as you; the deny list that stops it is best effort. With `sweepMinutes: 0`, a label added to a waiting plan isn't noticed until something else happens on the ticket.
+  - **Upgrading:** run `./scripts/update.sh`, which restarts the launcher and gets the new `/pickup` and `/build`. **Rolling back:** remove `autoApprove` from the config first, or an older launcher refuses it. A launcher with #116 keeps the new ledger records, won't merge a label-approved PR and leaves a held ticket alone; one from before #116 refuses `runs.json` and `active.json` (see "Rolling back").
 - **Stopping a ticket.** Comment `/stop` on the issue, or remove the trigger label. No further step starts on it: no build from an `/approve` or a 👍, no new plan from `/changes`, and no review, fix or merge. A run already in flight finishes. Only a `/stop` from an allowlisted ID counts, and only one posted after the latest plan (for `/approve` and `/changes`) or after the `/approve` the build ran on (for the PR steps; for a build a 👍 started, after the plan it was given on). To restart a stopped ticket that has no open PR, add the trigger label again: that starts a new plan, and the old `/stop` sits before it. A stopped ticket with an open PR is yours to finish. Undoing a merge is a normal revert PR.
 - **macOS** has no `systemd --user`; run `pnpm start` in a terminal or write a launchd plist. `install.sh` and `update.sh` are for the Linux service, so where the upgrade notes above say to run `update.sh`, use `git pull`, `./scripts/install-commands.sh`, and restart the launcher.
 

@@ -114,6 +114,25 @@ export function isOutOfScope(body: string): boolean {
   return fencedLines(body).some(({ text, fenced }) => !fenced && text.trim() === OUT_OF_SCOPE_MARKER);
 }
 
+/** The line a plan carries when its planner found nothing that needs a person first (#177). */
+export const AUTO_FIT_MARKER = "<!-- krispy:auto=fit -->";
+
+/**
+ * True when a plan comment says it may be auto-approved (#177): its last line is the plan marker, the line just above is
+ * `AUTO_FIT_MARKER`, and no other `krispy:auto` line sits outside fenced code. `unfit`, a missing, repeated or misplaced
+ * marker, and anything malformed are all `false`. Like the scope marker it is not a `Marker`, so it never stands in for
+ * a run's or a verdict's last marker.
+ *
+ * It says nothing about who wrote the text: `decide()` reads it only from the plan of a recorded `pickup` run.
+ */
+export function planFit(body: string): boolean {
+  const lines = fencedLines(body).filter(({ text }) => text.trim() !== "");
+  const [above, last] = [lines.at(-2), lines.at(-1)];
+  if (above === undefined || last === undefined || above.fenced || last.fenced) return false;
+  if (above.text.trim() !== AUTO_FIT_MARKER || lastMarker(last.text.trim(), "plan") === undefined) return false;
+  return lines.filter(({ text, fenced }) => !fenced && text.includes("krispy:auto")).length === 1;
+}
+
 /** The last marker of `kind` in `body`, if any. */
 export function lastMarker<K extends MarkerKind>(body: string, kind: K): Extract<Marker, { kind: K }> | undefined {
   const found = parseMarkers(body).filter((m): m is Extract<Marker, { kind: K }> => m.kind === kind);

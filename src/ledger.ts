@@ -62,6 +62,8 @@ const common = {
   issue: id,
   triggerCommentId: id.optional(),
   triggerReactionId: id.optional(),
+  // A `build` the auto-approval label approved (#177).
+  approvedBy: z.literal("label").optional(),
   retryCommentId: id.optional(),
   answerCommentIds: z.array(id).optional(),
   seenCommentId: id.optional(),

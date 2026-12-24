@@ -26,6 +26,10 @@ export interface FakeRepo {
   branches: Record<string, string>;
   /** Commit SHA to the PRs `GET /commits/{sha}/pulls` gives for it (#175). A SHA not listed is a 404. */
   commitPulls?: Record<string, unknown[]>;
+  /** Issue number to when its body was last edited (#177). Not listed is never edited. */
+  editedAts?: Record<number, string>;
+  /** PR number to what `GET /pulls/{n}/files` lists (#177). Its `changed_files` is a field of the pull itself. */
+  pullFiles?: Record<number, unknown[]>;
 }
 
 /** A review thread as a test lists it (#85). */
@@ -242,8 +246,11 @@ export class FakeGitHub implements GitHubClient {
       throw new GitHubApiError("HTTP 404", { method: "POST", path: "/graphql" }, 404);
     }
     this.calls.push(`graphql:${name}#${String(variables.number)}`);
-    if (!query.includes("reviewThreads")) throw new Error("fake GitHub: unexpected GraphQL query");
     if (this.failing.has(name)) throw new GitHubApiError("HTTP 500", { method: "POST", path: "/graphql" }, 500);
+    if (query.includes("lastEditedAt")) {
+      return schema.parse({ repository: { issue: { lastEditedAt: this.repo(name).editedAts?.[Number(variables.number)] ?? null } } });
+    }
+    if (!query.includes("reviewThreads")) throw new Error("fake GitHub: unexpected GraphQL query");
     const all = this.repo(name).threads[Number(variables.number)] ?? [];
     const start = variables.after === null || variables.after === undefined ? 0 : Number(variables.after);
     const nodes = all.slice(start, start + 100).map((thread, offset) => ({
@@ -307,6 +314,8 @@ export class FakeGitHub implements GitHubClient {
       if (found === undefined) throw new GitHubApiError("HTTP 404", { method: "GET", path: rest }, 404);
       return found;
     }
+    const files = /^\/pulls\/(\d+)\/files$/.exec(rest);
+    if (files !== null) return page(repo.pullFiles?.[Number(files[1])] ?? [], query);
     const commitPulls = /^\/commits\/([0-9a-f]+)\/pulls$/.exec(rest);
     if (commitPulls !== null) {
       const found = repo.commitPulls?.[commitPulls[1] ?? ""];
