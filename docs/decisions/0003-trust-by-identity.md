@@ -52,7 +52,8 @@ For a project with `autoApprove` only ([0020](0020-auto-approval-label.md)).
 
 - The auto-approval label counts as approval when its **latest adder's numeric ID** is in `commandUserIds`. An unknown adder approves nothing.
 - The fit marker in the plan is text a run wrote, so it approves nothing alone. It is read only from the latest plan a launcher `pickup` run posted.
-- A bare `/approve` on the PR conversation releases the PR head that the launcher's held-paths message named. It is the one place `/approve` counts on a PR. Like `/checked` it isn't recorded, so deleting it takes it back.
+- **No self-approval by label.** As for a 👍, a run could add the label as the human and nothing records who did. So every run is denied `Bash(gh issue edit:*)`, `Bash(gh pr edit:*)`, `Bash(gh api *labels*)`, `Bash(gh api *addLabelsToLabelable*)` and `Bash(gh api *labelIds*)` (`deniedToolsFor`), which also stops a run reading labels through `gh api`. **Best effort**, as for reactions above.
+- A comment on the PR conversation that is only `/approve` releases the PR head that the launcher's held-paths message named. It is the one place `/approve` counts on a PR. Like `/checked` it isn't recorded, so deleting it takes it back.
 
 ## Amendment, 2026-12-13: `/retry` and `/answer`
 

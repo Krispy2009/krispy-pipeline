@@ -48,7 +48,9 @@ const comment = (commentId: number, issue: number): LauncherEvent => ({
 
 const planRun: RunRecord = { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY, startedAt: AT, finishedAt: AT };
 
-async function rig(seed: { state?: TicketState; runs?: RunRecord[]; claims?: Claim[]; deps?: Partial<LauncherDeps> } = {}) {
+async function rig(
+  seed: { state?: TicketState; runs?: RunRecord[]; claims?: Claim[]; deps?: Partial<LauncherDeps>; setup?: (tracker: FakeTracker) => void } = {},
+) {
   const trace: string[] = [];
   const logs: string[] = [];
   const tracker = new FakeTracker(trace);
@@ -59,6 +61,7 @@ async function rig(seed: { state?: TicketState; runs?: RunRecord[]; claims?: Cla
   const source = new FakeSource();
   tracker.states.set(7, seed.state ?? ticket());
   tracker.labelledBys.set(7, { name: "agent:auto", actorId: HUMAN, at: AT });
+  seed.setup?.(tracker);
   ledger.runs.push(...(seed.runs ?? []));
   active.claims.push(...(seed.claims ?? []));
   const launcher = createLauncher({
@@ -130,6 +133,57 @@ describe("auto-approval: through the launcher", () => {
     expect(made.commands()).toEqual(["pickup"]);
     expect(made.active.claims).toEqual([]);
     expect(made.notifier.kinds()).toEqual(["plan"]);
+    await made.launcher.stop();
+  });
+
+  const restartClaim: Claim = {
+    runId: "r1",
+    key: `${REPO}:7:build:${PLAN}:`,
+    repo: REPO,
+    issue: 7,
+    command: "build",
+    state: "queued",
+    attempt: 1,
+    machine: "m",
+    queuedAt: AT,
+    planId: PLAN,
+    approvedBy: "label",
+  };
+
+  it("keeps the claim when the check just before the build can't be read, and builds once it can", async () => {
+    const made = await rig({ deps: { recoveryRetryMs: 5 } });
+    plans(made);
+    const claim = made.active.claim.bind(made.active);
+    made.active.claim = async (next) => {
+      if (next.command === "build") made.tracker.editedAts.set(7, new Error("GitHub is down"));
+      return claim(next);
+    };
+    await run(made.launcher);
+    expect(made.commands()).toEqual(["pickup"]);
+    expect(made.active.claims).toMatchObject([{ command: "build", approvedBy: "label" }]);
+    expect(made.notifier.kinds()).not.toContain("plan");
+
+    made.tracker.editedAts.clear();
+    await new Promise<void>((resolve) => setTimeout(resolve, 30));
+    await settle();
+    expect(made.commands()).toEqual(["pickup", "build"]);
+    await made.launcher.stop();
+  });
+
+  it.each([
+    ["the edit time", (tracker: FakeTracker) => void tracker.editedAts.set(7, new Error("down"))],
+    ["who added the label", (tracker: FakeTracker) => void tracker.labelledBys.set(7, new Error("down"))],
+  ])("keeps a cut-off build when %s can't be read after a restart", async (_case, setup) => {
+    const made = await rig({
+      state: ticket({ comments: [planComment()] }),
+      runs: [planRun],
+      claims: [{ ...restartClaim, state: "running", startedAt: AT }],
+      setup,
+    });
+    await settle();
+    expect(made.commands()).toEqual([]);
+    expect(made.active.claims).toHaveLength(1);
+    expect(made.ledger.runs.at(-1)).toMatchObject({ command: "build", outcome: "cancelled", approvedBy: "label" });
     await made.launcher.stop();
   });
 

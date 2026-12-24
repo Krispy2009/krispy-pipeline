@@ -206,6 +206,21 @@ describe("auto-approval restarts", () => {
     expect(checkResume(claim, ticket({ labels: ["agent:build"] }), planned, config).action).toBe("drop");
   });
 
+  it.each([
+    ["the label's facts", { unreadable: true as const }],
+    ["the edit time", { labelledBy: { actorId: HUMAN, at: LABELLED_AT } }],
+  ])("keeps a claim and a second try for later when %s couldn't be read", (_case, autoApprove) => {
+    const state = ticket({ autoApprove });
+    expect(checkResume(claim, state, planned, config).action).toBe("later");
+    expect(checkAutoRetry(failed, state, [...planned, failed], config).action).toBe("later");
+  });
+
+  it("doesn't wait for a read once the ticket is stopped", () => {
+    const state = ticket({ autoApprove: { unreadable: true }, comments: [plan(), comment(501, "/stop")] });
+    expect(checkResume(claim, state, planned, config).action).toBe("drop");
+    expect(checkAutoRetry(failed, state, [...planned, failed], config).action).not.toBe("later");
+  });
+
   it("uses a person's approval over the label", () => {
     const state = ticket({ comments: [plan(), comment(501, "/approve")] });
     const verdict = checkResume(claim, state, planned, config);
@@ -308,6 +323,7 @@ describe("hold paths", () => {
     it.each([
       ["from another ID", comment(901, "/approve", STRANGER)],
       ["naming a plan", comment(901, `/approve ${PLAN}`)],
+      ["with a condition under it", comment(901, "/approve\nbut fix the migration first")],
       ["posted before the message", comment(899, "/approve")],
     ])("isn't released by one %s", (_case, posted) => {
       expect(gate(after(posted)).ok).toBe(false);
@@ -326,7 +342,7 @@ describe("hold paths", () => {
       expect(gate(state, [...history, reviewRun(2, SHA_B)]).ok).toBe(false);
     });
 
-    it.each(["/approve.", `/approve ${PLAN}`])("answers %s once on a held PR", (body) => {
+    it.each(["/approve.", `/approve ${PLAN}`, "/approve\nbut fix the migration first"])("answers %s once on a held PR", (body) => {
       const state = after(comment(901, body));
       const decision = decide(onPr(901), state, history, config);
       expect(decision).toMatchObject({ action: "reply", pr: PR, retryCommentId: 901 });

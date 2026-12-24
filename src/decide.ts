@@ -363,7 +363,7 @@ function onComment(
     if (missed === "retry" || missed === "answer") return onNearMiss(missed, comment, state, runs, config, true);
     // A bare `/approve` releases a PR held for its paths (#177). The merge gate reads it, so this only asks the gate again.
     if (config.autoApprove !== undefined && (command?.name === "approve" || missed === "approve")) {
-      if (command?.name === "approve" && command.planId === undefined) return onVerdict(state, runs, config, { allowFix: false });
+      if (releasesHold(comment.body)) return onVerdict(state, runs, config, { allowFix: false });
       if (state.pr === undefined || pathHold(state, runs, config, state.pr).kind !== "held") return ignore("this PR isn't held for its paths");
       return onNearMiss("approve", comment, state, runs, config, true, HELD_APPROVE_REPLY);
     }
@@ -599,6 +599,9 @@ function restartPickup(
  */
 type Approval = { triggerCommentId: number } | { triggerReactionId: number } | { approvedBy: "label" };
 
+/** No person's approval stands, and the label's couldn't be checked: nothing is concluded from it (#177). */
+type Unchecked = { unchecked: string };
+
 /**
  * The approval of `plan` that still stands, for a restarted build to carry. First the one a build of this plan ran on,
  * newest first: a 👍 stands as recorded (ADR 0010 amendment); a `/approve` must still be a person's, for this plan. A
@@ -610,7 +613,7 @@ function standingApproval(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
-): Approval | undefined {
+): Approval | Unchecked | undefined {
   const launcher = postedByLauncher(runs);
   const approves = (found: Comment | undefined): found is Comment => {
     const parsed = found === undefined ? undefined : parseCommand(found.body);
@@ -630,7 +633,9 @@ function standingApproval(
   if (standing !== undefined) return { triggerCommentId: standing.id };
   const thumbs = state.comments[plan.index]?.reactions?.find((reaction) => reaction.content === "+1" && isAllowlisted(config, reaction.userId));
   if (thumbs !== undefined) return { triggerReactionId: thumbs.id };
-  return labelApproval(plan, state, runs, config) === undefined ? { approvedBy: "label" } : undefined;
+  const problem = labelApproval(plan, state, runs, config);
+  if (problem === undefined) return { approvedBy: "label" };
+  return problem.wait === true ? { unchecked: problem.reason } : undefined;
 }
 
 function restartBuild(
@@ -640,6 +645,7 @@ function restartBuild(
   state: TicketState,
   runs: readonly RunRecord[],
   config: DecideConfig,
+  unchecked: Say = say,
 ): Decision {
   const plan = latestPlan(state, runs);
   if (plan === undefined) return say("there is no plan from a launcher run to build");
@@ -649,6 +655,9 @@ function restartBuild(
   const stuck = runs.filter((run) => run.command === "build").at(-1);
   if (stuck?.planId !== plan.id) return say(`the build ran on an older plan than the latest one, ${plan.id}, so this build can't be restarted`);
   const approval = standingApproval(plan, state, runs, config);
+  if (approval !== undefined && "unchecked" in approval) {
+    return unchecked(`${approval.unchecked}, so plan ${plan.id} isn't built. Try again in a few minutes`);
+  }
   if (approval === undefined) {
     return say(`plan ${plan.id} has no approval that still stands, so it isn't built. Comment /approve on it, or give it a 👍`);
   }
@@ -752,7 +761,8 @@ function restartSync(
 export type Resume =
   | { action: "run"; answerCommentIds: number[]; triggerCommentId?: number; triggerReactionId?: number; approvedBy?: "label" }
   | { action: "drop"; reason: string }
-  | { action: "handback"; reason: string };
+  | { action: "handback"; reason: string }
+  | { action: "later"; reason: string };
 
 const BUILD_PR_OPENED =
   "the build was cut off after it opened its PR, so it isn't built again, and the launcher won't merge that PR because no " +
@@ -779,6 +789,7 @@ export function interruptedReason(command: Claim["command"], why: "twice" | "pro
  * - `handback`: it can't be run again safely, and a person is told. A build whose PR is already open, or a build of an
  *   edited issue whose approval the ledger already holds a (cancelled) build for, which nothing else would answer.
  * - `run`: go ahead, with the answers that still stand and, for a build, the approval that stands now.
+ * - `later`: the auto-approval label couldn't be checked, so the claim is kept and looked at again (#177).
  */
 export function checkResume(claim: Claim, state: TicketState, history: History, config: DecideConfig): Resume {
   const drop = (reason: string): Resume => ({ action: "drop", reason });
@@ -819,6 +830,7 @@ export function checkResume(claim: Claim, state: TicketState, history: History, 
       }
       const approval = standingApproval(plan, state, runs, config);
       if (approval === undefined) return drop(`plan ${plan.id} has no approval that still stands`);
+      if ("unchecked" in approval) return { action: "later", reason: approval.unchecked };
       const next = approveLatestPlan(plan, state, runs, config, approval);
       // An edited issue is told to a person (#106) only when the ledger already holds a build for this plan (a clean stop wrote a
       // cancelled one): then neither the event path nor the sweep would ever answer it, and no PR is opened for the merge gate to
@@ -1454,6 +1466,8 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
   if (event.mayRetry === true && record !== undefined) {
     const again = checkAutoRetry(record, state, runs, config);
     if (again.action === "retry") return again.decision;
+    // The launcher keeps the claim and looks again after its wait, so nothing is started or said now (#177).
+    if (again.action === "later") return { action: "build", reason: again.reason, issue: state.issue };
   }
   // The run that just failed was the launcher's own second try (#110), so the person is told it was tried twice.
   const twice = record?.autoRetry === true;
@@ -1505,7 +1519,8 @@ function onFailedRun(event: RunFinished, state: TicketState, runs: readonly RunR
  * - `retry`: the step again, as `decision` says;
  * - `stopped`: it would be, but a person stopped the ticket (or it is closed, or lost its label), so nothing is started;
  * - `superseded`: the ticket has moved on (a later step ran, or the PR head moved), so nothing is started;
- * - `no`: a person is told, as for any failed run.
+ * - `no`: a person is told, as for any failed run;
+ * - `later`: the auto-approval label couldn't be checked, so the try is still owed (#177).
  *
  * Right after the failure, `superseded` is told like `no`. After the wait it is dropped without a word, because a comment
  * about the old step would only mislead.
@@ -1514,7 +1529,8 @@ export type AutoRetry =
   | { action: "retry"; decision: Decision }
   | { action: "stopped"; reason: string }
   | { action: "superseded"; reason: string }
-  | { action: "no"; reason: string };
+  | { action: "no"; reason: string }
+  | { action: "later"; reason: string };
 
 /**
  * Whether the recorded run `run` gets one more try by itself. The code must be one that may pass, `run` must be the
@@ -1549,12 +1565,16 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
   const by = "the launcher's second try";
   const say: Say = (reason) => ({ action: "reply", reason });
   let decision: Decision;
+  let unchecked: string | undefined;
   switch (run.command) {
     case "pickup":
       decision = restartPickup(base, by, say, run, state, runs, config);
       break;
     case "build":
-      decision = restartBuild(base, by, say, state, runs, config);
+      decision = restartBuild(base, by, say, state, runs, config, (reason) => {
+        unchecked = reason;
+        return say(reason);
+      });
       break;
     case "review":
       decision = restartReview(base, by, say, state, runs, config);
@@ -1568,6 +1588,7 @@ export function checkAutoRetry(run: RunRecord, state: TicketState, history: Hist
     default:
       return no("this run doesn't lead to a next step");
   }
+  if (unchecked !== undefined) return { action: "later", reason: unchecked };
   if (decision.action === "ignore") return { action: "stopped", reason: decision.reason };
   if (decision.action !== run.command) return no(decision.reason);
   if (run.command === "build" && decision.planId !== run.planId) return no("the plan changed");
@@ -1947,9 +1968,14 @@ function pathHold(state: TicketState, runs: readonly RunRecord[], config: Decide
   return globs.length === 0 ? { kind: "none" } : { kind: "held", globs };
 }
 
+/** As for `/checked` (#100), the whole comment: an `/approve` with a condition written under it releases nothing. */
+function releasesHold(body: string): boolean {
+  return body.trim() === "/approve";
+}
+
 /**
- * Whether a person released the hold on the PR's current head: a bare `/approve` on the PR conversation, from an allowlisted
- * numeric ID, that no launcher run posted and that wasn't answered as a mistyped command. As for `/checked` (#100), it
+ * Whether a person released the hold on the PR's current head: a comment on the PR conversation that is only `/approve`, from
+ * an allowlisted numeric ID, that no launcher run posted and that wasn't answered as a mistyped command. As for `/checked` (#100), it
  * counts for the head the newest hold message before it names, and it is read from the PR as it is now.
  */
 function pathsReleased(state: TicketState, runs: readonly RunRecord[], config: DecideConfig, pr: PrState): boolean {
@@ -1959,8 +1985,7 @@ function pathsReleased(state: TicketState, runs: readonly RunRecord[], config: D
   });
   const launcher = postedByLauncher(runs);
   return (pr.comments ?? []).some((comment) => {
-    const command = parseCommand(comment.body);
-    if (command?.name !== "approve" || command.planId !== undefined || !isHumanCommand(comment, launcher, config)) return false;
+    if (!releasesHold(comment.body) || !isHumanCommand(comment, launcher, config)) return false;
     if (runs.some((run) => run.retryCommentId === comment.id)) return false;
     const before = anchors.filter((anchor) => anchor.id < comment.id).sort((a, b) => a.id - b.id);
     return before.at(-1)?.head === pr.headSha;

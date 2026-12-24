@@ -1,6 +1,6 @@
 import { normalize } from "node:path";
 import { z } from "zod";
-import { pathGlob } from "../path-glob.js";
+import { pathGlob, repoPath } from "../path-glob.js";
 
 /**
  * The optional `preview` block of a project config (#96). A project without it behaves exactly as before. Everything in it
@@ -24,7 +24,7 @@ export const screenSchema = z.strictObject({ name: screenName, path: screenPath 
 const webSchema = z.strictObject({
   /** Exports the web build into `outputDir`. Run in the PR's worktree, without the Expo token. */
   command: z.string().min(1).default("npx expo export --platform web"),
-  outputDir: pathGlob.refine((dir) => !dir.includes("*") && !dir.includes("?"), "must be a plain folder").default("dist"),
+  outputDir: repoPath.refine((dir) => !dir.includes("*") && !dir.includes("?"), "must be a plain folder").default("dist"),
   screens: z.array(screenSchema).min(1),
   viewport: z.strictObject({ width: z.number().int().min(200).max(4000), height: z.number().int().min(200).max(4000) }).default({ width: 390, height: 844 }),
   /** The Chromium or Chrome binary. The launcher downloads none. */

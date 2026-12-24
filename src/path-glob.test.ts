@@ -26,7 +26,7 @@ describe("matchesGlob", () => {
 });
 
 describe("pathGlob", () => {
-  it.each(["/abs/**", "../up", "a/../b", "back\\slash", ""])("refuses %j", (glob) => {
+  it.each(["/abs/**", "../up", "a/../b", "back\\slash", "", "src/auth/", "./src/auth/**", "src/./auth", "src//auth", "."])("refuses %j", (glob) => {
     expect(pathGlob.safeParse(glob).success).toBe(false);
   });
 });

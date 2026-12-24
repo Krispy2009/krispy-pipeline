@@ -546,17 +546,25 @@ export function createLauncher(deps: LauncherDeps): Launcher {
   /**
    * A build the auto-approval label approved (#177) is checked once more just before it starts: it may have waited in the
    * queue, and nobody read its plan. Returns what to run it with, the approval being whichever stands now (a person's
-   * wins), or `undefined` when it must not start.
+   * wins), `undefined` when it must not start, or `"later"` when that couldn't be checked and the claim is to be kept.
    */
-  async function stillApproved(project: Project, claim: Claim, decision: Decision): Promise<{ claim: Claim; decision: Decision } | undefined> {
+  async function stillApproved(
+    project: Project,
+    claim: Claim,
+    decision: Decision,
+  ): Promise<{ claim: Claim; decision: Decision } | "later" | undefined> {
     const where = { repo: claim.repo, issue: claim.issue };
     let verdict: ReturnType<typeof checkResume>;
     try {
       const fresh = await readTicket(tracker, claim.repo, claim.issue, project);
       verdict = checkResume(claim, fresh, await ledger.load(), project);
     } catch (error) {
-      log.warn("couldn't check an auto-approved build before starting it, so it isn't started", { ...where, error });
-      return undefined;
+      log.warn("couldn't check an auto-approved build before starting it; it is looked at again later", { ...where, error });
+      return "later";
+    }
+    if (verdict.action === "later") {
+      log.warn(`an auto-approved build is looked at again later: ${verdict.reason}`, where);
+      return "later";
     }
     if (verdict.action !== "run") {
       log.info(`an auto-approved build isn't started: ${verdict.reason}`, { mark: "ignore", ...where });
@@ -586,6 +594,13 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     let claim = held;
     if (command === "build" && claim.approvedBy === "label") {
       const checked = await stillApproved(project, claim, decision);
+      if (checked === "later") {
+        // The claim stays on file, and is looked at again as one whose ticket couldn't be read is.
+        unsettled.push(claim);
+        recorded();
+        armRecoveryRetry();
+        return;
+      }
       if (checked === undefined) {
         await release(claim, "a build that is no longer approved");
         recorded();

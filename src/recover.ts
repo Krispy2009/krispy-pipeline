@@ -20,7 +20,8 @@ import type { Tracker } from "./tracker.js";
  *    without a word on a stopped ticket or one that has moved on (a later step, a new PR head), or dropped with the usual
  *    hand-back;
  * 2. a step that had started: the Claude process it left, if any, is stopped first, and a `cancelled` record is written;
- * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped;
+ * 3. the ticket is read again and the step checked against it (`checkResume`): if it no longer makes sense, it is dropped,
+ *    and if the auto-approval label couldn't be checked, the claim stays on file and is looked at again (#177);
  * 4. a person is told, once, when the step was cut off a second time, when its Claude process couldn't be settled, or when
  *    a build had already opened its PR, or a build was cut off cleanly and the issue was edited since (a queued build of an
  *    edited issue is dropped instead: the sweep answers that approval);
@@ -71,6 +72,7 @@ function cancelledRecord(claim: Claim): RunRecord {
     ...(claim.command === "pickup" && claim.seenCommentId !== undefined ? { seenCommentId: claim.seenCommentId } : {}),
     ...(claim.answerCommentIds === undefined || claim.answerCommentIds.length === 0 ? {} : { answerCommentIds: [...claim.answerCommentIds] }),
     ...(claim.command === "build" && claim.planId !== undefined ? { planId: claim.planId } : {}),
+    ...(claim.command === "build" && claim.approvedBy !== undefined ? { approvedBy: claim.approvedBy } : {}),
     ...(claim.headSha === undefined ? {} : { headSha: claim.headSha }),
     ...(claim.command !== "sync" || claim.baseSha === undefined ? {} : { baseSha: claim.baseSha }),
     ...(claim.autoRetry === true ? { autoRetry: true as const } : {}),
@@ -162,6 +164,10 @@ async function recoverOne(deps: RecoverDeps, claim: Claim): Promise<Resumed | "d
     await active.finish(claim.runId);
     return "done";
   }
+  if (verdict.action === "later") {
+    log.warn(`a claim left behind is looked at again later: ${verdict.reason}`, where);
+    return "later";
+  }
 
   // 4. A person is told once, and the claim goes with it. The record names the run, so a crash in between can't tell
   // them twice. It has no head SHA, so it isn't taken for the hand-back of a PR whose reviews ran out.
@@ -251,6 +257,10 @@ async function retryOne(
     return "later";
   }
   const again = checkAutoRetry(ended, state, history, project);
+  if (again.action === "later") {
+    log.warn(`a failed step is looked at again later: ${again.reason}`, where);
+    return "later";
+  }
   if (again.action === "retry") {
     const { decision } = again;
     const approved = decision.triggerCommentId !== undefined || decision.triggerReactionId !== undefined || decision.approvedBy !== undefined;

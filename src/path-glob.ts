@@ -5,12 +5,21 @@ import { z } from "zod";
  * `**` is any folders, `*` stays inside one folder, `?` is one character, and nothing else is special.
  */
 
-/** A glob over repo paths. No absolute path, no `..`, no backslash. `*`, `**` and `?` are the only wildcards. */
-export const pathGlob = z
+/** A path or glob inside the repo. No absolute path, no `..`, no backslash. */
+export const repoPath = z
   .string()
   .min(1)
   .regex(/^[A-Za-z0-9._@~/*?-]+$/, "unsupported character in glob")
   .refine((glob) => !glob.startsWith("/") && !glob.split("/").includes(".."), "must be relative and stay inside the repo");
+
+/**
+ * A glob matched against git's file paths. `*`, `**` and `?` are the only wildcards. Git paths have no `.` or empty
+ * segment, so a glob with one (`./src/**`, `src/auth/`) could never match: it is refused rather than holding nothing.
+ */
+export const pathGlob = repoPath.refine(
+  (glob) => glob.split("/").every((part) => part !== "" && part !== "."),
+  "must name files: no trailing /, no . and no empty segment (use folder/** for a folder)",
+);
 
 function globToRegExp(glob: string): RegExp {
   let out = "";

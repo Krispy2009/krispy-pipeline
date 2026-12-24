@@ -1159,6 +1159,9 @@ describe("LocalRunner", () => {
       ["a review-only step", ["Bash(gh api *resolveReviewThread*)"]],
       ["adding a reaction", ["Bash(gh api *reactions*)"]],
       ["adding a reaction through GraphQL", ["Bash(gh api *addReaction*)"]],
+      ["editing an issue's labels", ["Bash(gh issue edit:*)"]],
+      ["editing a PR's labels", ["Bash(gh pr edit:*)"]],
+      ["adding a label through the API", ["Bash(gh api *labels*)"]],
       ["a blank rule", ["Read", "  "]],
     ])("refuses to start with %s, before anything is created", async (_name, allowedTools) => {
       await expect(runner().run(pickup({ project: project({ allowedTools }) }), never)).rejects.toThrow(RunnerConfigError);
@@ -1298,6 +1301,21 @@ describe("LocalRunner", () => {
 
     it.each(["pickup", "build", "review", "fix"] as const)("denies adding a reaction to a %s run, through deniedToolsFor", (command) => {
       for (const attempt of addThumb) expect(denies(attempt, deniedToolsFor(command)), attempt).toBe(true);
+    });
+
+    // The auto-approval label approves a plan (#177), so no run may add one.
+    const addLabel = [
+      "gh issue edit 12 --add-label agent:auto",
+      "gh pr edit 32 --add-label agent:auto",
+      'gh api repos/acme/widgets/issues/12/labels -f "labels[]=agent:auto"',
+      'gh api -X POST repos/acme/widgets/issues/12/labels -f "labels[]=agent:auto"',
+      'gh api repos/acme/widgets/issues/12 -f "labels[]=agent:auto"',
+      "gh api graphql -f query='mutation { addLabelsToLabelable(input: {labelableId: \"I_x\", labelIds: [\"LA_x\"]}) { clientMutationId } }'",
+      "gh api graphql -f query='mutation { updateIssue(input: {id: \"I_x\", labelIds: [\"LA_x\"]}) { clientMutationId } }'",
+    ];
+
+    it.each(["pickup", "build", "review", "fix", "sync"] as const)("denies adding a label to a %s run", (command) => {
+      for (const attempt of addLabel) expect(denies(attempt, deniedToolsFor(command)), attempt).toBe(true);
     });
 
     it("doesn't let the reviewer's own commands be caught by the reaction rules", () => {

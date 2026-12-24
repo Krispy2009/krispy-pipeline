@@ -25,7 +25,7 @@ A label-approved build is recorded with `approvedBy: "label"`. It is checked aga
 
 **The merge** of such a build asks the label again, in place of an approval comment: the label is still on the issue and its latest adder is allowlisted, the issue is unedited as above, and no `/stop` or `/changes` came since. A removed label or another adder is handed back. A read that failed only waits.
 
-**Held paths.** An auto-approved PR that changes a file matching `holdPaths`, under its old or new name, isn't merged by itself. Nor is one whose list of files can't be known to be complete. The launcher says so once per PR and head (a hand-back of kind `hold-paths`), naming the globs from the config and never a file. A bare `/approve` on the PR conversation, from an allowlisted ID and posted after that message, releases that head only. Fixes, conflict repairs and moved findings don't wait for it. A phone check ([0012](0012-phone-app-previews.md)) is asked for after the release.
+**Held paths.** An auto-approved PR that changes a file matching `holdPaths`, under its old or new name, isn't merged by itself. Nor is one whose list of files can't be known to be complete. The launcher says so once per PR and head (a hand-back of kind `hold-paths`), naming the globs from the config and never a file. A comment on the PR conversation that is only `/approve`, from an allowlisted ID and posted after that message, releases that head only. Fixes, conflict repairs and moved findings don't wait for it. A phone check ([0012](0012-phone-app-previews.md)) is asked for after the release.
 
 ## Consequences
 
@@ -33,6 +33,6 @@ A label-approved build is recorded with `approvedBy: "label"`. It is checked aga
 - **The hold is by path only.** A risky change in a file the list doesn't name merges by itself. The list is the project's to keep.
 - **Text is still the way in.** The label covers the body as it was when the label was added. An edit, or a stranger's comment, stops the approval.
 - **A protected default branch matters more** ([0010](0010-launcher-merges.md)). Without a ruleset, a build nobody approved in person runs with a token that can push straight to the default branch.
-- **One identity is weaker.** In BYO-token mode a run posts and labels as you, so a run allowed `gh api` could add the label to another ticket. The runner's deny list is best effort. Separate Apps ([0017](0017-three-github-apps.md)) close this.
+- **One identity is weaker.** In BYO-token mode a run posts and labels as you, so a run allowed `gh api` could add the label to another ticket. The runner's deny list refuses the usual ways of adding a label ([0003](0003-trust-by-identity.md)), but it is best effort. Separate Apps ([0017](0017-three-github-apps.md)) close this.
 - Adding the label to a plan that is already waiting approves it, at the next sweep. With `sweepMinutes: 0` it isn't noticed until something else decides the ticket.
 - **Rolling back:** remove `autoApprove` first, because an older launcher refuses a config with the key. The ledger and `active.json` gain `approvedBy`, and the ledger a `hold-paths` hand-back kind. A launcher with #116 keeps those records, ignores `approvedBy` (so it won't merge a label-approved PR) and leaves a ticket with a `hold-paths` record alone. One from before #116 refuses the files.
