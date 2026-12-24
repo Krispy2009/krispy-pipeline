@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { activePath, createActiveStore, type ActiveStore } from "./active.js";
+import type { RepoActivity } from "./activity.js";
 import { awaitingApproval } from "./awaiting.js";
 import { configDir, loadProjects, type Project } from "./config.js";
 import type { EventSource } from "./events.js";
@@ -21,6 +22,7 @@ import { CommandNotifier } from "./runners/notify.js";
 import { cursorPath } from "./sources/cursor.js";
 import { createPollingSource } from "./sources/polling.js";
 import type { Tracker } from "./tracker.js";
+import { GitHubActivity } from "./trackers/github-activity.js";
 import { GitHubTracker } from "./trackers/github.js";
 import { readVersion, type Version } from "./version.js";
 
@@ -136,6 +138,12 @@ export function checkParts(env: NodeJS.ProcessEnv): {
     allowsChecksLog,
     checksLogRule: CHECKS_LOG_RULE,
   };
+}
+
+/** The concrete part `pnpm velocity` (#184) reads GitHub with, on the token the launcher reads. */
+export function velocityParts(env: NodeJS.ProcessEnv): { activity: RepoActivity } {
+  const client = createGitHubClient({ tokens: new GhCliTokenProvider(undefined, env) });
+  return { activity: new GitHubActivity(client) };
 }
 
 /**
