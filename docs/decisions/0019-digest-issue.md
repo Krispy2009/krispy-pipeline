@@ -22,5 +22,5 @@
 - It knows what the launcher wrote down, as `pnpm status` does: a PR merged by hand isn't listed, and a ticket stopped with `/stop` or unlabelled can stay until its last run is 30 days old.
 - In `byo-token` mode the launcher and the person share a user ID, so an issue the person writes that ends with the marker can be taken for the digest and overwritten.
 - If someone removes the marker, the launcher restores it at its next edit while it is running. After a restart it can't find the issue and creates a new one.
-- `GET /user` identifies a person's token. In `app` mode ([0017](0017-three-github-apps.md), proposed) the launcher bot's configured user ID has to be used instead.
+- `GET /user` identifies a person's token. In `app` mode ([0017](0017-three-github-apps.md), proposed) the launcher bot's configured user ID has to be used instead. That work is part of item 4 in section 7 of ADR 0017 (#181).
 - A launcher from before this change refuses a project config with `digest`, so remove the line before rolling back.

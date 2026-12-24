@@ -111,7 +111,7 @@ The effect: only the launcher bot (and, if listed, the person) can move the defa
 1. **Try it on a throwaway repo (a person, with notes).** Create the three Apps and both rulesets and settle what the documentation didn't: the list under "Not checked" below.
 2. **An App token provider.** Reads a key from the keyring, signs the JWT, gets an installation token for one repo and a permission set, keeps the launcher's own until five minutes before it expires. Behind `TokenProvider`; tests use a fake GitHub.
 3. **Config.** The `apps` block in `launcher.yaml`, the two new bot IDs, the start-up checks in sections 2, 4 and 6, and the `byo-token` default.
-4. **The launcher acts as the launcher bot** for a project in `app` mode: polling, the tracker's writes, the merge, the preview.
+4. **The launcher acts as the launcher bot** for a project in `app` mode: polling, the tracker's writes, the merge, the preview. The tracker's lookups of the launcher's own issues and comments (`findDigest`, `findFindingsList`, `findMovedComment` and `findOpenedIssue`) compare the author with the configured `launcherBotUserId` instead of asking `GET /user`, which identifies a person's token (#181).
 5. **`LocalRunner` accepts `app` mode.** A token per run for the step's role, in the run's environment, with the bot as git author.
 6. **`decide()` uses the author** for plans and for "the reviewer's own thread", in `app` mode only.
 7. **Setup guide and checks.** README sections for the Apps, the keyring entries, both rulesets and the move; `pnpm check-project` (#117) checks each.
