@@ -26,6 +26,15 @@ const claim = (over: Partial<Claim> = {}): Claim => ({
   queuedAt: "2026-12-13T10:00:00.000Z",
   ...over,
 });
+describe("approvedBy (#177)", () => {
+  it("keeps a label approval through a requeue, and refuses any other value", () => {
+    const built = checkClaim(claim({ command: "build", approvedBy: "label" }));
+    expect(requeue(built, { runId: "run-2" }).approvedBy).toBe("label");
+    expect(requeue(built, { runId: "run-2", approvedBy: undefined })).not.toHaveProperty("approvedBy");
+    expect(() => checkClaim(claim({ approvedBy: "person" as unknown as "label" }))).toThrow(ActiveStoreError);
+  });
+});
+
 /** A claim with every field a claim can hold. */
 const full = (): Claim =>
   claim({

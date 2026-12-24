@@ -315,6 +315,19 @@ describe("promptFor", () => {
     );
   });
 
+  describe("a label-approved build (#177)", () => {
+    it("gets the fixed word right after the issue number", () => {
+      expect(promptFor({ command: "build", ticket: 12, approvedBy: "label" })).toBe("/build 12 approved=label");
+      expect(promptFor({ command: "build", ticket: 12, approvedBy: "label", answerCommentIds: [501] }, "restored", true)).toBe(
+        "/build 12 approved=label saved=restored older=kept answers=501",
+      );
+    });
+
+    it.each(["pickup", "review", "fix", "sync"] as const)("refuses to give %s the word", (command) => {
+      expect(() => promptFor({ command, ticket: 12, pr: 32, approvedBy: "label" })).toThrow(/label approval/);
+    });
+  });
+
   describe("a review of a fix's replies (#113)", () => {
     it("gets replies=only right after the PR number, before the model", () => {
       expect(promptFor({ command: "review", ticket: 12, pr: 32, repliesOnly: true })).toBe("/review-pr 32 replies=only");
