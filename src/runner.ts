@@ -124,6 +124,11 @@ export interface RunRequest {
    * together with `reviewIds`, and for a `fix` alone.
    */
   checks?: "failing";
+  /**
+   * A `build` the auto-approval label approved (#177): the prompt gets the fixed word `approved=label`, so the run's
+   * comment doesn't say a person approved the plan. For a `build` alone.
+   */
+  approvedBy?: "label";
 }
 
 /** True when `ids` is a list of positive integers, the only thing a prompt may carry about an answer. */
@@ -249,7 +254,7 @@ void failureCodesMatch;
  * `cap=<n>` (#121): before `model=` on a review, and after the reviews or checks word on a fix.
  */
 export function promptFor(
-  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly" | "checks"> & {
+  request: Pick<RunRequest, "command" | "ticket" | "pr" | "answerCommentIds" | "reviewIds" | "repliesOnly" | "checks" | "approvedBy"> & {
     reviewModel?: string | undefined;
     reviewCap?: number | undefined;
   },
@@ -259,13 +264,14 @@ export function promptFor(
   if (request.command !== "fix") reviewsOf(request);
   const checks = checksOf(request);
   const cap = capOf(request);
+  if (request.approvedBy !== undefined && request.command !== "build") throw new Error(`${request.command} was given a label approval`);
   const reviewWords = `${repliesOf(request)}${cap}${reviewModelOf(request)}`;
   const tail = (): string => `${savedOf(request, saved)}${olderOf(request, older)}${answersOf(request)}`;
   switch (request.command) {
     case "pickup":
       return `/pickup ${request.ticket}${tail()}`;
     case "build":
-      return `/build ${request.ticket}${tail()}`;
+      return `/build ${request.ticket}${request.approvedBy === "label" ? " approved=label" : ""}${tail()}`;
     case "review":
       return `/review-pr ${requirePr(request)}${reviewWords}`;
     case "fix":

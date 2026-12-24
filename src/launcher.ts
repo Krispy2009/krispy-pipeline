@@ -10,6 +10,7 @@ import {
   checkFollowUp,
   blockersToRead,
   checkMerge,
+  checkResume,
   commentById,
   MAX_MERGE_RETRIES,
   decide,
@@ -32,6 +33,7 @@ import { pageUrl, type Notifier, type NotifyKind } from "./notify.js";
 import { planScreens, type PlanScreens } from "./preview/plan-screens.js";
 import type { Previewer } from "./preview/previewer.js";
 import { createQueue } from "./queue.js";
+import { readTicket } from "./read-ticket.js";
 import { recoverClaims } from "./recover.js";
 import {
   failureCodeOf,
@@ -232,7 +234,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       log.info("a ticket with a record this version doesn't know is left alone", { mark: "ignore", repo: event.repo, issue, event: event.id });
       return;
     }
-    const state = await tracker.read(event.repo, issue);
+    const state = await readTicket(tracker, event.repo, issue, project);
     // A replayed `/answer` is checked too: the first of several held answers queues a step and marks the ticket busy, so
     // the next one is held again for that step instead of being decided against a ledger that doesn't have it yet.
     if (event.type === "comment" && holdWhileBusy(project, event, issue, state, replayed)) return;
@@ -339,8 +341,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       queuedAt: iso(),
       ...(decision.triggerCommentId === undefined ? {} : { triggerCommentId: decision.triggerCommentId }),
       ...(decision.triggerReactionId === undefined ? {} : { triggerReactionId: decision.triggerReactionId }),
+      ...(decision.approvedBy === undefined ? {} : { approvedBy: decision.approvedBy }),
       ...(decision.retryCommentId === undefined ? {} : { retryCommentId: decision.retryCommentId }),
-      ...(decision.answerCommentIds === undefined || decision.answerCommentIds.length === 0 || command === "review"
+      ...(decision.answerCommentIds === undefined ||decision.answerCommentIds.length === 0 || command === "review"
         ? {}
         : { answerCommentIds: [...decision.answerCommentIds] }),
       ...(seen === undefined ? {} : { seenCommentId: seen }),
@@ -506,7 +509,9 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       return true;
     }
     // A `/checked` (#100) is held like an `/answer`: until the step is recorded, the ledger can't say the run didn't post it.
-    if (name === "answer" || (name === "checked" && project.preview?.holdForPhoneCheck === true)) {
+    // So is an `/approve` typed on the PR, where it releases a hold on the PR's paths (#177).
+    const releases = name === "approve" && project.autoApprove !== undefined && event.issue === state.pr?.number;
+    if (name === "answer" || releases || (name === "checked" && project.preview?.holdForPhoneCheck === true)) {
       const list = heldAnswers.get(ticket) ?? [];
       list.push({ project, event });
       heldAnswers.set(ticket, list);
@@ -538,14 +543,57 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
   }
 
+  /**
+   * A build the auto-approval label approved (#177) is checked once more just before it starts: it may have waited in the
+   * queue, and nobody read its plan. Returns what to run it with, the approval being whichever stands now (a person's
+   * wins), or `undefined` when it must not start.
+   */
+  async function stillApproved(project: Project, claim: Claim, decision: Decision): Promise<{ claim: Claim; decision: Decision } | undefined> {
+    const where = { repo: claim.repo, issue: claim.issue };
+    let verdict: ReturnType<typeof checkResume>;
+    try {
+      const fresh = await readTicket(tracker, claim.repo, claim.issue, project);
+      verdict = checkResume(claim, fresh, await ledger.load(), project);
+    } catch (error) {
+      log.warn("couldn't check an auto-approved build before starting it, so it isn't started", { ...where, error });
+      return undefined;
+    }
+    if (verdict.action !== "run") {
+      log.info(`an auto-approved build isn't started: ${verdict.reason}`, { mark: "ignore", ...where });
+      return undefined;
+    }
+    if (verdict.approvedBy !== undefined) return { claim, decision };
+    const theirs = {
+      ...(verdict.triggerCommentId === undefined ? {} : { triggerCommentId: verdict.triggerCommentId }),
+      ...(verdict.triggerReactionId === undefined ? {} : { triggerReactionId: verdict.triggerReactionId }),
+    };
+    const next: Claim = { ...claim, ...theirs };
+    const resumed: Decision = { ...decision, ...theirs };
+    delete next.approvedBy;
+    delete resumed.approvedBy;
+    return { claim: next, decision: resumed };
+  }
+
   async function runJob(
     project: Project,
     command: RunnerCommand,
-    decision: Decision,
+    taken: Decision,
     state: TicketState,
-    claim: Claim,
+    held: Claim,
     recorded: () => void,
   ): Promise<void> {
+    let decision = taken;
+    let claim = held;
+    if (command === "build" && claim.approvedBy === "label") {
+      const checked = await stillApproved(project, claim, decision);
+      if (checked === undefined) {
+        await release(claim, "a build that is no longer approved");
+        recorded();
+        if (stopping === undefined) notify("plan", claim.repo, claim.issue);
+        return;
+      }
+      ({ claim, decision } = checked);
+    }
     const repo = project.repo.toLowerCase();
     const issue = decision.issue ?? state.issue;
     let history: Awaited<ReturnType<Ledger["load"]>>;
@@ -587,6 +635,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(repliesOnly ? { repliesOnly: true } : {}),
       ...(checksFix ? { checks: "failing" as const } : {}),
       ...(reviews.length === 0 ? {} : { reviewIds: reviews }),
+      ...(command === "build" && claim.approvedBy === "label" ? { approvedBy: "label" as const } : {}),
       ...(decision.pr === undefined ? {} : { pr: decision.pr }),
       ...(resume === undefined ? {} : { resumeSessionId: resume }),
       ...(answers.length === 0 ? {} : { answerCommentIds: answers }),
@@ -646,6 +695,8 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerReactionId === undefined || outcome === "cancelled" || result === undefined
         ? {}
         : { triggerReactionId: decision.triggerReactionId }),
+      // The label (#177) has nothing to use up, and every record of the build says how it was approved.
+      ...(command === "build" && claim.approvedBy === "label" ? { approvedBy: "label" as const } : {}),
       // A `/retry` or `/answer` is used up the same way: a run that never got going leaves it free to start the step.
       // For a build this is not where the approval lives: that stays in `triggerCommentId` or `triggerReactionId` above.
       ...(decision.retryCommentId === undefined || outcome === "cancelled" || result === undefined
@@ -721,7 +772,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ms: durationMs,
       failureCode,
     });
-    if (command === "pickup" && outcome === "done") notify("plan", repo, issue);
+    // With `autoApprove` (#177) a new plan may be built without anybody, so the ping waits until the next step is known.
+    let planned = command === "pickup" && outcome === "done";
+    const notifyPlan = (): void => {
+      if (!planned) return;
+      planned = false;
+      notify("plan", repo, issue);
+    };
+    if (project.autoApprove === undefined) notifyPlan();
     // A run that asked something is waiting for an answer. If its question never reached the ticket, the hand-back below
     // says so and is the one notification for that wait.
     let asked = outcome === "question" && command !== "review";
@@ -731,6 +789,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       notify("question", repo, issue);
     };
     if (stopping !== undefined) {
+      notifyPlan();
       notifyQuestion();
       return;
     }
@@ -755,10 +814,11 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     // True once the claim is waiting for its second try; the wait then owns the busy mark.
     let waiting = false;
     try {
-      const after = await tracker.read(repo, issue);
+      const after = await readTicket(tracker, repo, issue, project);
       const next = decide(finished, after, await ledger.load(), project);
       log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
-      if (mayRetry && next.action !== "handback" && next.action !== "ignore") {
+      if (next.action !== "build") notifyPlan();
+      if (mayRetry &&next.action !== "handback" && next.action !== "ignore") {
         waitToRetry(project, claim);
         waiting = true;
         return;
@@ -770,6 +830,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       });
     } catch (error) {
       log.error("could not decide the step after a run", { repo, issue, command, error });
+      notifyPlan();
       // The network may still be down. The claim is on file, so it is looked at again after the wait, as a retry is.
       if (mayRetry && (await holds(claim))) {
         waitToRetry(project, claim);
@@ -1067,7 +1128,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       log.info("holding the reminder until the plan run is recorded", { repo, issue, event: event.id });
       return;
     }
-    const fresh = await tracker.read(repo, issue);
+    const fresh = await readTicket(tracker, repo, issue, project);
     const again = decide(event, fresh, await ledger.load(), project);
     if (again.action !== "remind") {
       log.info(`not reminding: ${again.reason}`, { repo, issue, event: event.id });
@@ -1147,7 +1208,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
     merging.add(key);
     try {
-      const state = await tracker.read(repo, issue);
+      const state = await readTicket(tracker, repo, issue, project);
       if (state.pr?.number !== pr || state.pr.headSha !== sha) {
         log.info("not merging: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
@@ -1264,7 +1325,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
 
   async function runPreview(project: Project, repo: string, issue: number, pr: number, sha: string): Promise<void> {
     if (stopping !== undefined) return;
-    const state = await tracker.read(repo, issue);
+    const state = await readTicket(tracker, repo, issue, project);
     const history = await ledger.load();
     if (state.pr?.number !== pr || state.pr.headSha !== sha || !previewOwed(state, history, project, repo)) {
       log.info("not previewing: the PR or its head changed since the decision, or the preview is no longer owed", { mark: "ignore", repo, issue, pr });
@@ -1323,7 +1384,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(record.startedAt === undefined ? {} : { startedAt: record.startedAt }),
     };
     try {
-      const after = await tracker.read(repo, issue);
+      const after = await readTicket(tracker, repo, issue, project);
       const next = decide(finished, after, await ledger.load(), project);
       log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
       await act(project, next, after);
@@ -1409,7 +1470,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     }
     ticketing.add(key);
     try {
-      const state = await tracker.read(repo, issue);
+      const state = await readTicket(tracker, repo, issue, project);
       if (state.pr?.number !== pr || state.pr.headSha !== sha) {
         log.info("not moving the findings: the PR or its head changed since the decision", { mark: "ignore", repo, issue, pr });
         return;
@@ -1483,7 +1544,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       }
 
       // The gate as it was: the PR merges now, or a person's own thread is what is left, and that is told once.
-      const fresh = await tracker.read(repo, issue);
+      const fresh = await readTicket(tracker, repo, issue, project);
       const next = checkFollowUp(repo, fresh, await ledger.load(), project);
       log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, pr });
       if (next.action === "merge" || next.action === "handback") await act(project, next, fresh);
@@ -1570,7 +1631,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
     if (occupied() || paused.has(ticket)) return false;
     if ((await active.list()).some((claim) => claim.repo === repo && claim.issue === issue)) return false;
 
-    const state = await tracker.read(repo, issue);
+    const state = await readTicket(tracker, repo, issue, project);
     // `labels` has names only. Who added the label is read from the issue's events, and only for a ticket that has no PR:
     // that is the only case the label can start anything. Not being able to read it starts nothing, but only for the label.
     let label: Sweep["label"];

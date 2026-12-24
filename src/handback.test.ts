@@ -130,6 +130,13 @@ const rows: Row[] = [
     old: [],
     other: { kind: "phone-check", pr: PR, headSha: SHA_B },
   },
+  {
+    kind: "hold-paths",
+    about: { kind: "hold-paths", pr: PR, headSha: SHA_A },
+    // Newer than #122 (#177), as phone-check is.
+    old: [],
+    other: { kind: "hold-paths", pr: PR, headSha: SHA_B },
+  },
 ];
 
 /** The record the launcher writes for a question: run kinds keep the run's ID in `failedRunId`. */
