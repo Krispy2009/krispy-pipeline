@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { approvedPlanBody, checkAutoRetry, checkMerge, checkResume, decide, type DecideConfig, type DecideEvent } from "./decide.js";
+import { approvedPlanBody, checkAutoRetry, checkMerge, checkResume, decide, runFinishedEvent, type DecideConfig, type DecideEvent } from "./decide.js";
 import { commentEventId } from "./events.js";
 import type { AutoApproveFacts, Claim, CommentState, History, PrState, ReviewState, RunRecord, TicketState } from "./state.js";
 
@@ -213,6 +213,12 @@ describe("auto-approval restarts", () => {
     const state = ticket({ autoApprove });
     expect(checkResume(claim, state, planned, config).action).toBe("later");
     expect(checkAutoRetry(failed, state, [...planned, failed], config).action).toBe("later");
+  });
+
+  it("hands nothing back right after a failure while the label can't be read, so the claim is kept", () => {
+    const state = ticket({ autoApprove: { unreadable: true } });
+    const event = { ...runFinishedEvent(failed), mayRetry: true as const };
+    expect(decide(event, state, [...planned, failed], config)).toMatchObject({ action: "build", issue: ISSUE });
   });
 
   it("doesn't wait for a read once the ticket is stopped", () => {
