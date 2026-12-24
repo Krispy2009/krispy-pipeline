@@ -47,14 +47,26 @@ export default tseslint.config(
   {
     // Only `src/main.ts` builds concrete sources, runners, trackers and clients (ADR 0008). The launcher and its parts
     // take them as interfaces. Types may be imported.
-    files: ["src/launcher.ts", "src/tracker.ts", "src/ledger.ts", "src/log.ts", "src/queue.ts", "src/launcher-config.ts"],
+    files: [
+      "src/launcher.ts",
+      "src/tracker.ts",
+      "src/ledger.ts",
+      "src/log.ts",
+      "src/queue.ts",
+      "src/launcher-config.ts",
+      "src/activity.ts",
+      "src/velocity.ts",
+      "src/velocity-metrics.ts",
+      "src/velocity-render.ts",
+      "src/velocity-digest.ts",
+    ],
     rules: {
       "@typescript-eslint/no-restricted-imports": [
         "error",
         {
           patterns: [
             {
-              group: ["**/sources/polling.js", "**/runners/local.js", "**/runners/notify.js", "**/trackers/github.js", "**/github/client.js", "**/github/token.js"],
+              group: ["**/sources/polling.js", "**/runners/local.js", "**/runners/notify.js", "**/trackers/github.js", "**/trackers/github-activity.js", "**/github/client.js", "**/github/token.js"],
               allowTypeImports: true,
               message: "Only src/main.ts imports a concrete implementation; use the interface.",
             },
