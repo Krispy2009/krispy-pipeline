@@ -312,9 +312,71 @@ p50 and p90 use the **nearest-rank** method: the value at rank ⌈q·n⌉ of the
 
 **Merged numbers and the window.** A ticket counts as merged in the window when its merge *started* in it, but the ticket's own history is read from the whole ledger. So a ticket picked up last month and merged this week is counted this week, with its lead time and cost running from that earlier pickup, even though `--since` would hide the pickup itself. If an issue was merged, then reopened and merged again, the later merge is timed and costed only from the runs after the earlier merge.
 
-**Only the launcher's merges are seen.** The launcher writes a `merge` record when it merges (ADR 0010). A PR merged by hand, with `gh pr merge` or on GitHub, isn't in the ledger, so it isn't in throughput, lead time or the merged numbers.
+**Only the launcher's merges are seen.** The launcher writes a `merge` record when it merges (ADR 0010). A PR merged by hand, with `gh pr merge` or on GitHub, isn't in the ledger, so it isn't in throughput, lead time or the merged numbers. To count those too, use [`pnpm velocity`](#velocity).
 
 **The output names real repos.** Never commit it, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002). It goes to stdout only; the tests use invented `acme/*` repos.
+
+## Velocity
+
+`pnpm velocity` shows merged pull requests and completed tickets per week, for every project in your settings, so you can tell whether you are getting faster. A new project appears by itself.
+
+```bash
+pnpm velocity                       # the last 12 weeks: charts, tables and pace
+pnpm velocity --weeks 26            # 1 to 520 weeks
+pnpm velocity --no-chart            # only the tables and the pace
+pnpm -s velocity --csv > days.csv   # one row per project per finished day
+pnpm -s velocity --digest           # a short text about yesterday
+```
+
+`--csv` and `--digest` each replace the report, so they can't be used together. A bad argument prints the usage and exits with 2. Keep `-s` when the output goes to a file or a script, or pnpm's banner is in it.
+
+**How it differs from `pnpm stats`.** `pnpm stats` reads only the ledger: it works offline, covers one window and knows only the launcher's merges. `pnpm velocity` asks GitHub, so it counts every merge, by hand too, and shows the weeks side by side. It only reads: it never writes the ledger or changes anything on GitHub.
+
+**What counts**
+
+- A pull request merged into the repo's default branch. One merged into another branch doesn't count, so a release PR into a release branch is left out.
+- It is the **launcher's** when its merge commit is the one a finished `merge` record in the ledger names. Every other one is **by hand**.
+- A **ticket** is an issue closed as completed. "Not planned" and "duplicate" don't count.
+- Weeks start on Monday, in the machine's time zone.
+
+The report has one bar per week, all projects together and then each project, all on one scale:
+
+```
+acme/widgets            █ launcher  ░ by hand
+30 Nov |░░░░░░░░░░ 10
+07 Dec |███░░░░░ 8  < launcher starts
+14 Dec |███████████░░ 13  so far
+```
+
+Then weekly tables (PRs, launcher, by hand, tickets), then the **pace per 7 days** of PRs and tickets: before the first launcher merge, since it (its day included), the last 28 days and the 28 before those. For all projects together the earliest first merge is used. The pace leaves today out, starts no earlier than the first merge or completed ticket, and isn't changed by `--weeks`. Under 7 finished days it shows `n/a`.
+
+**The digest**
+
+```
+📈 Wed 23 Dec: 21 PRs merged
+widgets: 13 PRs, 11 by the launcher, 9 tickets done
+gadgets: 8 PRs, 8 by the launcher, 2 tickets done
+
+This week, Mon to Wed: 40 PRs
+Same days the week before: 28
+```
+
+It covers yesterday, and lists every project, also with 0 PRs. "This week" is the week yesterday is in, up to yesterday: run on a Monday it is the whole week before, and on a Tuesday it is just Monday. The command only prints the text; a script of yours, outside this repo, sends it. That script should:
+
+- call `pnpm -s velocity --digest`, or pnpm's banner becomes the title;
+- split off the first line as the title;
+- send nothing when the exit code isn't 0. If GitHub can't be read, the command prints no text at all.
+
+The text holds your project names, so the service that sends it sees them. This is not the [digest issue](#digest) (`digest: true`), which the launcher keeps on GitHub.
+
+**Limits**
+
+- A launcher merge that isn't in `runs.json`, for example after the file was moved aside, counts as by hand, and "launcher starts" shows too late. So does a ledger record this version doesn't know, and the command says on stderr how many there are.
+- A pull request counts by the base branch GitHub reports for it, so merges from before the default branch was renamed may not count.
+- Every run reads each repo's whole history: one request per 100 pull requests and per 100 closed issues. It shares your hourly GitHub limit with the launcher. When GitHub can't be read for a project, the command names it, prints no numbers and exits with 1.
+- It reads the GitHub token from the OS keyring, so a timer needs that keyring unlocked.
+
+**The output names real repos.** Never commit it, paste it into an issue or a PR in this repo, or save it under this repo (ADR 0002).
 
 ## Status
 
