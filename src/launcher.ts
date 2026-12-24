@@ -343,7 +343,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       ...(decision.triggerReactionId === undefined ? {} : { triggerReactionId: decision.triggerReactionId }),
       ...(decision.approvedBy === undefined ? {} : { approvedBy: decision.approvedBy }),
       ...(decision.retryCommentId === undefined ? {} : { retryCommentId: decision.retryCommentId }),
-      ...(decision.answerCommentIds === undefined ||decision.answerCommentIds.length === 0 || command === "review"
+      ...(decision.answerCommentIds === undefined || decision.answerCommentIds.length === 0 || command === "review"
         ? {}
         : { answerCommentIds: [...decision.answerCommentIds] }),
       ...(seen === undefined ? {} : { seenCommentId: seen }),
@@ -818,7 +818,7 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       const next = decide(finished, after, await ledger.load(), project);
       log.info(`${next.action}: ${next.reason}`, { mark: next.action, repo, issue, event: finished.id });
       if (next.action !== "build") notifyPlan();
-      if (mayRetry &&next.action !== "handback" && next.action !== "ignore") {
+      if (mayRetry && next.action !== "handback" && next.action !== "ignore") {
         waitToRetry(project, claim);
         waiting = true;
         return;
