@@ -270,6 +270,7 @@ describe("the commands in claude/", () => {
       ["one edit per call", /one edit per call, also when the same change goes into many files/],
       ["never through a shell command", /Never through a shell command \(`python`, `node`, `sed`, `perl`, a heredoc or a redirect\)/],
       ["why", /it is refused, and a refused command fails the run/],
+      ["how to delete a file", /To delete a file, use `git rm <path>`\./],
     ];
     const read = (file: string): string => readFileSync(join(root, "claude", file), "utf8");
     /** The parts of the rule that `text` doesn't say, read from the rule's own paragraph. */

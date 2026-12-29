@@ -15,7 +15,7 @@ You are the **builder**. My running this command is my approval of the latest pl
 
 Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, no newline inside a command, and no `-C <path>` (run from the working directory). If a command you need is refused, stop and name it in your final message. Don't try another spelling, don't post a question about it, don't offer `/answer` and don't end with a `result=question` marker: a comment can't change what is allowed, and the launcher tells me what to do. The checks in step 4 run one script at a time.
 
-**Change files only with `Edit` and `Write`**, one edit per call, also when the same change goes into many files. Never through a shell command (`python`, `node`, `sed`, `perl`, a heredoc or a redirect): it is refused, and a refused command fails the run. This is about edits you make yourself: the git commands and checks named here or in the plan still run as written.
+**Change files only with `Edit` and `Write`**, one edit per call, also when the same change goes into many files. Never through a shell command (`python`, `node`, `sed`, `perl`, a heredoc or a redirect): it is refused, and a refused command fails the run. This is about edits you make yourself: the git commands and checks named here or in the plan still run as written. To delete a file, use `git rm <path>`.
 
 ## Hard rules
 
