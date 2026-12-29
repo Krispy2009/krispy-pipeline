@@ -87,6 +87,18 @@ On a follow-up review, grade the **scope only**. Earlier reviews already covered
 - A replies review still raises nothing new.
 - A check still **pending** isn't a finding. Say in the summary that it hadn't finished. No checks at all isn't a finding either.
 
+**Give every `[blocking]` finding one kind**, from this list and no other. The pipeline counts them to see what reviews keep finding. Take the **first** kind that fits:
+
+1. `failing-check`: a check fails on the head.
+2. `missing-test`: behaviour that needs a test has none, or its test doesn't exercise it.
+3. `docs`: documentation that is missing or wrong.
+4. `bug`: wrong or unsafe behaviour.
+5. `scope`: work the ticket excludes, or that contradicts a recorded decision.
+6. `acceptance-not-met`: an acceptance item not done or not shown, with no more specific kind above.
+7. `other`: none of the above.
+
+A finding you raise again is counted again, with its kind. A `[non-blocking]` finding gets no kind.
+
 The checks (on a first review, over the whole diff):
 
 1. **Acceptance.** Mark each item `met`, `not met`, `can't tell` or `n/a (reason)`. Every `met` needs evidence: a `file:line`, a named test, or a passing CI check. `can't tell` counts as blocking.
@@ -121,6 +133,7 @@ Run the command **exactly as shown and add nothing**: no `--jq`, `-q`, `--templa
 - The event is always `COMMENT`. The PR is usually authored by the same GitHub user, and GitHub won't let that user approve or request changes on it.
 - **Every finding is an inline thread**, blocking or not. `/fix-review` works from threads, so a finding that only lives in the body can be missed. That includes every acceptance item marked `not met` or `can't tell`: each needs its own `**[blocking]**` thread.
 - Start every inline comment with `**[blocking]** 🔴` or `**[non-blocking]** 🟡`, and say what to change. The tag comes first, exactly as written, because `/fix-review` looks for it.
+- End every `[blocking]` comment with its kind on a line of its own, `Kind: <kind>`, at the end so that the tag, `Anchored here:` and `Still open from` stay where later steps look.
 - **Mark a finding that belongs outside this PR.** End a `[non-blocking]` comment with this line, on its own and outside any code block, when the fix is a larger change than this PR should hold, or when it is a follow-up the plan or PR description promised:
 
   ```
@@ -177,8 +190,11 @@ The review body:
 ## Unthreaded findings
 <only for a PR with no changed text lines; otherwise leave this section out>
 
+<!-- krispy:blocking failing-check=<n> acceptance-not-met=<n> bug=<n> missing-test=<n> docs=<n> scope=<n> other=<n> -->
 <!-- krispy:verdict=approve|changes sha=<headRefOid> -->
 ```
+
+The `krispy:blocking` line goes just above the verdict marker on **every** verdict. Each `<n>` is how many `[blocking]` findings this review has of that kind: write all seven, zeros included, so an `approve` has a zero for each. Count a finding once, and one you raise again with `Still open from` counts too. Write the line once and don't mention `krispy:blocking` anywhere else in the body, or the counts aren't recorded.
 
 In the Acceptance table, write each status as `✅ met`, `❌ not met`, `❓ can't tell` or `➖ n/a (reason)`. Keep the headings and the marker line exactly as shown: later steps read them. Only "Read this first" has an emoji in its heading.
 
@@ -202,4 +218,4 @@ If a call fails, don't try another way: report the thread as not resolved. It st
 
 ## 7. Return
 
-Return the verdict, the review number and `<cap>`, its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For a replies review the scope is `replies`. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.
+Return the verdict, the review number and `<cap>`, its scope (`full`, or `since <short prev sha>`), the counts of blocking and non-blocking findings, the blocking count per kind, the review URL, the links of the threads you resolved, and any thread you failed to resolve. For a replies review the scope is `replies`. For `capped` or `unchanged`, return that instead, with the count and the latest verdict review's link.

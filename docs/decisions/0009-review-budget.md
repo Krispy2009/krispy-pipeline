@@ -1,6 +1,6 @@
 # 0009 — Five agent reviews per PR, follow-ups review only the new diff
 
-**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all the reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution. Amended 2026-12-16 (#85): the cap is 5, and an approval no longer resolves the reviewer's `[non-blocking]` threads; see the amendment below. Amended 2026-12-22 by [0015](0015-review-waits-for-checks.md) (#111): a new head is reviewed once its checks finish, and a failing check is a blocking finding. Amended 2026-12-22 (#121): the launcher passes the configured cap to the agents. Amended 2026-12-22 (#108): a fix leaves out-of-scope non-blocking findings open without asking.
+**Status:** Accepted, 2026-11-29. Amends [0007](0007-supervised-merge.md): the PR-round cap drops from 10 to 3. [0010](0010-launcher-merges.md) supersedes 0007 and keeps this cap. Amended 2026-12-16 by [0011](0011-sync-conflicting-prs.md): with all the reviews used, a conflicting PR gets no `sync` and is handed back once, because no review is left to check the resolution. Amended 2026-12-16 (#85): the cap is 5, and an approval no longer resolves the reviewer's `[non-blocking]` threads; see the amendment below. Amended 2026-12-22 by [0015](0015-review-waits-for-checks.md) (#111): a new head is reviewed once its checks finish, and a failing check is a blocking finding. Amended 2026-12-22 (#121): the launcher passes the configured cap to the agents. Amended 2026-12-22 (#108): a fix leaves out-of-scope non-blocking findings open without asking. Amended 2026-12-29 (#190): the verdict review counts its blocking findings by kind, for the stats only.
 
 ## Context
 
@@ -30,6 +30,14 @@ Reviews that approved used to resolve the reviewer's own `[non-blocking]` thread
 - **What happens to open reviewer threads on an approved, green PR** is the launcher's job, and is in [0010](0010-launcher-merges.md): one extra `fix` run per PR, then one follow-up ticket for what is still open.
 - A person's thread is never touched, whoever wrote what is around it.
 - **A `fix` leaves an out-of-scope `[non-blocking]` finding open without asking, on any verdict** (amended 2026-12-22, #108). It still asks about a `[blocking]` finding it can neither fix nor push back on.
+
+## Amendment, 2026-12-29 (#190): the verdict counts what it blocks on
+
+So that the pipeline can see what first reviews keep finding:
+
+- **The reviewer gives each `[blocking]` finding one kind** (`failing-check`, `acceptance-not-met`, `bug`, `missing-test`, `docs`, `scope`, `other`) and writes a `<!-- krispy:blocking … -->` line above the verdict marker with a count for every kind.
+- **The launcher copies the counts to the `review` record** from the verdict review that run posted, under the same trust rule as the verdict (0003). A missing or malformed line, or counts that contradict the verdict, means "not recorded".
+- **Measurement only.** No decision reads the counts, and only numbers under the closed list are stored. What `[blocking]` means, the cap and the review scope don't change.
 
 ## Amendment, 2026-12-23 (#176): findings outside the PR skip the extra fix, and leftovers go on one list
 
