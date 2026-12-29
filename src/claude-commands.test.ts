@@ -262,6 +262,49 @@ describe("the commands in claude/", () => {
     }
   });
 
+  describe("files are changed with Edit and Write, never through the shell (#188)", () => {
+    const EDITING = ["commands/build.md", "commands/fix-review.md", "commands/sync-pr.md"];
+    const OPENING = "**Change files only with `Edit` and `Write`**";
+    const PARTS: ReadonlyArray<readonly [string, RegExp]> = [
+      ["only Edit and Write", /^\*\*Change files only with `Edit` and `Write`\*\*/],
+      ["one edit per call", /one edit per call, also when the same change goes into many files/],
+      ["never through a shell command", /Never through a shell command \(`python`, `node`, `sed`, `perl`, a heredoc or a redirect\)/],
+      ["why", /it is refused, and a refused command fails the run/],
+    ];
+    const read = (file: string): string => readFileSync(join(root, "claude", file), "utf8");
+    /** The parts of the rule that `text` doesn't say, read from the rule's own paragraph. */
+    const missing = (text: string): string[] => {
+      const rule = text.split("\n").find((line) => line.startsWith(OPENING)) ?? "";
+      return PARTS.filter(([, pattern]) => !pattern.test(rule)).map(([name]) => name);
+    };
+
+    it.each(EDITING)("%s says so, and why", (file) => {
+      expect(missing(read(file))).toEqual([]);
+    });
+
+    it.each(EDITING)("the check fails when the rule is taken out of %s", (file) => {
+      const without = read(file)
+        .split("\n")
+        .filter((line) => !line.startsWith(OPENING))
+        .join("\n");
+      expect(missing(without)).toEqual(PARTS.map(([name]) => name));
+    });
+
+    it("gives a true reason: the example config allows the two tools, and no rule allows a shell edit", () => {
+      expect(exampleTools).toEqual(expect.arrayContaining(["Edit", "Write"]));
+      for (const command of [
+        "python3 - <<'EOF'",
+        "python3 -c 'print(1)'",
+        "node -e 'process.exit()'",
+        "sed -i s/a/b/ src/x.ts",
+        "perl -pi -e s/a/b/ src/x.ts",
+        "echo x > src/x.ts",
+      ]) {
+        expect(bashRuleMatches(exampleTools, command), command).toBe(false);
+      }
+    });
+  });
+
   describe("fix-review (#29)", () => {
     const fixReview = readFileSync(join(root, "claude/commands/fix-review.md"), "utf8");
     /** The text of one numbered section, from its heading to the next. */
