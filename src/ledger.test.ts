@@ -27,6 +27,42 @@ const record = (over: Partial<RunRecord> = {}): RunRecord => ({
   ...over,
 });
 
+describe("a review's blocking counts (#190)", () => {
+  const review = record({ command: "review", headSha: "a".repeat(40), blocking: { bug: 2, "missing-test": 0 } });
+  const onDisk = async (entry: object): Promise<void> => {
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, JSON.stringify({ version: 1, runs: [entry] }));
+  };
+
+  it("round-trips them", async () => {
+    await createLedger(file).append(review);
+    expect(await createLedger(file).load()).toEqual([review]);
+  });
+
+  it("still loads a record written without them", async () => {
+    const before = record({ command: "review" });
+    await onDisk(before);
+    const loaded = await createLedger(file).load();
+    expect(loaded).toEqual([before]);
+    expect(loaded[0]).not.toHaveProperty("blocking");
+  });
+
+  it("leaves a kind it doesn't know in the file, and out of what it returns", async () => {
+    await onDisk({ ...review, blocking: { bug: 1, style: 4 } });
+    const ledger = createLedger(file);
+    expect((await ledger.load())[0]?.blocking).toEqual({ bug: 1 });
+    await ledger.append(record());
+    expect(await readFile(file, "utf8")).toContain('"style":4');
+  });
+
+  it.each([-1, 1.5, "2"])("refuses a count of %j, on disk and when writing", async (bad) => {
+    const entry = { ...review, blocking: { bug: bad } };
+    await expect(createLedger(file).append(entry as unknown as RunRecord)).rejects.toThrow(LedgerError);
+    await onDisk(entry);
+    await expect(createLedger(file).load()).rejects.toThrow(LedgerError);
+  });
+});
+
 describe("approvedBy (#177)", () => {
   it("keeps a label approval, and refuses any other value", async () => {
     const ledger = createLedger(file);

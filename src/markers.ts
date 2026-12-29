@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { BLOCKING_KINDS, type BlockingCounts } from "./state.js";
 
 /**
  * The `<!-- krispy:… -->` markers the agent commands write into comments and reviews (see `claude/`). Pure: no I/O.
@@ -131,6 +132,36 @@ export function planFit(body: string): boolean {
   if (above === undefined || last === undefined || above.fenced || last.fenced) return false;
   if (above.text.trim() !== AUTO_FIT_MARKER || lastMarker(last.text.trim(), "plan") === undefined) return false;
   return lines.filter(({ text, fenced }) => !fenced && text.includes("krispy:auto")).length === 1;
+}
+
+const BLOCKING_LINE = /^<!-- krispy:blocking (.+) -->$/;
+const BLOCKING_PAIR = /^([a-z-]+)=(\d{1,3})$/;
+
+/**
+ * The counts of a review's blocking findings per kind (#190), from the line the reviewer writes above its verdict. It
+ * returns them only when exactly one line outside fenced code mentions `krispy:blocking`, that line is the whole marker
+ * with every kind exactly once, and the counts agree with `verdict` (none on an `approve`, some on `changes`). Anything
+ * else is `undefined`, which means "not recorded" and never zero.
+ *
+ * Like the scope marker it is not a `Marker`, so verdicts are read as before, whatever this line holds. It says nothing
+ * about who wrote the text: it is read only from a trusted verdict review.
+ */
+export function blockingCounts(body: string, verdict: "approve" | "changes"): BlockingCounts | undefined {
+  const lines = fencedLines(body).filter(({ text, fenced }) => !fenced && text.includes("krispy:blocking"));
+  const inner = lines.length === 1 ? BLOCKING_LINE.exec(lines[0]?.text.trim() ?? "")?.[1] : undefined;
+  if (inner === undefined) return undefined;
+  const tokens = inner.split(" ");
+  if (tokens.length !== BLOCKING_KINDS.length) return undefined;
+  const counts: BlockingCounts = {};
+  let total = 0;
+  for (const token of tokens) {
+    const [, name, value] = BLOCKING_PAIR.exec(token) ?? [];
+    const kind = BLOCKING_KINDS.find((known) => known === name);
+    if (kind === undefined || Object.hasOwn(counts, kind)) return undefined;
+    counts[kind] = Number(value);
+    total += Number(value);
+  }
+  return (verdict === "approve") === (total === 0) ? counts : undefined;
 }
 
 /** The last marker of `kind` in `body`, if any. */

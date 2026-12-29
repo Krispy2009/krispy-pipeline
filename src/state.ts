@@ -249,6 +249,14 @@ export interface HandbackSubject {
   baseSha?: string;
 }
 
+/**
+ * What a `[blocking]` review finding is about (#190), a closed list the reviewer picks from. Only counts per kind are
+ * kept, never a finding's text. The order is the one the reviewer's instructions and the stats use for a tie.
+ */
+export const BLOCKING_KINDS = ["failing-check", "acceptance-not-met", "bug", "missing-test", "docs", "scope", "other"] as const;
+export type BlockingKind = (typeof BLOCKING_KINDS)[number];
+export type BlockingCounts = Partial<Record<BlockingKind, number>>;
+
 /** Token counts Claude Code reported for a run. A count it didn't report is absent, not zero. */
 export interface RunTokens {
   input?: number;
@@ -357,6 +365,11 @@ export interface RunRecord {
    * hand-back says they were kept. Absent otherwise.
    */
   editsKept?: true;
+  /**
+   * On a `review` (#190): the blocking findings of its verdict review, per kind. Absent means not recorded (no line, a
+   * malformed one, or an older run), never zero. No decision reads it; `pnpm stats` does.
+   */
+  blocking?: BlockingCounts;
   /**
    * On a `preview` that ended `done`: whether it asked for a phone check (#100). Absent on a failed preview and on one from
    * before this field, and then nobody knows whether a check is needed.

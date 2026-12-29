@@ -1,6 +1,15 @@
 import { RUNNER_COMMANDS } from "./runner.js";
 import type { UnknownRun } from "./ledger.js";
-import { FAILURE_CODES, HANDBACK_KINDS, type FailureCode, type HandbackKind, type RunOutcome, type RunRecord } from "./state.js";
+import {
+  BLOCKING_KINDS,
+  FAILURE_CODES,
+  HANDBACK_KINDS,
+  type BlockingCounts,
+  type FailureCode,
+  type HandbackKind,
+  type RunOutcome,
+  type RunRecord,
+} from "./state.js";
 
 /**
  * Metrics over the run ledger (#39). Pure functions of `RunRecord[]` and a time window: no I/O, no clock, no GitHub.
@@ -52,6 +61,13 @@ export interface Metrics {
   reviewRounds: { tickets: number; mean: number | null; max: number | null; distribution: Record<string, number> };
   /** Among tickets with a `review` run, the share with no `fix` run after their first `review`. */
   firstPassYield: { reviewed: number; clean: number; rate: number | null };
+  /**
+   * What first reviews block on (#190). A ticket's first review is its earliest `review` run in the window that ended
+   * `done` or has counts, so one that posted nothing isn't taken for it. `reviews` is those first reviews, `recorded`
+   * the ones with counts and `notRecorded` the rest. `byKind` adds up the recorded findings, only the kinds that occur,
+   * in the order of the list.
+   */
+  firstReviewBlocking: { reviews: number; recorded: number; notRecorded: number; byKind: BlockingCounts };
   /** Time in `review`, `fix` and `sync` runs ÷ time in all Claude runs, over runs with both timestamps. */
   loopTax: { rate: number | null; loopHours: number; totalHours: number; perTicket: TicketLoopTax[] };
   /** Tickets with a human-touch run ÷ tickets. */
@@ -264,6 +280,7 @@ function metricsFor(
     tickets: byTicket.size,
     reviewRounds: reviewRounds(byTicket),
     firstPassYield: firstPassYield(byTicket),
+    firstReviewBlocking: firstReviewBlocking(byTicket),
     loopTax: loopTax(byTicket),
     humanTouch: humanTouch(byTicket),
     humanTouchCauses: humanTouchCauses(runs),
@@ -309,6 +326,23 @@ function firstPassYield(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Me
     if (result) clean++;
   }
   return { reviewed, clean, rate: ratio(clean, reviewed) };
+}
+
+function firstReviewBlocking(byTicket: ReadonlyMap<string, readonly RunRecord[]>): Metrics["firstReviewBlocking"] {
+  const firsts: RunRecord[] = [];
+  for (const runs of byTicket.values()) {
+    const first = runs
+      .filter((run) => run.command === "review" && (run.outcome === "done" || run.blocking !== undefined))
+      .sort((a, b) => (startOf(a) ?? 0) - (startOf(b) ?? 0))[0];
+    if (first !== undefined) firsts.push(first);
+  }
+  const recorded = firsts.flatMap((run) => (run.blocking === undefined ? [] : [run.blocking]));
+  const byKind: BlockingCounts = {};
+  for (const kind of BLOCKING_KINDS) {
+    const count = sum(recorded.map((counts) => counts[kind] ?? 0));
+    if (count > 0) byKind[kind] = count;
+  }
+  return { reviews: firsts.length, recorded: recorded.length, notRecorded: firsts.length - recorded.length, byKind };
 }
 
 /** Alphabetical, with the runs that have no model last. */

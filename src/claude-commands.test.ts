@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import { describe, expect, it } from "vitest";
 import { projectSchema } from "./config.js";
-import { AUTO_FIT_MARKER, isOutOfScope, OUT_OF_SCOPE_MARKER, planFit } from "./markers.js";
+import { AUTO_FIT_MARKER, blockingCounts, isOutOfScope, OUT_OF_SCOPE_MARKER, planFit } from "./markers.js";
+import { BLOCKING_KINDS } from "./state.js";
 import { MAX_PLAN_SCREENS, planScreens } from "./preview/plan-screens.js";
 import { DEFAULT_MODELS, type RunnerCommand } from "./runner.js";
 import { allowsChecksLog, allowsSyncMerge, CHECKS_LOG_RULE, deniedToolsFor, SYNC_MERGE_RULE, validateAllowedTools } from "./runners/local.js";
@@ -1198,7 +1199,31 @@ describe("the commands in claude/", () => {
     });
   });
 
-  it("keeps every marker the commands and the reviewer use, and adds none", () => {
+  describe("what a review blocks on (#190)", () => {
+    const read = (file: string): string => readFileSync(join(root, "claude", file), "utf8");
+    const reviewer = read("agents/pr-reviewer.md");
+    const relay = read("commands/review-pr.md");
+
+    it("has the reviewer give every blocking finding one kind from the launcher's list", () => {
+      expect(reviewer).toMatch(/Give every `\[blocking\]` finding one kind/);
+      expect(reviewer).toMatch(/End every `\[blocking\]` comment with its kind/);
+      const listed = [...reviewer.matchAll(/^\d\. `([a-z-]+)`:/gm)].map((match) => match[1]);
+      expect([...listed].sort()).toEqual([...BLOCKING_KINDS].sort());
+      expect(relay).toMatch(/gives every blocking finding one kind/);
+      expect(relay).toMatch(/writes the counts per kind in its verdict review/);
+    });
+
+    it("shows a counts line the launcher reads, just above the verdict marker", () => {
+      const lines = reviewer.split("\n");
+      const at = lines.findIndex((line) => line.startsWith("<!-- krispy:blocking "));
+      expect(lines[at + 1]).toBe("<!-- krispy:verdict=approve|changes sha=<headRefOid> -->");
+      const filled = (lines[at] ?? "").replace(/<n>/g, "1");
+      expect(Object.keys(blockingCounts(filled, "changes") ?? {})).toEqual([...BLOCKING_KINDS]);
+      expect(reviewer).toMatch(/write all seven, zeros included/);
+    });
+  });
+
+  it("keeps every marker the commands and the reviewer use, and adds only the counts line", () => {
     const markers = new Set<string>();
     for (const { file } of files) {
       const text = readFileSync(join(root, "claude", file), "utf8");
@@ -1209,6 +1234,7 @@ describe("the commands in claude/", () => {
       "<!-- krispy:approve plan=<id> -->",
       "<!-- krispy:auto=fit -->",
       "<!-- krispy:auto=unfit -->",
+      "<!-- krispy:blocking failing-check=<n> acceptance-not-met=<n> bug=<n> missing-test=<n> docs=<n> scope=<n> other=<n> -->",
       "<!-- krispy:plan id=<id> -->",
       "<!-- krispy:result=blocked -->",
       "<!-- krispy:result=pr pr=<number> -->",

@@ -119,6 +119,7 @@ describe("runStats", () => {
         "review rounds",
         "first-pass yield",
         "by build model",
+        "first-review blockers",
         "runs by model",
         "loop tax",
         "human touch rate",
@@ -221,6 +222,26 @@ describe("runStats", () => {
     const stats = JSON.parse(json.out.join("")) as Stats;
     expect(stats.overall.byModel.builds).toEqual({ opus: { reviewed: 1, clean: 1, rate: 1, meanRounds: 1 } });
     expect(stats.overall.byModel.runs.build).toEqual({ opus: { runs: 1, knownCostRuns: 1, totalUsd: 2, meanUsd: 2 } });
+  });
+
+  it("shows what first reviews block on, and how many recorded nothing, in text and --json (#190)", async () => {
+    await writeLedger([
+      run("review", 7, 3, 10, { blocking: { "missing-test": 1, bug: 3 } }),
+      run("review", 7, 2, 10, { blocking: { docs: 9 } }),
+      run("review", 8, 2, 10, { blocking: { "missing-test": 1, bug: 2 } }),
+      run("review", 9, 2, 10),
+      run("review", 1, 2, 10, { repo: "acme/gadgets" }),
+    ]);
+    const text = capture();
+    const json = capture();
+    expect(await runStats([], env, NOW, text.io)).toBe(0);
+    expect(await runStats(["--json"], env, NOW, json.io)).toBe(0);
+    const report = text.out.join("");
+    expect(report).toMatch(/first-review blockers\s+bug 5, missing-test 2 over 4 first reviews; 2 with no kinds recorded\n/);
+    expect(report).toMatch(/first-review blockers\s+none over 1 first review; 1 with no kinds recorded\n/);
+    const stats = JSON.parse(json.out.join("")) as Stats;
+    expect(stats.overall.firstReviewBlocking).toEqual({ reviews: 4, recorded: 2, notRecorded: 2, byKind: { bug: 5, "missing-test": 2 } });
+    expect(stats.perRepo["acme/gadgets"]?.firstReviewBlocking).toEqual({ reviews: 1, recorded: 0, notRecorded: 1, byKind: {} });
   });
 
   it("--json has the same numbers as the text", async () => {

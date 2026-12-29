@@ -3361,6 +3361,94 @@ describe("launcher", () => {
 
 // ---- Remembering what was in progress (#64) ----
 
+describe("a review's blocking counts (#190)", () => {
+  const LINE = "<!-- krispy:blocking failing-check=0 acceptance-not-met=1 bug=2 missing-test=0 docs=0 scope=0 other=0 -->";
+  const COUNTS = { "failing-check": 0, "acceptance-not-met": 1, bug: 2, "missing-test": 0, docs: 0, scope: 0, other: 0 };
+  const REVIEWER = 2002;
+  const approval = { id: 5002, authorId: HUMAN, body: `/approve ${PLAN}` };
+  const changes = (id: number, line: string, authorId = HUMAN): PrState["reviews"][number] => ({
+    ...verdictReview(id, "changes"),
+    authorId,
+    body: `Review\n\n${line}\n<!-- krispy:verdict=changes sha=${SHA_A} -->`,
+  });
+
+  /** A review run that posted review 6001, on a ticket that looks as given. */
+  async function reviewed(
+    pr: Partial<PrState>,
+    options: { project?: Project; comments?: TicketState["comments"]; failRead?: boolean } = {},
+  ): Promise<Rig> {
+    const r = await rig(options.project === undefined ? {} : { project: options.project });
+    r.tracker.states.set(7, ticket({ comments: [planComment, approval, ...(options.comments ?? [])], pr: prState(pr) }));
+    r.ledger.runs.push(
+      { repo: REPO, issue: 7, command: "pickup", outcome: "done", commentIds: [5001], planId: PLAN, bodyHash: BODY },
+      { repo: REPO, issue: 7, command: "build", outcome: "done", commentIds: [], planId: PLAN, triggerCommentId: 5002 },
+    );
+    r.runner.replies.set("review", async () => {
+      if (options.failRead === true) r.tracker.failNextRead = true;
+      return { outcome: "done", marker: null, sessionId: null, commentIds: [6001], durationMs: 1 };
+    });
+    await r.sources[0]?.emit(headEvent());
+    await settle(r.launcher);
+    return r;
+  }
+
+  const record = (r: Rig): RunRecord | undefined => r.ledger.runs.find((run) => run.command === "review");
+  const steps = (r: Rig): string[] => r.runner.requests.map((q) => q.command);
+
+  it("are recorded from the verdict review the run posted", async () => {
+    const r = await reviewed({ reviews: [changes(6001, LINE)] });
+    expect(record(r)?.blocking).toEqual(COUNTS);
+    await r.launcher.stop();
+  });
+
+  it("are recorded in app mode from the reviewer's ID", async () => {
+    const app = project({ auth: "app", reviewerBotUserId: REVIEWER });
+    const r = await reviewed({ reviews: [changes(6001, LINE, REVIEWER)] }, { project: app });
+    expect(record(r)?.blocking).toEqual(COUNTS);
+    await r.launcher.stop();
+  });
+
+  it("are not taken in app mode from a review by any other ID", async () => {
+    const app = project({ auth: "app", reviewerBotUserId: REVIEWER });
+    const r = await reviewed({ reviews: [changes(6001, LINE, 9999)] }, { project: app });
+    expect(record(r)).toBeDefined();
+    expect(record(r)).not.toHaveProperty("blocking");
+    await r.launcher.stop();
+  });
+
+  it("are not taken from a comment or another review that holds the same line", async () => {
+    const r = await reviewed(
+      { reviews: [changes(6001, ""), changes(6002, LINE)], comments: [{ id: 6003, authorId: 9999, body: LINE }] },
+      { comments: [{ id: 6004, authorId: 9999, body: LINE }] },
+    );
+    expect(record(r)).not.toHaveProperty("blocking");
+    await r.launcher.stop();
+  });
+
+  it.each([
+    ["missing", ""],
+    ["malformed", "<!-- krispy:blocking bug=lots -->"],
+  ])("are left out when the line is %s, and the next step is the same", async (_name, line) => {
+    const good = await reviewed({ reviews: [changes(6001, LINE)] });
+    const bad = await reviewed({ reviews: [changes(6001, line)] });
+    expect(record(bad)).not.toHaveProperty("blocking");
+    expect(steps(bad)).toEqual(["review", "fix"]);
+    expect(steps(bad)).toEqual(steps(good));
+    expect(bad.tracker.writes).toEqual(good.tracker.writes);
+    await good.launcher.stop();
+    await bad.launcher.stop();
+  });
+
+  it("are lost, not the record, when the review can't be read", async () => {
+    const r = await reviewed({ reviews: [changes(6001, LINE)] }, { failRead: true });
+    expect(record(r)).toEqual(expect.objectContaining({ outcome: "done", commentIds: [6001] }));
+    expect(record(r)).not.toHaveProperty("blocking");
+    expect(r.logs.some((entry) => entry.includes("blocking counts"))).toBe(true);
+    expect(steps(r)).toEqual(["review", "fix"]);
+    await r.launcher.stop();
+  });
+});
+
 describe("interrupted work (#64)", () => {
   const SHA_B = "b".repeat(40);
   const PLAN2 = "p7-202612050900";

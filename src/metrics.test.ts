@@ -166,6 +166,45 @@ describe("first-pass yield", () => {
   });
 });
 
+describe("first-review blockers (#190)", () => {
+  const review = (issue: number, start: number, blocking?: RunRecord["blocking"], over: Partial<RunRecord> = {}): RunRecord =>
+    run("review", issue, start, start + 5, { ...(blocking === undefined ? {} : { blocking }), ...over });
+
+  it("adds up only each ticket's first review, by kind, in the order of the list", () => {
+    const found = overall([
+      review(1, 10, { bug: 2, "failing-check": 1, docs: 0 }),
+      review(1, 20, { bug: 7, other: 1 }),
+      review(2, 30, { bug: 1, "missing-test": 3 }),
+    ]).firstReviewBlocking;
+    expect(found).toEqual({ reviews: 2, recorded: 2, notRecorded: 0, byKind: { "failing-check": 1, bug: 3, "missing-test": 3 } });
+    expect(Object.keys(found.byKind)).toEqual(["failing-check", "bug", "missing-test"]);
+  });
+
+  it("tells a review with nothing blocking from one with nothing recorded", () => {
+    const found = overall([review(1, 10, { bug: 0 }), review(2, 10), review(2, 20, { bug: 5 })]).firstReviewBlocking;
+    expect(found).toEqual({ reviews: 2, recorded: 1, notRecorded: 1, byKind: {} });
+  });
+
+  it("skips a review that ended without posting counts, and keeps one that posted them", () => {
+    const skipped = overall([review(1, 10, undefined, { outcome: "failed" }), review(1, 20, { docs: 1 })]).firstReviewBlocking;
+    expect(skipped).toEqual({ reviews: 1, recorded: 1, notRecorded: 0, byKind: { docs: 1 } });
+    const kept = overall([review(1, 10, { scope: 1 }, { outcome: "failed" }), review(1, 20, { docs: 1 })]).firstReviewBlocking;
+    expect(kept.byKind).toEqual({ scope: 1 });
+  });
+
+  it("is counted per repo, and over the reviews in the window", () => {
+    const ledger = [review(1, -3000, { bug: 4 }), review(1, 10, { docs: 1 }), review(2, 10, { bug: 1 }, { repo: "acme/gadgets" })];
+    const stats = computeStats(ledger, WINDOW);
+    expect(stats.perRepo["acme/widgets"]?.firstReviewBlocking.byKind).toEqual({ docs: 1 });
+    expect(stats.perRepo["acme/gadgets"]?.firstReviewBlocking.byKind).toEqual({ bug: 1 });
+    expect(stats.overall.firstReviewBlocking.byKind).toEqual({ bug: 1, docs: 1 });
+  });
+
+  it("is empty for an empty ledger", () => {
+    expect(overall([]).firstReviewBlocking).toEqual({ reviews: 0, recorded: 0, notRecorded: 0, byKind: {} });
+  });
+});
+
 describe("loop tax", () => {
   const ledger = [
     // Ticket 1: 60 minutes of Claude runs, 20 of them in review and fix.

@@ -5,12 +5,13 @@ import { isDigestBody } from "./digest-marker.js";
 import { isFindingsList } from "./follow-up.js";
 import type { LauncherEvent } from "./events.js";
 import { handbackFields, handedBack, runHandbackFields } from "./handback.js";
-import { lastMarker, parseMarkers, planFit } from "./markers.js";
+import { blockingCounts, lastMarker, parseMarkers, planFit } from "./markers.js";
 import { matchesGlob } from "./path-glob.js";
 import { isSafeBranchName } from "./runner.js";
 import { sameRepoBlockers } from "./ticket.js";
 import {
   FAILURE_CODES,
+  type BlockingCounts,
   type Claim,
   type FailureCode,
   type FollowUpRecord,
@@ -245,6 +246,19 @@ function trustedVerdicts(pr: PrState, runs: readonly RunRecord[], config: Decide
     verdicts.push({ reviewId: review.id, value: only.value, sha: only.sha });
   }
   return verdicts;
+}
+
+/**
+ * The blocking counts of the verdict review that `record`, a `review` run, posted (#190), under the same trust rule as
+ * the verdict itself (ADR 0003). `undefined` when the run left no verdict that counts or the review has no well-formed
+ * counts line. For the ledger and the stats only: no decision reads it.
+ */
+export function reviewBlocking(state: TicketState, record: RunRecord, config: DecideConfig): BlockingCounts | undefined {
+  const pr = state.pr;
+  if (pr === undefined) return undefined;
+  const verdict = trustedVerdicts(pr, [record], config).at(-1);
+  const review = pr.reviews.find((candidate) => candidate.id === verdict?.reviewId);
+  return verdict === undefined || review === undefined ? undefined : blockingCounts(review.body, verdict.value);
 }
 
 /** The last plan comment a launcher `pickup` run posted. A plan marker pasted by anyone else doesn't count. */

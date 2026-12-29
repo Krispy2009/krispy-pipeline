@@ -15,6 +15,7 @@ import {
   MAX_MERGE_RETRIES,
   decide,
   previewOwed,
+  reviewBlocking,
   runFinishedId,
   usagePauseComment,
   type DecideEvent,
@@ -46,7 +47,7 @@ import {
   type RunRequest,
   type RunResult,
 } from "./runner.js";
-import type { Claim, FailureCode, FollowUpRecord, History, ReviewerThread, RunRecord, TicketState } from "./state.js";
+import type { BlockingCounts, Claim, FailureCode, FollowUpRecord, History, ReviewerThread, RunRecord, TicketState } from "./state.js";
 import { rateLimitResetOf, type MergeResult, type Tracker } from "./tracker.js";
 import { waitFor } from "./usage-pause.js";
 
@@ -741,12 +742,14 @@ export function createLauncher(deps: LauncherDeps): Launcher {
       // The model the step ran on (#119), which `pnpm stats` splits by (#137). A run whose runner threw has none.
       ...(result?.model === undefined ? {} : { model: result.model }),
     };
+    // Only a review waits here, so what follows any other step happens when it always did.
+    const blocking = command === "review" ? await blockingOf(project, record) : undefined;
     // From the record until the follow-up has decided, the claim goes and the ticket isn't busy, but it still owes what that
     // decision says, so the sweep (#65) must not decide it a second time beside it.
     const ticketKey = `${repo}:${issue}`;
     following.add(ticketKey);
     try {
-      await ledger.append(record);
+      await ledger.append(blocking === undefined ? record : { ...record, blocking });
       await afterRecord(project, command, claim, outcome, record, result?.durationMs, failureCode, recorded, limited);
     } finally {
       following.delete(ticketKey);
@@ -1185,6 +1188,21 @@ export function createLauncher(deps: LauncherDeps): Launcher {
         issue,
         events: events.map((entry) => entry.event.id),
       });
+    }
+  }
+
+  /**
+   * What a finished review found blocking, per kind (#190), read from the verdict review it posted. A read that fails
+   * only loses the counts: the record is written without them.
+   */
+  async function blockingOf(project: Project, record: RunRecord): Promise<BlockingCounts | undefined> {
+    const { repo, issue, outcome, commentIds } = record;
+    if (outcome === "cancelled" || commentIds.length === 0) return undefined;
+    try {
+      return reviewBlocking(await tracker.read(repo, issue), record, project);
+    } catch (error) {
+      log.warn("couldn't read the review's blocking counts; they are not recorded", { repo, issue, error });
+      return undefined;
     }
   }
 
