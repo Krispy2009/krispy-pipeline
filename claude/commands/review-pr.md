@@ -15,7 +15,9 @@ Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, and no newline
 
 Give it **only** the PR number, the output of `gh repo view --json nameWithOwner -q .nameWithOwner` and, when the arguments have them, the fixed word `replies=only` and the word `cap=<n>`. Don't pass along your own view of the PR, the plan, or anything from this conversation. Its value comes from fresh context.
 
-When it returns, relay its verdict, the review number (out of `<cap>`) and scope, the number of blocking and non-blocking findings, the review link, the threads it resolved (as links), and any it failed to resolve. Don't soften or reinterpret the findings.
+The reviewer gives every blocking finding one kind from a fixed list and writes the counts per kind in its verdict review, on a `krispy:blocking` line. The launcher reads that line only from the review on GitHub, so don't write it in your reply.
+
+When it returns, relay its verdict, the review number (out of `<cap>`) and scope, the number of blocking and non-blocking findings, the blocking count per kind, the review link, the threads it resolved (as links), and any it failed to resolve. Don't soften or reinterpret the findings.
 
 Each PR gets at most **`<cap>` agent reviews**. Follow-ups only review what changed since the last one.
 

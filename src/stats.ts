@@ -130,6 +130,15 @@ function countsLine(counts: Readonly<Record<string, number>>): string {
   return parts.length === 0 ? "none" : parts.join(", ");
 }
 
+/** The blocking findings of first reviews (#190), the most frequent kind first; a tie keeps the order of the list. */
+function firstReviewLine(found: Metrics["firstReviewBlocking"]): string {
+  const parts = Object.entries(found.byKind)
+    .sort(([, a], [, b]) => b - a)
+    .map(([kind, count]) => `${kind} ${count}`);
+  const list = parts.length === 0 ? "none" : parts.join(", ");
+  return `${list} over ${plural(found.reviews, "first review")}; ${found.notRecorded} with no kinds recorded`;
+}
+
 /** What the cost line adds when builds were charged less than they reported. */
 function correctionNote(cost: Metrics["cost"]): string {
   if (cost.correctedRuns === 0) return "";
@@ -168,6 +177,7 @@ function block(title: string, m: Metrics): string[] {
     `${pad("review rounds")}mean ${num(m.reviewRounds.mean)}, max ${num(m.reviewRounds.max)}, over ${plural(m.reviewRounds.tickets, "ticket")}${rounds === "" ? "" : ` (${rounds})`}`,
     `${pad("first-pass yield")}${percent(m.firstPassYield.rate)} (${m.firstPassYield.clean} of ${plural(m.firstPassYield.reviewed, "reviewed ticket")} had no fix after the first review)`,
     ...buildModelLines(pad, m.byModel.builds),
+    `${pad("first-review blockers")}${firstReviewLine(m.firstReviewBlocking)}`,
     `${pad("loop tax")}${percent(m.loopTax.rate)} (${hours(m.loopTax.loopHours)} of ${hours(m.loopTax.totalHours)} in review, fix and sync runs)`,
     ...worst.map((t) => `${pad("")}  ${t.ticket}: ${percent(t.rate)} of ${hours(t.totalHours)}`),
     `${pad("human touch rate")}${percent(m.humanTouch.rate)} (${m.humanTouch.touched} of ${plural(m.humanTouch.tickets, "ticket")} needed a person)`,

@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { MODEL_PATTERN } from "./models.js";
 import { stateDir } from "./sources/cursor.js";
-import { FAILURE_CODES, HANDBACK_KINDS, type RunRecord } from "./state.js";
+import { BLOCKING_KINDS, FAILURE_CODES, HANDBACK_KINDS, type BlockingKind, type RunRecord } from "./state.js";
 import { writeStateFile } from "./state-file.js";
 import { knownKeysOnly, type Raw } from "./tolerant.js";
 
@@ -50,6 +50,11 @@ const followUpSchema = z.strictObject({
   list: z.literal(true).optional(),
 });
 
+/** A review's blocking findings per kind (#190). A kind a newer launcher adds is cut from what this version reads. */
+const blockingSchema = z.strictObject(
+  Object.fromEntries(BLOCKING_KINDS.map((kind) => [kind, count.optional()])) as Record<BlockingKind, z.ZodOptional<typeof count>>,
+);
+
 const handbackFields = { pr: id.optional(), headSha: sha.optional(), baseSha: sha.optional() };
 /** What a hand-back was about (#122). */
 const handbackSchema = z.strictObject({ kind: z.enum(HANDBACK_KINDS), ...handbackFields });
@@ -86,6 +91,7 @@ const common = {
   editsKept: z.literal(true).optional(),
   // Whether a `preview` asked for a phone check (#100).
   phoneCheck: z.boolean().optional(),
+  blocking: blockingSchema.optional(),
   mergeCommitSha: sha.optional(),
   // The ticket opened for the findings an approved PR left open (#85). Thread IDs are GitHub node IDs.
   followUp: followUpSchema.optional(),
@@ -124,6 +130,7 @@ const NESTED_KEYS = {
   followUp: Object.keys(followUpSchema.shape),
   tokens: Object.keys(tokensSchema.shape),
   handback: Object.keys(handbackSchema.shape),
+  blocking: Object.keys(blockingSchema.shape),
 };
 
 const fileSchema = z.looseObject({ version: z.literal(1), runs: z.array(z.unknown()) });

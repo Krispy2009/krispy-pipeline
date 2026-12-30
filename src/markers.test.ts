@@ -1,5 +1,53 @@
 import { describe, expect, it } from "vitest";
-import { AUTO_FIT_MARKER, isOutOfScope, lastMarker, OUT_OF_SCOPE_MARKER, parseMarkers, planFit } from "./markers.js";
+import { AUTO_FIT_MARKER, blockingCounts, isOutOfScope, lastMarker, OUT_OF_SCOPE_MARKER, parseMarkers, planFit } from "./markers.js";
+
+describe("blockingCounts (#190)", () => {
+  const zero = "failing-check=0 acceptance-not-met=0 bug=0 missing-test=0 docs=0 scope=0 other=0";
+  const some = "failing-check=0 acceptance-not-met=1 bug=2 missing-test=0 docs=0 scope=0 other=0";
+  const line = (pairs: string): string => `<!-- krispy:blocking ${pairs} -->`;
+  const review = (...lines: string[]): string => ["Review.", "", ...lines, `<!-- krispy:verdict=changes sha=${"a".repeat(40)} -->`].join("\n");
+  const counted = { "failing-check": 0, "acceptance-not-met": 1, bug: 2, "missing-test": 0, docs: 0, scope: 0, other: 0 };
+
+  it("reads every kind, in any order, with Windows line endings", () => {
+    expect(blockingCounts(review(line(some)), "changes")).toEqual(counted);
+    expect(blockingCounts(review(`  ${line(some.split(" ").reverse().join(" "))}  `).replace(/\n/g, "\r\n"), "changes")).toEqual(counted);
+  });
+
+  it("reads all zeros on an approval", () => {
+    expect(blockingCounts(review(line(zero)), "approve")).toMatchObject({ bug: 0, other: 0 });
+  });
+
+  it.each([
+    ["no line", review()],
+    ["a repeated line", review(line(some), line(some))],
+    ["a second, malformed mention", review(line(some), "<!--krispy:blocking-->")],
+    ["a fenced line", review("```", line(some), "```")],
+    ["a line inside a sentence", review(`see ${line(some)}`)],
+    ["a missing kind", review(line(some.replace(" other=0", "")))],
+    ["an unknown kind", review(line(some.replace("other=0", "style=0")))],
+    ["a doubled kind", review(line(some.replace("other=0", "bug=2")))],
+    ["an extra word", review(line(`${some} please`))],
+    ["a negative number", review(line(some.replace("bug=2", "bug=-2")))],
+    ["a decimal", review(line(some.replace("bug=2", "bug=2.0")))],
+    ["a number too large", review(line(some.replace("bug=2", "bug=1000")))],
+    ["a word for a number", review(line(some.replace("bug=2", "bug=two")))],
+    ["changes with nothing blocking", review(line(zero))],
+  ])("records nothing for %s", (_name, body) => {
+    expect(blockingCounts(body, "changes")).toBeUndefined();
+  });
+
+  it("records nothing for an approval that counts a blocking finding", () => {
+    expect(blockingCounts(review(line(some)), "approve")).toBeUndefined();
+  });
+
+  it("leaves the verdict as it reads without the line, whatever the line holds", () => {
+    const without = parseMarkers(review());
+    expect(without).toHaveLength(1);
+    for (const body of [review(line(some)), review(line("nonsense")), review("<!-- krispy:blocking -->")]) {
+      expect(parseMarkers(body)).toEqual(without);
+    }
+  });
+});
 
 describe("planFit (#177)", () => {
   const plan = "<!-- krispy:plan id=p12-202601011200 -->";
