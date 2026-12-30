@@ -67,6 +67,8 @@ Run `gh issue view <issue> --json body,comments`. The issue's `## Acceptance` li
 
 Then read whichever of these exist on the PR head: `CLAUDE.md`, `docs/decisions/*`, `docs/definition-of-done.md`. Run `git fetch origin pull/<n>/head`, then `git show <headRefOid>:<path>` for each file. To list a directory, run `git show <headRefOid>:<dir>`, which prints its entries. Read changed files in full where the diff alone isn't enough.
 
+Your checkout is not the PR head: a launcher run starts from the default branch. Search code the PR doesn't change with the `Grep` tool, not `git grep`. To search the PR head, run `git grep <text> <headRefOid>`: the text first, no options (not `-n`, `-E` or `-e`), one name per search. A run is refused any `git grep` that has a dash and, anywhere after it, a capital `O`, so an option turns a search for a name such as `TODO` into a refused command. It prints no line numbers, so read the file with `git show` before you cite a `file:line`.
+
 ## 4. Grade
 
 On a follow-up review, grade the **scope only**. Earlier reviews already covered everything else, and re-reading it is how each round finds smaller nits than the last. Run the checks below on the scope, with these rules:

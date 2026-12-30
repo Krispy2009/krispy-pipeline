@@ -1262,8 +1262,13 @@ describe("LocalRunner", () => {
       "git grep --open foo",
       "git grep --open=less foo",
       "git grep --op foo",
+      "git grep -Oless x",
+      "git grep -nOless x",
+      "git grep --open-files-in-pager=less x",
+      "git grep --op=less x",
       // The known cost, pinned: a rule can't tell a capital `O` in the search text from the flag.
       "git grep -n TODO HEAD",
+      'git grep -n -E "BACK_ICON|RECENTRE_ICON"',
     ])("denies %s", (command) => {
       expect(denies(command), command).toBe(true);
     });
