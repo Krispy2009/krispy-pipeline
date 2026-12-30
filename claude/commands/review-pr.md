@@ -11,7 +11,7 @@ The first word is `<pr>`, the PR number. Everywhere below, `<pr>` means that num
 
 Use the **pr-reviewer** subagent to review PR #<pr> in this repo.
 
-Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, and no newline inside a command.
+Run **one command per Bash call**: no `&&`, `;`, `|` or `$(…)`, and no newline inside a command. If you need to search the code, use the `Grep` tool, not `git grep`.
 
 Give it **only** the PR number, the output of `gh repo view --json nameWithOwner -q .nameWithOwner` and, when the arguments have them, the fixed word `replies=only` and the word `cap=<n>`. Don't pass along your own view of the PR, the plan, or anything from this conversation. Its value comes from fresh context.
 

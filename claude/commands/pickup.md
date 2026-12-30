@@ -56,6 +56,8 @@ Read whichever of these exist: `CLAUDE.md`, everything in `docs/decisions/`, and
 
 Run `git fetch origin`, then explore the code this work touches **on the default branch** (use `git show origin/HEAD:<path>` if the local checkout differs). Every claim the plan makes about the code must be something you verified there.
 
+Search with the `Grep` tool, not `git grep`. Only to search a commit that isn't checked out, run `git grep <text> <commit>`: the text first, no options (not `-n`, `-E` or `-e`), one name per search. A run is refused any `git grep` that has a dash and, anywhere after it, a capital `O`, so an option turns a search for a name such as `TODO` into a refused command.
+
 ## 5. Check the commands the build will need
 
 The build run may use only the commands its project allows, and it is refused any other. It can't ask for one mid-run, so find out now.

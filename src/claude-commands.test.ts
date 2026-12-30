@@ -1265,6 +1265,34 @@ describe("the commands in claude/", () => {
     ]);
   });
 
+  describe("searches with Grep (#189)", () => {
+    const read = (file: string): string => readFileSync(join(root, "claude", file), "utf8");
+    const USE_GREP = /the `Grep` tool, not `git grep`/;
+
+    it.each(["commands/pickup.md", "commands/review-pr.md", "agents/pr-reviewer.md"])("%s tells the run to use Grep", (file) => {
+      expect(read(file)).toMatch(USE_GREP);
+    });
+
+    it.each([
+      { file: "commands/pickup.md", command: "git grep <text> <commit>" },
+      { file: "agents/pr-reviewer.md", command: "git grep <text> <headRefOid>" },
+    ])("$file gives the search at a commit with the text first and no options", ({ file, command }) => {
+      const text = read(file);
+      expect(text).toContain(`\`${command}\``);
+      expect(text).toMatch(/the text first, no options \(not `-n`, `-E` or `-e`\)/);
+    });
+
+    it("tells the reviewer its checkout isn't the PR head", () => {
+      expect(read("agents/pr-reviewer.md")).toMatch(/Your checkout is not the PR head/);
+    });
+
+    it.each(["pickup", "review"] as const)("lets a %s run search without options, and refuses the same search with -e", (run) => {
+      expect(bashRuleMatches(exampleTools, "git grep BACK_ICON HEAD")).toBe(true);
+      expect(bashRuleMatches(deniedToolsFor(run), "git grep BACK_ICON HEAD")).toBe(false);
+      expect(bashRuleMatches(deniedToolsFor(run), "git grep -e BACK_ICON HEAD")).toBe(true);
+    });
+  });
+
   it("fails a command the example config doesn't allow", () => {
     expect(bashRuleMatches(exampleTools, fill("gh pr lock <n>"))).toBe(false);
     expect(bashRuleMatches(exampleTools, fill("gh pr checks <n>"))).toBe(true);
